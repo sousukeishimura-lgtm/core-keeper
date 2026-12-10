@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyLoadout } from '../data/registry';
+import { createInitialPouches } from './InventorySystem';
 import { createInitialSkillsState } from './SurvivalSystem';
 import { evaluateBeginnerGuide } from './BeginnerGuide';
 import { HudSnapshot } from '../types/entity';
@@ -45,6 +46,7 @@ function createBaseHud(overrides: Partial<HudSnapshot> = {}): HudSnapshot {
     loadouts: [createEmptyLoadout(), createEmptyLoadout(), createEmptyLoadout()],
     hotbar: [],
     inventory: [],
+    pouches: createInitialPouches(),
     chests: [],
     hoveredTileName: null,
     hoveredTileHp: null,
@@ -52,7 +54,12 @@ function createBaseHud(overrides: Partial<HudSnapshot> = {}): HudSnapshot {
     activeBoss: null,
     bossSummaries: [],
     socketedCores: [],
+    unlockedSoulIds: [],
+    activeSoulIds: [],
     greatBarrierUnlocked: false,
+    cattle: [],
+    troughs: [],
+    saps: [],
     tilesMined: 0,
     blocksPlaced: 0,
     enemiesDefeated: 0,
@@ -78,7 +85,7 @@ function createBaseHud(overrides: Partial<HudSnapshot> = {}): HudSnapshot {
 test('BeginnerGuide starts at Step 1 (mine walls) for brand-new player and advances step by step', () => {
   const fresh = evaluateBeginnerGuide(createBaseHud());
   assert.equal(fresh.completedCount, 0);
-  assert.equal(fresh.totalCount, 7);
+  assert.equal(fresh.totalCount, 8);
   assert.equal(fresh.currentStep.id, 'mine_walls');
   assert.equal(fresh.allCompleted, false);
 
@@ -131,6 +138,28 @@ test('BeginnerGuide starts at Step 1 (mine walls) for brand-new player and advan
       enemiesDefeated: 5,
       socketedCores: ['boss_glurch', 'boss_ghorm', 'boss_malugaz'],
       greatBarrierUnlocked: true,
+      cattle: [
+        {
+          id: 'c1',
+          speciesId: 'moomoo_cavern',
+          name: 'ケイブ・ムームー',
+          x: -16,
+          y: -6,
+          homeX: -16,
+          homeY: -6,
+          isBaby: false,
+          hungerMeals: 2,
+          digestTimerSec: 0,
+          babyMealsDigested: 0,
+          cumulativeFeedings: 5,
+          breedingEnabled: true,
+          breedingCooldownSec: 0,
+          colorGene: 'standard',
+          wanderAngle: 0,
+          wanderTimer: 2,
+          totalProduced: 1,
+        },
+      ],
       automationSummary: {
         totalDevices: 10,
         poweredDeviceCount: 10,
@@ -143,6 +172,6 @@ test('BeginnerGuide starts at Step 1 (mine walls) for brand-new player and advan
       },
     }),
   );
-  assert.equal(allDone.completedCount, 7);
+  assert.equal(allDone.completedCount, 8);
   assert.equal(allDone.allCompleted, true);
 });

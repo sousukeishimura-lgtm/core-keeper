@@ -837,6 +837,197 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillRect(ox + 10, oy + 7, 2, 1);
   }
 
+  // ===== PHASE 5 TILES & ICONS (151..173) =====
+  // 151: Feeding Trough
+  {
+    const [ox, oy] = tileOrigin(151);
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(ox + 2, oy + 5, 12, 8);
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(ox + 3, oy + 6, 10, 6);
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(ox + 4, oy + 7, 8, 3);
+    ctx.fillStyle = '#84cc16';
+    ctx.fillRect(ox + 5, oy + 6, 3, 2);
+    ctx.fillRect(ox + 9, oy + 7, 2, 2);
+  }
+  // 152: Hardened Sap (Amber glow)
+  {
+    const [ox, oy] = tileOrigin(152);
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(ox + 4, oy + 5, 8, 9);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(ox + 5, oy + 4, 6, 9);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(ox + 6, oy + 5, 3, 4);
+    ctx.fillStyle = '#a3e635';
+    ctx.fillRect(ox + 11, oy + 3, 2, 2);
+    ctx.fillRect(ox + 3, oy + 4, 2, 2);
+  }
+  // 153..155: Bombs (Basic, Large, Void)
+  const bombSpecs: [number, string, string, string][] = [
+    [153, '#334155', '#f97316', '#fde047'],
+    [154, '#7f1d1d', '#ef4444', '#fef08a'],
+    [155, '#3b0764', '#a855f7', '#e879f9'],
+  ];
+  for (const [tileIdx, bodyHex, bandHex, sparkHex] of bombSpecs) {
+    const [ox, oy] = tileOrigin(tileIdx);
+    ctx.fillStyle = bodyHex;
+    ctx.fillRect(ox + 4, oy + 6, 8, 8);
+    ctx.fillRect(ox + 5, oy + 5, 6, 10);
+    ctx.fillStyle = bandHex;
+    ctx.fillRect(ox + 4, oy + 9, 8, 2);
+    ctx.fillStyle = '#d6d3d1';
+    ctx.fillRect(ox + 7, oy + 3, 2, 2);
+    ctx.fillStyle = sparkHex;
+    ctx.fillRect(ox + 9, oy + 2, 3, 2);
+  }
+  // 156: Ranch Milk
+  {
+    const [ox, oy] = tileOrigin(156);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(ox + 5, oy + 5, 6, 9);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(ox + 6, oy + 6, 4, 7);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(ox + 6, oy + 3, 4, 2);
+    ctx.fillRect(ox + 5, oy + 9, 6, 2);
+  }
+  // 157: Ranch Wool
+  {
+    const [ox, oy] = tileOrigin(157);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(ox + 3, oy + 5, 10, 8);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(ox + 4, oy + 4, 8, 8);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(ox + 6, oy + 6, 4, 4);
+  }
+  // 158: Ranch Shell Plate
+  {
+    const [ox, oy] = tileOrigin(158);
+    ctx.fillStyle = '#365314';
+    ctx.fillRect(ox + 3, oy + 4, 10, 9);
+    ctx.fillStyle = '#65a30d';
+    ctx.fillRect(ox + 4, oy + 5, 8, 7);
+    ctx.fillStyle = '#bef264';
+    ctx.fillRect(ox + 5, oy + 6, 6, 2);
+    ctx.fillRect(ox + 5, oy + 9, 6, 1);
+  }
+  // 159: Ranch Egg
+  {
+    const [ox, oy] = tileOrigin(159);
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(ox + 5, oy + 4, 6, 9);
+    ctx.fillRect(ox + 4, oy + 6, 8, 6);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(ox + 6, oy + 6, 2, 2);
+    ctx.fillRect(ox + 9, oy + 9, 2, 2);
+  }
+  // 160: Ranch Mucus Amber
+  {
+    const [ox, oy] = tileOrigin(160);
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(ox + 4, oy + 5, 8, 8);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(ox + 5, oy + 4, 6, 8);
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(ox + 6, oy + 5, 2, 3);
+  }
+  // 161: Ranch Prism Dust
+  {
+    const [ox, oy] = tileOrigin(161);
+    ctx.fillStyle = '#a855f7';
+    ctx.fillRect(ox + 5, oy + 6, 6, 6);
+    ctx.fillStyle = '#e879f9';
+    ctx.fillRect(ox + 4, oy + 4, 3, 3);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(ox + 9, oy + 4, 3, 3);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(ox + 7, oy + 8, 2, 2);
+  }
+  // 162: Ranch Kelp Pearl
+  {
+    const [ox, oy] = tileOrigin(162);
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(ox + 4, oy + 4, 8, 8);
+    ctx.fillStyle = '#7dd3fc';
+    ctx.fillRect(ox + 5, oy + 5, 6, 6);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(ox + 6, oy + 5, 2, 2);
+  }
+  // 163: Live Bug
+  {
+    const [ox, oy] = tileOrigin(163);
+    ctx.fillStyle = '#4d7c0f';
+    ctx.fillRect(ox + 4, oy + 6, 8, 6);
+    ctx.fillStyle = '#a3e635';
+    ctx.fillRect(ox + 5, oy + 5, 6, 5);
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(ox + 10, oy + 7, 2, 2);
+  }
+  // 164: Glow Kelp
+  {
+    const [ox, oy] = tileOrigin(164);
+    ctx.fillStyle = '#0f766e';
+    ctx.fillRect(ox + 5, oy + 3, 3, 11);
+    ctx.fillRect(ox + 9, oy + 4, 3, 10);
+    ctx.fillStyle = '#2dd4bf';
+    ctx.fillRect(ox + 6, oy + 4, 2, 7);
+    ctx.fillRect(ox + 10, oy + 6, 2, 6);
+  }
+  // 165: Berry Seed & 166: Kelp Seed
+  {
+    const [ox, oy] = tileOrigin(165);
+    ctx.fillStyle = '#9f1239';
+    ctx.fillRect(ox + 4, oy + 7, 3, 4);
+    ctx.fillRect(ox + 9, oy + 6, 3, 4);
+    ctx.fillStyle = '#fb7185';
+    ctx.fillRect(ox + 6, oy + 4, 4, 5);
+  }
+  {
+    const [ox, oy] = tileOrigin(166);
+    ctx.fillStyle = '#115e59';
+    ctx.fillRect(ox + 4, oy + 7, 3, 4);
+    ctx.fillRect(ox + 9, oy + 6, 3, 4);
+    ctx.fillStyle = '#2dd4bf';
+    ctx.fillRect(ox + 6, oy + 4, 4, 5);
+  }
+  // 167: Ancient Gem
+  {
+    const [ox, oy] = tileOrigin(167);
+    ctx.fillStyle = '#be185d';
+    ctx.fillRect(ox + 4, oy + 5, 8, 6);
+    ctx.fillRect(ox + 6, oy + 3, 4, 10);
+    ctx.fillStyle = '#f472b6';
+    ctx.fillRect(ox + 6, oy + 5, 4, 5);
+    ctx.fillStyle = '#fbcfe8';
+    ctx.fillRect(ox + 6, oy + 4, 2, 2);
+  }
+  // 168: Abyssal Rainbow Fish
+  {
+    const [ox, oy] = tileOrigin(168);
+    ctx.fillStyle = '#0284c7';
+    ctx.fillRect(ox + 3, oy + 6, 8, 5);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(ox + 4, oy + 5, 6, 5);
+    ctx.fillStyle = '#f472b6';
+    ctx.fillRect(ox + 11, oy + 5, 3, 6);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(ox + 6, oy + 7, 2, 2);
+  }
+  // 173: Void Core Key
+  {
+    const [ox, oy] = tileOrigin(173);
+    ctx.fillStyle = '#4c1d95';
+    ctx.fillRect(ox + 3, oy + 3, 10, 10);
+    ctx.fillStyle = '#a855f7';
+    ctx.fillRect(ox + 5, oy + 5, 6, 6);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(ox + 7, oy + 6, 2, 4);
+    ctx.fillRect(ox + 6, oy + 7, 4, 2);
+  }
+
   // Generate 1:1 HUD icon data URLs from the exact same atlas!
   const iconUrls = new Map<string, string>();
   const iconCanvas = document.createElement('canvas');

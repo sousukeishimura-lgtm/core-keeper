@@ -1,4 +1,4 @@
-import { ALL_RECIPES, MINING_CONFIG, getItemDef } from '../data/registry';
+import { ALL_RECIPES, MINING_CONFIG, SOUL_BOSS_DEFS, getItemDef } from '../data/registry';
 import { PlayerState } from '../types/entity';
 import {
   ChestEntity,
@@ -6,6 +6,9 @@ import {
   EquipSlotKey,
   EquipmentLoadout,
   InventorySlot,
+  PlayerPouchesState,
+  PouchKind,
+  PouchTier,
   RecipeDef,
 } from '../types/item';
 import { computeHungerStatus, computeSkillBonuses, createInitialSkillsState } from './SurvivalSystem';
@@ -19,6 +22,145 @@ export const EQUIP_SLOT_KEYS: EquipSlotKey[] = [
   'ring1',
   'ring2',
 ];
+
+export const POUCH_KINDS: PouchKind[] = ['ore', 'seed', 'fish', 'valuable'];
+export const POUCH_TIER_CAPACITIES: Record<PouchTier, number> = {
+  small: 5,
+  medium: 8,
+  large: 10,
+};
+export const POUCH_LABELS: Record<PouchKind, { name: string; accentHex: string; short: string }> = {
+  ore: { name: '鉱石ポーチ', accentHex: '#f59e0b', short: '鉱石' },
+  seed: { name: '種ポーチ', accentHex: '#22c55e', short: '種' },
+  fish: { name: '魚ポーチ', accentHex: '#38bdf8', short: '魚' },
+  valuable: { name: '貴重品ポーチ', accentHex: '#c084fc', short: '貴重品' },
+};
+
+export function createInitialPouches(tier: PouchTier = 'small'): PlayerPouchesState {
+  const cap = POUCH_TIER_CAPACITIES[tier];
+  return {
+    ore: { kind: 'ore', tier, slots: Array.from({ length: cap }, () => null) },
+    seed: { kind: 'seed', tier, slots: Array.from({ length: cap }, () => null) },
+    fish: { kind: 'fish', tier, slots: Array.from({ length: cap }, () => null) },
+    valuable: { kind: 'valuable', tier, slots: Array.from({ length: cap }, () => null) },
+  };
+}
+
+export function normalizePouches(saved?: Partial<PlayerPouchesState> | null): PlayerPouchesState {
+  const base = createInitialPouches('small');
+  if (!saved) return base;
+  for (const kind of POUCH_KINDS) {
+    const entry = saved[kind];
+    if (!entry) continue;
+    const tier: PouchTier =
+      entry.tier === 'large' ? 'large' : entry.tier === 'medium' ? 'medium' : 'small';
+    const cap = POUCH_TIER_CAPACITIES[tier];
+    const slots: (InventorySlot | null)[] = Array.from({ length: cap }, (_, i) =>
+      entry.slots?.[i] ? { ...entry.slots[i]! } : null,
+    );
+    base[kind] = { kind, tier, slots };
+  }
+  return base;
+}
+
+export function classifyItemToPouch(itemId: string): PouchKind | null {
+  const def = getItemDef(itemId);
+  if (!def) return null;
+  if (def.category === 'ore') return 'ore';
+  if (def.category === 'seed') return 'seed';
+  if (def.category === 'fish' || itemId === 'cave_fish') return 'fish';
+  if (def.category === 'valuable' || def.category === 'currency') return 'valuable';
+  return null;
+}
+
+export function addItemToPouches(
+  pouches: PlayerPouchesState,
+  itemId: string,
+  count: number,
+): number {
+  const kind = classifyItemToPouch(itemId);
+  if (!kind) return count;
+  return addItemToSlots(pouches[kind].slots, itemId, count);
+}
+
+export function getPouchUpgradeCost(tier: PouchTier): {
+  nextTier: PouchTier;
+  nextSlots: number;
+  ingredients: { itemId: string; count: number }[];
+} | null {
+  if (tier === 'small') {
+    return {
+      nextTier: 'medium',
+      nextSlots: POUCH_TIER_CAPACITIES.medium,
+      ingredients: [
+        { itemId: 'copper_ingot', count: 4 },
+        { itemId: 'slime_gel', count: 6 },
+      ],
+    };
+  }
+  if (tier === 'medium') {
+    return {
+      nextTier: 'large',
+      nextSlots: POUCH_TIER_CAPACITIES.large,
+      ingredients: [
+        { itemId: 'iron_ingot', count: 6 },
+        { itemId: 'ranch_wool', count: 4 },
+      ],
+    };
+  }
+  return null;
+}
+
+export function upgradePouchTier(
+  pouches: PlayerPouchesState,
+  kind: PouchKind,
+  player: PlayerState,
+  nearbyChests: ChestEntity[],
+): { ok: boolean; reason?: string; nextTier?: PouchTier } {
+  const pouch = pouches[kind];
+  const cost = getPouchUpgradeCost(pouch.tier);
+  if (!cost) {
+    return { ok: false, reason: 'すでに最大サイズ（大・10枠）です' };
+  }
+  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
+  for (const ing of cost.ingredients) {
+    if ((counts.get(ing.itemId) ?? 0) < ing.count) {
+      const name = getItemDef(ing.itemId)?.name ?? ing.itemId;
+      return { ok: false, reason: `${name} ×${ing.count} が必要です` };
+    }
+  }
+  for (const ing of cost.ingredients) {
+    consumeItemAcrossSources(ing.itemId, ing.count, player.hotbar, player.inventory, nearbyChests, pouches);
+  }
+  pouch.tier = cost.nextTier;
+  while (pouch.slots.length < cost.nextSlots) {
+    pouch.slots.push(null);
+  }
+  return { ok: true, nextTier: cost.nextTier };
+}
+
+export function storeMatchingItemsToPouches(
+  player: PlayerState,
+  pouches: PlayerPouchesState,
+): number {
+  let movedStacks = 0;
+  for (let i = 0; i < player.inventory.length; i++) {
+    const slot = player.inventory[i];
+    if (!slot) continue;
+    const kind = classifyItemToPouch(slot.itemId);
+    if (!kind) continue;
+    const rem = transferSlotToSlots(pouches[kind].slots, slot);
+    if (rem < slot.count) {
+      movedStacks += 1;
+      if (rem <= 0) {
+        player.inventory[i] = null;
+      } else {
+        slot.count = rem;
+      }
+    }
+  }
+  return movedStacks;
+}
 
 export function createInventorySlot(itemId: string, count = 1): InventorySlot {
   const def = getItemDef(itemId);
@@ -86,7 +228,7 @@ export function addItemToPlayer(player: PlayerState, itemId: string, count: numb
   return rem < count;
 }
 
-function addCookedDishToSlots(
+export function addCookedDishToSlots(
   slots: (InventorySlot | null)[],
   dish: CookedDishData,
   count: number,
@@ -146,6 +288,55 @@ export function addCookedDishToPlayer(
 }
 
 /**
+ * Checks whether two inventory slots can safely be merged into one stack
+ * without losing distinct cookedData or durability/reinforcement metadata.
+ */
+export function canMergeSlots(a: InventorySlot, b: InventorySlot): boolean {
+  if (a.itemId !== b.itemId) return false;
+  const def = getItemDef(a.itemId);
+  if (!def || def.maxStack <= 1) return false;
+  if (a.durability !== undefined || b.durability !== undefined) return false;
+  if (a.reinforced || b.reinforced) return false;
+  if (a.cookedData || b.cookedData) {
+    if (!a.cookedData || !b.cookedData) return false;
+    return (
+      a.cookedData.pairKey === b.cookedData.pairKey &&
+      a.cookedData.quality === b.cookedData.quality &&
+      a.cookedData.dualGoldenBonus === b.cookedData.dualGoldenBonus
+    );
+  }
+  return true;
+}
+
+/**
+ * Transfers an InventorySlot into a destination slot array while preserving
+ * cookedData, durability, maxDurability, and reinforced state.
+ * Returns remaining count that did not fit (0 = completely moved).
+ */
+export function transferSlotToSlots(
+  destSlots: (InventorySlot | null)[],
+  source: InventorySlot,
+): number {
+  if (source.count <= 0) return 0;
+  if (source.cookedData) {
+    return addCookedDishToSlots(destSlots, source.cookedData, source.count);
+  }
+  const def = getItemDef(source.itemId);
+  if (
+    !def ||
+    def.maxStack <= 1 ||
+    source.durability !== undefined ||
+    source.reinforced
+  ) {
+    const emptyIdx = destSlots.findIndex((s) => s === null);
+    if (emptyIdx === -1) return source.count;
+    destSlots[emptyIdx] = { ...source };
+    return 0;
+  }
+  return addItemToSlots(destSlots, source.itemId, source.count);
+}
+
+/**
  * Exact Section 5.4 nearby chest auto-reference rule:
  * Euclidean distance <= 10.0 tiles (wall-penetrating), sorted nearest-first,
  * capped at max 20 eligible chests (unlocked; empty chests still count toward the 20 cap).
@@ -173,6 +364,7 @@ export function countAvailableMaterials(
   hotbar: (InventorySlot | null)[],
   inventory: (InventorySlot | null)[],
   nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
 ): Map<string, number> {
   const counts = new Map<string, number>();
   const addFrom = (slots: (InventorySlot | null)[]) => {
@@ -183,6 +375,11 @@ export function countAvailableMaterials(
   };
   addFrom(hotbar);
   addFrom(inventory);
+  if (pouches) {
+    for (const kind of POUCH_KINDS) {
+      addFrom(pouches[kind].slots);
+    }
+  }
   for (const c of nearbyChests) {
     addFrom(c.slots);
   }
@@ -195,8 +392,9 @@ export function consumeItemAcrossSources(
   hotbar: (InventorySlot | null)[],
   inventory: (InventorySlot | null)[],
   nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
 ): boolean {
-  const total = countAvailableMaterials(hotbar, inventory, nearbyChests).get(itemId) ?? 0;
+  const total = countAvailableMaterials(hotbar, inventory, nearbyChests, pouches).get(itemId) ?? 0;
   if (total < amount) return false;
 
   let remaining = amount;
@@ -211,8 +409,14 @@ export function consumeItemAcrossSources(
     }
   };
 
-  // Pull from main inventory -> hotbar -> nearest chests in order
-  pullFrom(inventory);
+  // Pull from pouches -> main inventory -> hotbar -> nearest chests in order
+  if (pouches) {
+    for (const kind of POUCH_KINDS) {
+      if (remaining <= 0) break;
+      pullFrom(pouches[kind].slots);
+    }
+  }
+  if (remaining > 0) pullFrom(inventory);
   if (remaining > 0) pullFrom(hotbar);
   for (const chest of nearbyChests) {
     if (remaining <= 0) break;
@@ -251,22 +455,63 @@ export function canCraftRecipe(
   return true;
 }
 
+function cloneSlots(slots: (InventorySlot | null)[]): (InventorySlot | null)[] {
+  return slots.map((s) => (s ? { ...s } : null));
+}
+
 export function craftRecipe(
   recipe: RecipeDef,
   player: PlayerState,
   nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
 ): { ok: boolean; reason?: string } {
-  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests);
+  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
   if (!canCraftRecipe(recipe, counts)) {
     return { ok: false, reason: '素材が不足しています' };
   }
 
+  // Snapshot slots so crafting is strictly atomic if output cannot fully fit
+  const prevHotbar = cloneSlots(player.hotbar);
+  const prevInventory = cloneSlots(player.inventory);
+  const prevChests = nearbyChests.map((c) => cloneSlots(c.slots));
+  const prevPouches = pouches
+    ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
+    : null;
+
   for (const ing of recipe.ingredients) {
-    consumeItemAcrossSources(ing.itemId, ing.count, player.hotbar, player.inventory, nearbyChests);
+    consumeItemAcrossSources(
+      ing.itemId,
+      ing.count,
+      player.hotbar,
+      player.inventory,
+      nearbyChests,
+      pouches,
+    );
   }
 
-  const added = addItemToPlayer(player, recipe.outputItemId, recipe.outputCount);
-  if (!added) {
+  let rem = addItemToSlots(player.hotbar, recipe.outputItemId, recipe.outputCount);
+  if (rem > 0) {
+    rem = addItemToSlots(player.inventory, recipe.outputItemId, rem);
+  }
+  if (rem > 0 && pouches) {
+    rem = addItemToPouches(pouches, recipe.outputItemId, rem);
+  }
+  if (rem > 0) {
+    // Restore exact pre-craft state — zero material loss!
+    for (let i = 0; i < prevHotbar.length; i++) player.hotbar[i] = prevHotbar[i];
+    for (let i = 0; i < prevInventory.length; i++) player.inventory[i] = prevInventory[i];
+    for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
+      const target = nearbyChests[cIdx].slots;
+      const snap = prevChests[cIdx];
+      for (let i = 0; i < snap.length; i++) target[i] = snap[i];
+    }
+    if (pouches && prevPouches) {
+      for (const entry of prevPouches) {
+        for (let i = 0; i < entry.slots.length; i++) {
+          pouches[entry.kind].slots[i] = entry.slots[i];
+        }
+      }
+    }
     return { ok: false, reason: 'インベントリに空きがありません' };
   }
   return { ok: true };
@@ -280,13 +525,14 @@ export function reinforceEquipmentSlot(
   slot: InventorySlot,
   player: PlayerState,
   nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
 ): { ok: boolean; reason?: string } {
   const def = getItemDef(slot.itemId);
   if (!def || !def.maxDurability || !def.reinforceMaterialId || !def.reinforceCost) {
     return { ok: false, reason: 'このアイテムは補強できません' };
   }
 
-  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests);
+  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
   const need = def.reinforceCost;
   if ((counts.get(def.reinforceMaterialId) ?? 0) < need) {
     const matName = getItemDef(def.reinforceMaterialId)?.name ?? def.reinforceMaterialId;
@@ -299,6 +545,7 @@ export function reinforceEquipmentSlot(
     player.hotbar,
     player.inventory,
     nearbyChests,
+    pouches,
   );
 
   slot.maxDurability = def.maxDurability;
@@ -339,14 +586,38 @@ export interface ComputedPlayerStats {
   hungerStrideBonus: number;
 }
 
-export function computePlayerStats(player: PlayerState): ComputedPlayerStats {
+export function computePlayerStats(
+  player: PlayerState,
+  activeSoulIds: string[] = [],
+): ComputedPlayerStats {
   const loadout = getActiveLoadout(player);
   const reinforceMult = 1 + MINING_CONFIG.reinforceStatBonus;
   const skillBonuses = computeSkillBonuses(player.skills ?? createInitialSkillsState());
   const food = player.activeFoodBuff?.buffs;
 
-  let armor = skillBonuses.armorFlat + (food?.armorFlat ?? 0);
-  let maxHpBonus = skillBonuses.maxHpFlat + (player.permanentMaxHpBonus ?? 0);
+  // Aggregate active Toggleable Boss Souls (Arc 2-5)
+  let soulArmorFlat = 0;
+  let soulMaxHp = 0;
+  let soulDamagePct = 0;
+  let soulMiningPct = 0;
+  let soulMoveSpeedPct = 0;
+  let soulCritPct = 0;
+  let soulHpRegen = 0;
+  for (const soulId of activeSoulIds) {
+    const boss = SOUL_BOSS_DEFS.get(soulId);
+    const b = boss?.soulBuffs;
+    if (!b) continue;
+    if (b.armorFlat) soulArmorFlat += b.armorFlat;
+    if (b.maxHpBonus) soulMaxHp += b.maxHpBonus;
+    if (b.damagePct) soulDamagePct += b.damagePct;
+    if (b.miningPct) soulMiningPct += b.miningPct;
+    if (b.moveSpeedPct) soulMoveSpeedPct += b.moveSpeedPct;
+    if (b.critPct) soulCritPct += b.critPct;
+    if (b.hpRegenPerSec) soulHpRegen += b.hpRegenPerSec;
+  }
+
+  let armor = skillBonuses.armorFlat + (food?.armorFlat ?? 0) + soulArmorFlat;
+  let maxHpBonus = skillBonuses.maxHpFlat + (player.permanentMaxHpBonus ?? 0) + soulMaxHp;
   let miningFlatBonus = 0;
   let blockReduction = 0;
   let hasShield = false;
@@ -382,12 +653,14 @@ export function computePlayerStats(player: PlayerState): ComputedPlayerStats {
   const styleDamagePct = heldDef?.isRanged
     ? skillBonuses.rangedDamagePct + skillBonuses.magicDamagePct
     : skillBonuses.meleeDamagePct;
-  const totalDamagePct = styleDamagePct + skillBonuses.allDamagePct + (food?.damagePct ?? 0);
+  const totalDamagePct =
+    styleDamagePct + skillBonuses.allDamagePct + (food?.damagePct ?? 0) + soulDamagePct;
   const critChance = Math.min(
     0.85,
     (heldDef?.critChance ? heldDef.critChance * heldMult : 0.05) +
       skillBonuses.critChance +
-      (food?.critPct ?? 0),
+      (food?.critPct ?? 0) +
+      soulCritPct,
   );
 
   // Exact Section 5.3 Hunger Well-Fed (+5%) / Starving (up to -25%) modifiers
@@ -398,13 +671,14 @@ export function computePlayerStats(player: PlayerState): ComputedPlayerStats {
     armor,
     maxHp: Math.round(baseMaxHp * hungerStatus.maxHpMultiplier),
     miningFlatBonus,
-    miningPercentBonus: skillBonuses.miningDamagePct + (food?.miningPct ?? 0),
+    miningPercentBonus: skillBonuses.miningDamagePct + (food?.miningPct ?? 0) + soulMiningPct,
     blockReduction,
     hasShield,
     weaponDamage: Math.round(baseWeaponDamage * (1 + totalDamagePct) * hungerStatus.damageMultiplier),
     critChance,
-    moveSpeedMultiplier: 1 + skillBonuses.moveSpeedPct + (food?.moveSpeedPct ?? 0),
-    hpRegenPerSec: skillBonuses.hpRegenPerSec + (food?.hpRegenPerSec ?? 0),
+    moveSpeedMultiplier:
+      1 + skillBonuses.moveSpeedPct + (food?.moveSpeedPct ?? 0) + soulMoveSpeedPct,
+    hpRegenPerSec: skillBonuses.hpRegenPerSec + (food?.hpRegenPerSec ?? 0) + soulHpRegen,
     wellFedThreshold: hungerStatus.wellFedThreshold,
     hungerDamagePct: hungerStatus.deltaPct,
     hungerStrideBonus: skillBonuses.hungerStrideBonus,

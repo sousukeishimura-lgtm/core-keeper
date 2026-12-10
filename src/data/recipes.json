@@ -557,6 +557,66 @@
         { "itemId": "wood_wall_block", "count": 6 },
         { "itemId": "tin_ingot", "count": 2 }
       ]
+    },
+    {
+      "id": "ranch_feeding_trough",
+      "outputItemId": "feeding_trough",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 1,
+      "category": "ranch",
+      "ingredients": [
+        { "itemId": "wood_wall_block", "count": 6 },
+        { "itemId": "copper_ingot", "count": 2 }
+      ]
+    },
+    {
+      "id": "ranch_hardened_sap",
+      "outputItemId": "hardened_sap",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 2,
+      "category": "ranch",
+      "ingredients": [
+        { "itemId": "slime_gel", "count": 4 },
+        { "itemId": "glow_mushroom", "count": 2 }
+      ]
+    },
+    {
+      "id": "craft_bomb_basic",
+      "outputItemId": "bomb_basic",
+      "outputCount": 3,
+      "station": "workbench",
+      "minTier": 1,
+      "category": "tool",
+      "ingredients": [
+        { "itemId": "slime_gel", "count": 3 },
+        { "itemId": "copper_ore", "count": 2 }
+      ]
+    },
+    {
+      "id": "craft_bomb_large",
+      "outputItemId": "bomb_large",
+      "outputCount": 3,
+      "station": "workbench",
+      "minTier": 3,
+      "category": "tool",
+      "ingredients": [
+        { "itemId": "bomb_basic", "count": 2 },
+        { "itemId": "iron_ingot", "count": 2 }
+      ]
+    },
+    {
+      "id": "craft_bomb_void",
+      "outputItemId": "bomb_void",
+      "outputCount": 3,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "tool",
+      "ingredients": [
+        { "itemId": "bomb_large", "count": 2 },
+        { "itemId": "void_ore", "count": 2 }
+      ]
     }
   ]
 }

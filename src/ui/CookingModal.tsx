@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { ALL_ITEMS, SKILL_CONFIG, getItemDef } from '../data/registry';
+import { countAvailableMaterials, findNearbyEligibleChests } from '../simulation/InventorySystem';
 import { computeSkillBonuses, synthesizeCookedDish } from '../simulation/SurvivalSystem';
 import { HudSnapshot } from '../types/entity';
 import { CookedDishData, FoodQuality, ItemDef } from '../types/item';
@@ -48,19 +49,15 @@ export const CookingModal: React.FC<CookingModalProps> = ({
     [],
   );
 
-  // Count cookable items across player hotbar + bag + nearby chests
+  // Count cookable items across player hotbar + bag + eligible nearby chests (exact same rule as GameEngine)
   const ownedCounts = useMemo(() => {
-    const map = new Map<string, number>();
-    const add = (id: string, c: number) => map.set(id, (map.get(id) ?? 0) + c);
-    for (const s of hud.hotbar) if (s) add(s.itemId, s.count);
-    for (const s of hud.inventory) if (s) add(s.itemId, s.count);
-    for (const chest of hud.chests) {
-      if (Math.hypot(chest.tx - hud.playerX, chest.ty - hud.playerY) <= 10.5) {
-        for (const s of chest.slots) if (s) add(s.itemId, s.count);
-      }
-    }
-    return map;
-  }, [hud.hotbar, hud.inventory, hud.chests, hud.playerX, hud.playerY]);
+    const nearbyChests = findNearbyEligibleChests(
+      Math.floor(hud.playerX),
+      Math.floor(hud.playerY),
+      hud.chests,
+    );
+    return countAvailableMaterials(hud.hotbar, hud.inventory, nearbyChests, hud.pouches);
+  }, [hud.hotbar, hud.inventory, hud.chests, hud.pouches, hud.playerX, hud.playerY]);
 
   const cookingProg = hud.skills.cooking;
   const skillBonuses = useMemo(() => computeSkillBonuses(hud.skills), [hud.skills]);

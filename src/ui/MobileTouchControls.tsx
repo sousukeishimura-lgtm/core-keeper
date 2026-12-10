@@ -72,7 +72,8 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         selectedItem.category === 'bridge' ||
         selectedItem.category === 'station' ||
         selectedItem.category === 'chest' ||
-        selectedItem.category === 'automation'),
+        selectedItem.category === 'automation' ||
+        selectedItem.category === 'ranch'),
   );
   const isDirectionalHeld = Boolean(selectedItem?.directional);
   const isConsumable = Boolean(

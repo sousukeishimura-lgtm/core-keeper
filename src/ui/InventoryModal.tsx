@@ -1,8 +1,13 @@
 import React, { useState } from 'react';
 import { getItemDef } from '../data/registry';
 import { SlotLocationRef } from '../engine/GameEngine';
+import {
+  POUCH_KINDS,
+  POUCH_LABELS,
+  getPouchUpgradeCost,
+} from '../simulation/InventorySystem';
 import { HudSnapshot } from '../types/entity';
-import { EquipSlotKey, InventorySlot } from '../types/item';
+import { EquipSlotKey, InventorySlot, PouchKind } from '../types/item';
 
 interface InventoryModalProps {
   hud: HudSnapshot;
@@ -13,6 +18,8 @@ interface InventoryModalProps {
   onQuickAction: (ref: SlotLocationRef) => void;
   onRenameChest: (chestId: string, label: string) => void;
   onDepositAll: () => void;
+  onStoreToPouches: () => void;
+  onUpgradePouch: (kind: PouchKind) => void;
 }
 
 const EQUIP_LABELS: { key: EquipSlotKey; label: string }[] = [
@@ -24,11 +31,20 @@ const EQUIP_LABELS: { key: EquipSlotKey; label: string }[] = [
   { key: 'ring2', label: '指輪2' },
 ];
 
+const POUCH_TIER_LABEL = {
+  small: '小 (5枠)',
+  medium: '中 (8枠)',
+  large: '大 (10枠)',
+} as const;
+
 function refsEqual(a: SlotLocationRef | null, b: SlotLocationRef): boolean {
   if (!a || a.container !== b.container) return false;
   if (a.container === 'equip' && b.container === 'equip') return a.slotKey === b.slotKey;
   if (a.container === 'chest' && b.container === 'chest') {
     return a.chestId === b.chestId && a.index === b.index;
+  }
+  if (a.container === 'pouch' && b.container === 'pouch') {
+    return a.pouchKind === b.pouchKind && a.index === b.index;
   }
   if ('index' in a && 'index' in b) return a.index === b.index;
   return false;
@@ -43,6 +59,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   onQuickAction,
   onRenameChest,
   onDepositAll,
+  onStoreToPouches,
+  onUpgradePouch,
 }) => {
   const [selectedRef, setSelectedRef] = useState<SlotLocationRef | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<InventorySlot | null>(null);
@@ -85,7 +103,9 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             ? `eq-${ref.slotKey}`
             : ref.container === 'chest'
               ? `ch-${ref.chestId}-${ref.index}`
-              : `${ref.container}-${ref.index}`
+              : ref.container === 'pouch'
+                ? `po-${ref.pouchKind}-${ref.index}`
+                : `${ref.container}-${ref.index}`
         }
         type="button"
         onClick={() => handleSlotClick(ref)}
@@ -94,7 +114,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           onQuickAction(ref);
         }}
         onMouseEnter={() => setHoveredSlot(slot)}
-        className={`relative w-12 h-12 sm:w-12 sm:h-12 rounded-sm flex items-center justify-center cursor-pointer transition-colors ${
+        className={`relative w-12 h-12 sm:w-12 sm:h-12 rounded-sm flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
           isSelected ? 'abyss-slot-active' : 'abyss-slot hover:border-[#c89a4b]/70'
         }`}
         title={def ? `${def.name} (${def.roleHint})` : cornerLabel ?? '空きスロット'}
@@ -140,6 +160,9 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     if (selectedRef.container === 'chest') {
       return openChest?.slots[selectedRef.index] ?? null;
     }
+    if (selectedRef.container === 'pouch') {
+      return hud.pouches[selectedRef.pouchKind]?.slots[selectedRef.index] ?? null;
+    }
     return activeLoadout[selectedRef.slotKey];
   })() : null);
   const inspectDef = inspectSlot ? getItemDef(inspectSlot.itemId) : undefined;
@@ -151,16 +174,17 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="inv-modal-title"
+      data-testid="inventory-modal"
     >
       <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[94dvh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3">
           <div className="min-w-0">
             <h2 id="inv-modal-title" className="font-display text-lg sm:text-xl font-bold text-[#f5ecd7] truncate">
-              インベントリ · 装備ロードアウト
+              インベントリ · 装備 · 4種専用ポーチ
             </h2>
             <p className="text-[11px] sm:text-xs text-[#a9a08d]">
-              タップで選択・入替 / ダブルタップで即時装備・使用・格納
+              タップで選択・入替 / ダブルタップで即時装備・使用・格納（ポーチ内素材も製作に自動使用）
             </p>
           </div>
           <button
@@ -345,6 +369,99 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               </p>
             </div>
           )}
+        </div>
+
+        {/* Phase 5: 4 Scrollable Dedicated Pouches (Ore / Seed / Fish / Valuable) */}
+        <div
+          data-testid="inventory-pouches-section"
+          className="border-t border-[#c89a4b]/25 pt-3 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs sm:text-sm font-bold text-[#f5e7c9]">
+                4種専用ポーチ（スクロール対応 · 拡張 5→8→10枠）
+              </h3>
+              <p className="text-[11px] text-[#9e9684]">
+                鉱石・種・魚・貴重品を自動で分別収納。製作や調理、補強時にそのまま消費できます。
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="pouch-autostore-btn"
+              onClick={onStoreToPouches}
+              className="px-3 py-1.5 text-xs font-bold rounded bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer shrink-0"
+            >
+              対応アイテムを自動収納
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {POUCH_KINDS.map((kind) => {
+              const pouch = hud.pouches[kind];
+              const used = pouch.slots.filter((s) => s !== null).length;
+              const upgrade = getPouchUpgradeCost(pouch.tier);
+
+              return (
+                <div
+                  key={kind}
+                  data-testid={`pouch-panel-${kind}`}
+                  className="bg-[#11151f] border border-[#8c7e66]/25 rounded p-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="text-xs font-bold truncate"
+                        style={{ color: POUCH_LABELS[kind].accentHex }}
+                      >
+                        {POUCH_LABELS[kind].name}
+                      </span>
+                      <span className="text-[10px] font-mono-num text-[#a9a08d]">
+                        {POUCH_TIER_LABEL[pouch.tier]} · {used}/{pouch.slots.length}
+                      </span>
+                    </div>
+                    {upgrade ? (
+                      <button
+                        type="button"
+                        data-testid={`pouch-upgrade-${kind}`}
+                        onClick={() => onUpgradePouch(kind)}
+                        title={upgrade.ingredients
+                          .map((i) => `${getItemDef(i.itemId)?.name ?? i.itemId}×${i.count}`)
+                          .join(' + ')}
+                        className="px-2 py-0.5 text-[10px] font-semibold rounded bg-[#182534] hover:bg-[#22354a] border border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer shrink-0 whitespace-nowrap"
+                      >
+                        拡張→{upgrade.nextSlots}枠 (
+                        {upgrade.ingredients
+                          .map((i) => {
+                            const shortNames: Record<string, string> = {
+                              copper_ingot: '銅塊',
+                              slime_gel: 'ジェル',
+                              iron_ingot: '鉄塊',
+                              ranch_wool: 'ウール',
+                            };
+                            const label =
+                              shortNames[i.itemId] ?? getItemDef(i.itemId)?.name ?? i.itemId;
+                            return `${label}${i.count}`;
+                          })
+                          .join('+')}
+                        )
+                      </button>
+                    ) : (
+                      <span className="text-[10px] font-mono-num text-[#34d399] shrink-0">
+                        最大拡張済
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Horizontally scrollable pouch slots */}
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    {pouch.slots.map((slot, idx) =>
+                      renderSlotCell(slot, { container: 'pouch', pouchKind: kind, index: idx }),
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

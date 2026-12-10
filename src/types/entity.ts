@@ -1,4 +1,11 @@
-import { ChestEntity, CookedDishData, EquipmentLoadout, FoodBuffSpec, InventorySlot } from './item';
+import {
+  ChestEntity,
+  CookedDishData,
+  EquipmentLoadout,
+  FoodBuffSpec,
+  InventorySlot,
+  PlayerPouchesState,
+} from './item';
 import { BiomeId, Direction } from './world';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
@@ -12,6 +19,7 @@ export type ActiveModal =
   | 'cooking'
   | 'worldmap'
   | 'automation'
+  | 'ranch'
   | 'guide';
 
 export type SkillId =
@@ -84,7 +92,27 @@ export interface CookingCodexEntry {
   timesCooked: number;
 }
 
-export type EnemyPolicy = 'leaper' | 'charger' | 'kiter' | 'boss_slime' | 'boss_worm' | 'boss_mage';
+export type EnemyPolicy =
+  | 'leaper'
+  | 'charger'
+  | 'kiter'
+  | 'boss_slime'
+  | 'boss_worm'
+  | 'boss_mage'
+  | 'boss_titan'
+  | 'boss_dragon'
+  | 'boss_commander'
+  | 'boss_void';
+
+export interface BossSoulBuffSpec {
+  damagePct?: number;
+  miningPct?: number;
+  armorFlat?: number;
+  moveSpeedPct?: number;
+  critPct?: number;
+  maxHpBonus?: number;
+  hpRegenPerSec?: number;
+}
 
 export interface EnemyDef {
   id: string;
@@ -105,6 +133,10 @@ export interface EnemyDef {
   primaryHex: string;
   accentHex: string;
   spawnAnchor?: { x: number; y: number };
+  soulId?: string;
+  soulName?: string;
+  soulDescription?: string;
+  soulBuffs?: BossSoulBuffSpec;
   drops: { itemId: string; min: number; max: number; chance: number; guaranteed?: boolean }[];
 }
 
@@ -200,9 +232,86 @@ export interface DroppedItem {
   age: number;
 }
 
+export type CattleFeedType = 'crop' | 'bug' | 'kelp';
+export type CattleColorGene = 'standard' | 'golden' | 'prism' | 'abyssal';
+
+export interface CattleSpeciesDef {
+  id: string;
+  name: string;
+  englishName: string;
+  feedType: CattleFeedType;
+  acceptedFeedIds: string[];
+  produceItemId: string;
+  produceCount: number;
+  breedingCooldownSec: number;
+  rareMutationChance: number;
+  primaryHex: string;
+  accentHex: string;
+  biomeId: BiomeId;
+  isV13New?: boolean;
+  description: string;
+}
+
+export interface CattleEntity {
+  id: string;
+  speciesId: string;
+  name: string;
+  x: number;
+  y: number;
+  homeX: number;
+  homeY: number;
+  isBaby: boolean;
+  hungerMeals: number;
+  digestTimerSec: number;
+  babyMealsDigested: number;
+  cumulativeFeedings: number;
+  breedingEnabled: boolean;
+  breedingCooldownSec: number;
+  colorGene: CattleColorGene;
+  wanderAngle: number;
+  wanderTimer: number;
+  totalProduced: number;
+}
+
+export interface FeedingTroughEntity {
+  key: string;
+  tx: number;
+  ty: number;
+  feedItemId: string | null;
+  count: number;
+}
+
+export interface HardenedSapEntity {
+  key: string;
+  tx: number;
+  ty: number;
+  charges: number;
+  bugTimerSec: number;
+}
+
+export interface SavedCattleData {
+  cattle: CattleEntity[];
+  troughs: FeedingTroughEntity[];
+  saps: HardenedSapEntity[];
+}
+
+export interface ActiveBomb {
+  uid: number;
+  itemId: string;
+  x: number;
+  y: number;
+  fuseRemainingSec: number;
+  maxFuseSec: number;
+  radius: number;
+  wallDamage: number;
+  entityDamage: number;
+  colorHex: string;
+}
+
 export interface BossStatusSummary {
   id: string;
   name: string;
+  arc: number;
   biomeName: string;
   anchorX: number;
   anchorY: number;
@@ -210,6 +319,13 @@ export interface BossStatusSummary {
   defeated: boolean;
   coreItemId: string;
   coreSocketed: boolean;
+  maxHp: number;
+  primaryHex: string;
+  soulId?: string;
+  soulName?: string;
+  soulDescription?: string;
+  soulUnlocked?: boolean;
+  soulActive?: boolean;
 }
 
 export interface ActiveBossHud {
@@ -347,7 +463,7 @@ export interface AutomationHudSummary {
 export interface WorldMapMarker {
   tx: number;
   ty: number;
-  kind: 'chest' | 'station' | 'cooking_pot' | 'boulder' | 'generator';
+  kind: 'chest' | 'station' | 'cooking_pot' | 'boulder' | 'generator' | 'ranch';
   label: string;
 }
 
@@ -390,7 +506,13 @@ export interface HudSnapshot {
   loadouts: [EquipmentLoadout, EquipmentLoadout, EquipmentLoadout];
   hotbar: (InventorySlot | null)[];
   inventory: (InventorySlot | null)[];
+  pouches: PlayerPouchesState;
   chests: ChestEntity[];
+  cattle: CattleEntity[];
+  troughs: FeedingTroughEntity[];
+  saps: HardenedSapEntity[];
+  unlockedSoulIds: string[];
+  activeSoulIds: string[];
   hoveredTileName: string | null;
   hoveredTileHp: { current: number; max: number } | null;
   hoveredTileCoords: { x: number; y: number } | null;
@@ -404,7 +526,7 @@ export interface HudSnapshot {
   muted: boolean;
   lastSavedAt: number | null;
   toastMessage: string | null;
-  nearbyInteractKind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | null;
+  nearbyInteractKind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough' | null;
   placementDir: Direction;
   automationSummary: AutomationHudSummary;
 }

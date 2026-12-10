@@ -9,6 +9,8 @@ interface DebugOverlayProps {
   onGrantAutomationKit: () => void;
   onBuildDemoFactory: () => void;
   onSimulateOfflineHour: () => void;
+  onBuildDemoRanch: () => void;
+  onGrantPhase5Kit: () => void;
   onClose: () => void;
 }
 
@@ -18,7 +20,7 @@ const TELEPORT_PRESETS: { label: string; x: number; y: number }[] = [
   { label: 'ボス2: ヴォルモース', x: 165, y: 22 },
   { label: 'ボス3: アルカノン', x: -250, y: -10 },
   { label: '大障壁 (460, 0)', x: 460, y: 0 },
-  { label: '外周領域 (620, 0)', x: 620, y: 0 },
+  { label: '虚無領域 (1420, 0)', x: 1420, y: 0 },
 ];
 
 /**
@@ -32,6 +34,8 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
   onGrantAutomationKit,
   onBuildDemoFactory,
   onSimulateOfflineHour,
+  onBuildDemoRanch,
+  onGrantPhase5Kit,
   onClose,
 }) => {
   return (
@@ -132,6 +136,22 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
         >
           Phase 4 自動化・論理回路キット付与
         </button>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={onBuildDemoRanch}
+            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#241630] hover:bg-[#332044] border border-[#c084fc]/45 text-[#e9d5ff] cursor-pointer"
+          >
+            全7種デモ牧場
+          </button>
+          <button
+            type="button"
+            onClick={onGrantPhase5Kit}
+            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#2d1818] hover:bg-[#3f2222] border border-[#f87171]/45 text-[#fecaca] cursor-pointer"
+          >
+            Phase 5 キット
+          </button>
+        </div>
       </div>
     </div>
   );

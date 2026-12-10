@@ -152,12 +152,12 @@ export function selectSmartMobileTarget(input: SmartTargetInput): SmartTargetRes
     };
   }
 
-  // 2. Smart mining: strictly pick the CLOSEST mineable wall along the facing direction
+  // 2. Smart mining: scan 360° within miningReach and ALWAYS snap to the CLOSEST mineable block
+  // (tiny facing alignment tie-breaker only breaks near-ties between equidistant blocks)
   const ptx = Math.floor(input.playerX);
   const pty = Math.floor(input.playerY);
   const scanR = Math.ceil(input.miningReach);
-  let bestFrontWall: { tx: number; ty: number; dist: number; score: number } | null = null;
-  let bestWideWall: { tx: number; ty: number; dist: number; score: number } | null = null;
+  let bestWall: { tx: number; ty: number; dist: number; score: number } | null = null;
 
   for (let dy = -scanR; dy <= scanR; dy++) {
     for (let dx = -scanR; dx <= scanR; dx++) {
@@ -171,28 +171,21 @@ export function selectSmartMobileTarget(input: SmartTargetInput): SmartTargetRes
       if (!input.isMineableWallAt(tx, ty)) continue;
 
       const dot = ((cx - input.playerX) * fx + (cy - input.playerY) * fy) / Math.max(0.01, dist);
-      if (dot < 0.1) continue;
-
-      // Primary priority: closest distance; small alignment tie-breaker favors straight-ahead tiles
-      const score = dist - dot * 0.22;
-      if (dot >= 0.45) {
-        if (!bestFrontWall || score < bestFrontWall.score) {
-          bestFrontWall = { tx, ty, dist, score };
-        }
-      } else if (!bestWideWall || score < bestWideWall.score) {
-        bestWideWall = { tx, ty, dist, score };
+      // Primary: exact Euclidean distance to block center. Tie-breaker: ±0.04 max for facing alignment.
+      const score = dist - dot * 0.04;
+      if (!bestWall || score < bestWall.score) {
+        bestWall = { tx, ty, dist, score };
       }
     }
   }
 
-  const chosenWall = bestFrontWall ?? bestWideWall;
-  if (chosenWall) {
+  if (bestWall) {
     return {
       kind: 'wall',
-      wx: chosenWall.tx + 0.5,
-      wz: chosenWall.ty + 0.5,
-      tx: chosenWall.tx,
-      ty: chosenWall.ty,
+      wx: bestWall.tx + 0.5,
+      wz: bestWall.ty + 0.5,
+      tx: bestWall.tx,
+      ty: bestWall.ty,
     };
   }
 
@@ -219,14 +212,16 @@ export function resolveMobileContextAction(params: {
   isRangedWeapon?: boolean;
   isConsumable?: boolean;
   isPlaceable?: boolean;
-  nearbyInteractKind?: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | null;
+  nearbyInteractKind?: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough' | null;
 }): MobileContextAction {
   const primaryLabel =
-    params.heldCategory === 'weapon'
-      ? params.isRangedWeapon
-        ? '魔法'
-        : '攻撃'
-      : '採掘';
+    params.heldCategory === 'bomb'
+      ? '爆破'
+      : params.heldCategory === 'weapon'
+        ? params.isRangedWeapon
+          ? '魔法'
+          : '攻撃'
+        : '採掘';
 
   if (params.nearbyInteractKind === 'core') {
     return { primaryLabel, secondaryLabel: '奉納', secondaryAccent: 'interact' };
@@ -245,6 +240,9 @@ export function resolveMobileContextAction(params: {
   }
   if (params.nearbyInteractKind === 'arm') {
     return { primaryLabel, secondaryLabel: '設定', secondaryAccent: 'interact' };
+  }
+  if (params.nearbyInteractKind === 'trough') {
+    return { primaryLabel, secondaryLabel: '牧場', secondaryAccent: 'interact' };
   }
   if (params.isPlaceable) {
     return { primaryLabel, secondaryLabel: '設置', secondaryAccent: 'place' };

@@ -76,7 +76,21 @@ test('Smart mobile target locks onto nearest enemy in range and snaps to forward
     isMineableWallAt: (tx, ty) => (tx === 6 && ty === 5) || (tx === 7 && ty === 5) || (tx === 4 && ty === 5),
   });
   assert.equal(diagWall.tx, 6);
-  assert.equal(diagWall.ty, 5);
+  // Closest block ALWAYS wins (360°), even if a farther block sits straight ahead
+  const nearest360 = selectSmartMobileTarget({
+    playerX: 5.5,
+    playerY: 5.5,
+    facingX: 0,
+    facingY: -1,
+    aimRange: 2.2,
+    miningReach: 2.8,
+    preferCombat: false,
+    enemies: [],
+    isMineableWallAt: (tx, ty) => (tx === 5 && ty === 3) || (tx === 6 && ty === 5),
+  });
+  assert.equal(nearest360.kind, 'wall');
+  assert.equal(nearest360.tx, 6);
+  assert.equal(nearest360.ty, 5);
 });
 
 test('Mobile context action adapts labels to nearby stations, placeables, and food', () => {

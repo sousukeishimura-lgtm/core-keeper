@@ -82,6 +82,9 @@ export enum OverlayId {
   OreBoulderIron = 66,
   OreBoulderGold = 67,
   OreBoulderCrimson = 68,
+  // Phase 5 ranching & live-bug sap overlays
+  FeedingTrough = 70,
+  HardenedSap = 71,
 }
 
 export type Direction = 0 | 1 | 2 | 3; // 0: North (-Y), 1: East (+X), 2: South (+Y), 3: West (-X)

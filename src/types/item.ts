@@ -18,7 +18,24 @@ export type ItemCategory =
   | 'cooked_food'
   | 'currency'
   | 'boss_core'
-  | 'automation';
+  | 'automation'
+  | 'bomb'
+  | 'seed'
+  | 'fish'
+  | 'valuable'
+  | 'ranch'
+  | 'pouch';
+
+export type PouchKind = 'ore' | 'seed' | 'fish' | 'valuable';
+export type PouchTier = 'small' | 'medium' | 'large';
+
+export interface PouchState {
+  kind: PouchKind;
+  tier: PouchTier;
+  slots: (InventorySlot | null)[];
+}
+
+export type PlayerPouchesState = Record<PouchKind, PouchState>;
 
 export type EquipSlotKey = 'helmet' | 'chest' | 'legs' | 'offhand' | 'ring1' | 'ring2';
 
@@ -81,6 +98,14 @@ export interface ItemDef {
   cookBuffs?: FoodBuffSpec;
   cookPrefix?: string;
   cookSuffix?: string;
+  // Phase 5 bomb, pouch & ranch feed fields
+  bombRadius?: number;
+  bombWallDamage?: number;
+  bombEntityDamage?: number;
+  bombFuseSec?: number;
+  pouchKind?: PouchKind;
+  pouchTier?: PouchTier;
+  feedKind?: 'crop' | 'bug' | 'kelp';
   iconTile: number;
   accentHex: string;
 }
@@ -116,6 +141,6 @@ export interface RecipeDef {
   outputCount: number;
   station: 'hand' | 'workbench' | 'furnace';
   minTier: number; // 0 = hand, 1..8 = workbench tiers (higher includes all lower)
-  category: 'station' | 'tool' | 'weapon' | 'armor' | 'material' | 'build' | 'automation';
+  category: 'station' | 'tool' | 'weapon' | 'armor' | 'material' | 'build' | 'automation' | 'ranch';
   ingredients: RecipeIngredient[];
 }

@@ -1008,6 +1008,218 @@
       "placeOverlayId": 63,
       "iconTile": 145,
       "accentHex": "#0891b2"
+    },
+    {
+      "id": "feeding_trough",
+      "name": "牧場の餌箱",
+      "category": "ranch",
+      "roleHint": "牧場に設置して家畜へ自動給餌（右クリックで補充）",
+      "maxStack": 99,
+      "placeOverlayId": 70,
+      "iconTile": 151,
+      "accentHex": "#d97706"
+    },
+    {
+      "id": "hardened_sap",
+      "name": "硬質樹液",
+      "category": "ranch",
+      "roleHint": "設置すると活き虫を自動発生させ虫食家畜へ供給（消費型）",
+      "maxStack": 99,
+      "placeOverlayId": 71,
+      "iconTile": 152,
+      "accentHex": "#f59e0b"
+    },
+    {
+      "id": "bomb_basic",
+      "name": "採掘爆弾",
+      "category": "bomb",
+      "roleHint": "3×3範囲の壁と敵を爆破（爆発スキルXP獲得）",
+      "maxStack": 99,
+      "bombRadius": 1.75,
+      "bombWallDamage": 240,
+      "bombEntityDamage": 85,
+      "bombFuseSec": 1.35,
+      "iconTile": 153,
+      "accentHex": "#f97316"
+    },
+    {
+      "id": "bomb_large",
+      "name": "大型採掘爆弾",
+      "category": "bomb",
+      "roleHint": "5×5広範囲を爆破する高火力爆弾",
+      "maxStack": 99,
+      "bombRadius": 2.75,
+      "bombWallDamage": 560,
+      "bombEntityDamage": 175,
+      "bombFuseSec": 1.5,
+      "iconTile": 154,
+      "accentHex": "#ef4444"
+    },
+    {
+      "id": "bomb_void",
+      "name": "虚無爆弾",
+      "category": "bomb",
+      "roleHint": "星晶・古化石の壁も吹き飛ばす究極の5×5爆弾",
+      "maxStack": 99,
+      "bombRadius": 3.0,
+      "bombWallDamage": 1400,
+      "bombEntityDamage": 320,
+      "bombFuseSec": 1.3,
+      "iconTile": 155,
+      "accentHex": "#a855f7"
+    },
+    {
+      "id": "ranch_milk",
+      "name": "洞窟ミルク",
+      "category": "ingredient",
+      "roleHint": "洞窟ウシの産物 · 食材 (+22満腹 / 防御+12)",
+      "maxStack": 999,
+      "hungerRestore": 22,
+      "hpRestore": 24,
+      "isCookable": true,
+      "cookPrefix": "濃厚ミルク",
+      "cookSuffix": "のクリームシチュー",
+      "cookBuffs": { "armorFlat": 12, "hpRegenPerSec": 1.5, "durationSec": 150 },
+      "iconTile": 156,
+      "accentHex": "#f8fafc"
+    },
+    {
+      "id": "ranch_wool",
+      "name": "綿毛ウール",
+      "category": "material",
+      "roleHint": "綿毛ヤギの産物 · ポーチ拡張・装備素材",
+      "maxStack": 999,
+      "iconTile": 157,
+      "accentHex": "#e2e8f0"
+    },
+    {
+      "id": "ranch_shell_plate",
+      "name": "硬甲プレート",
+      "category": "material",
+      "roleHint": "苔甲アルマジロの産物 · 高耐久クラフト素材",
+      "maxStack": 999,
+      "iconTile": 158,
+      "accentHex": "#84cc16"
+    },
+    {
+      "id": "ranch_egg",
+      "name": "地底タマゴ",
+      "category": "ingredient",
+      "roleHint": "熾火ドードーの産物 · 食材 (+24満腹 / 攻撃+12%)",
+      "maxStack": 999,
+      "hungerRestore": 24,
+      "hpRestore": 22,
+      "isCookable": true,
+      "cookPrefix": "黄金卵",
+      "cookSuffix": "のオムレツ",
+      "cookBuffs": { "damagePct": 0.12, "critPct": 0.05, "durationSec": 150 },
+      "iconTile": 159,
+      "accentHex": "#fde047"
+    },
+    {
+      "id": "ranch_mucus_amber",
+      "name": "琥珀粘液",
+      "category": "valuable",
+      "roleHint": "琥珀カタツムリの産物 · 貴重品ポーチ収納可",
+      "maxStack": 999,
+      "iconTile": 160,
+      "accentHex": "#f59e0b"
+    },
+    {
+      "id": "ranch_prism_dust",
+      "name": "輝翅の鱗粉",
+      "category": "valuable",
+      "roleHint": "輝翅モス(v1.3)の産物 · 貴重品ポーチ収納可",
+      "maxStack": 999,
+      "iconTile": 161,
+      "accentHex": "#c084fc"
+    },
+    {
+      "id": "ranch_kelp_pearl",
+      "name": "深海真珠",
+      "category": "valuable",
+      "roleHint": "潮汐ケルピーの産物 · 貴重品ポーチ収納可",
+      "maxStack": 999,
+      "iconTile": 162,
+      "accentHex": "#38bdf8"
+    },
+    {
+      "id": "live_bug",
+      "name": "発光ムシ",
+      "category": "ranch",
+      "roleHint": "活き虫（虫食家畜の好物）",
+      "maxStack": 999,
+      "feedKind": "bug",
+      "iconTile": 163,
+      "accentHex": "#a3e635"
+    },
+    {
+      "id": "glow_kelp",
+      "name": "深海ケルプ",
+      "category": "ingredient",
+      "roleHint": "海藻（潮汐ケルピーの好物 / 食材 +18満腹）",
+      "maxStack": 999,
+      "hungerRestore": 18,
+      "hpRestore": 18,
+      "isCookable": true,
+      "feedKind": "kelp",
+      "cookPrefix": "潮香",
+      "cookSuffix": "の海藻スープ",
+      "cookBuffs": { "moveSpeedPct": 0.1, "hpRegenPerSec": 1.8, "durationSec": 140 },
+      "iconTile": 164,
+      "accentHex": "#14b8a6"
+    },
+    {
+      "id": "cave_berry_seed",
+      "name": "洞窟ベリーの種",
+      "category": "seed",
+      "roleHint": "種ポーチ収納可 · 農作物の種",
+      "maxStack": 999,
+      "iconTile": 165,
+      "accentHex": "#fb7185"
+    },
+    {
+      "id": "glow_kelp_seed",
+      "name": "深海ケルプの種",
+      "category": "seed",
+      "roleHint": "種ポーチ収納可 · 海藻の種",
+      "maxStack": 999,
+      "iconTile": 166,
+      "accentHex": "#2dd4bf"
+    },
+    {
+      "id": "ancient_gem",
+      "name": "古代の結晶宝玉",
+      "category": "valuable",
+      "roleHint": "貴重品ポーチ収納可 · 希少な古代宝石",
+      "maxStack": 999,
+      "iconTile": 167,
+      "accentHex": "#f472b6"
+    },
+    {
+      "id": "abyssal_fish",
+      "name": "深淵の虹魚",
+      "category": "fish",
+      "roleHint": "魚ポーチ収納可 · 極上食材 (+28満腹 / 採掘+20%)",
+      "maxStack": 999,
+      "hungerRestore": 28,
+      "hpRestore": 32,
+      "isCookable": true,
+      "isGolden": true,
+      "cookPrefix": "虹鱗",
+      "cookSuffix": "の極上ポワレ",
+      "cookBuffs": { "miningPct": 0.2, "critPct": 0.1, "durationSec": 180 },
+      "iconTile": 168,
+      "accentHex": "#38bdf8"
+    },
+    {
+      "id": "void_core_key",
+      "name": "虚無の星核",
+      "category": "valuable",
+      "roleHint": "統治者・終焉ボス撃破の証（貴重品ポーチ収納可）",
+      "maxStack": 99,
+      "iconTile": 173,
+      "accentHex": "#c084fc"
     }
   ]
 }

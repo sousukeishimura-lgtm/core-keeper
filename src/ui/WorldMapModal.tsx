@@ -28,6 +28,7 @@ const DISTANCE_RINGS: { radius: number; label: string; color: string; dashed?: b
   { radius: 1000, label: '1000: 輝晶の境', color: 'rgba(129, 140, 248, 0.40)', dashed: true },
   { radius: 1200, label: '1200: 溶岩深淵', color: 'rgba(249, 115, 22, 0.40)', dashed: true },
   { radius: 1320, label: '1320: 最果ての通路', color: 'rgba(232, 121, 249, 0.40)', dashed: true },
+  { radius: 1460, label: '1460: 虚無領域', color: 'rgba(192, 132, 252, 0.50)', dashed: true },
 ];
 
 export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) => {
@@ -217,7 +218,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
       }
     }
 
-    // 5. Placed Structure Markers (Chests, Cooking Pots, Workbenches)
+    // 5. Placed Structure Markers (Chests, Cooking Pots, Workbenches, Ranch)
     for (const m of data.markers) {
       const sx = toScreenX(m.tx + 0.5);
       const sy = toScreenY(m.ty + 0.5);
@@ -227,33 +228,39 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
           ? '#fb923c'
           : m.kind === 'chest'
             ? '#f59e0b'
-            : '#34d399';
+            : m.kind === 'ranch'
+              ? '#c084fc'
+              : '#34d399';
       ctx.fillRect(sx - 3, sy - 3, 6, 6);
       ctx.strokeStyle = '#090b10';
       ctx.lineWidth = 1;
       ctx.strokeRect(sx - 3, sy - 3, 6, 6);
     }
 
-    // 6. Arc 1 Boss Anchor Markers
+    // 6. All 20 Boss Anchor Markers (Arc 1-5; tidy labels so zoomed-out wide map stays legible)
     for (const boss of data.bossSummaries) {
       const sx = toScreenX(boss.anchorX + 0.5);
       const sy = toScreenY(boss.anchorY + 0.5);
       if (sx < -40 || sy < -40 || sx > width + 40 || sy > height + 40) continue;
+      const r = boss.arc === 1 || boss.arc === 4 ? 6 : 5;
       ctx.beginPath();
-      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
-      ctx.fillStyle = boss.defeated ? '#475569' : '#f43f5e';
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fillStyle = boss.defeated ? '#475569' : boss.primaryHex || '#f43f5e';
       ctx.fill();
-      ctx.strokeStyle = '#fef08a';
+      ctx.strokeStyle = boss.soulId ? '#e9d5ff' : '#fef08a';
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      const bossLabel = `${boss.name}${boss.defeated ? ' (撃破)' : ''}`;
-      ctx.font = '11px "Noto Sans JP", sans-serif';
-      ctx.strokeStyle = 'rgba(8, 10, 15, 0.95)';
-      ctx.lineWidth = 3;
-      ctx.strokeText(bossLabel, sx + 9, sy + 4);
-      ctx.fillStyle = boss.defeated ? '#94a3b8' : '#fecdd3';
-      ctx.fillText(bossLabel, sx + 9, sy + 4);
+      const showLabel = boss.arc === 1 || zoom >= 0.65 || boss.id === 'abyssal_eclipse';
+      if (showLabel) {
+        const bossLabel = `${boss.name}${boss.defeated ? ' (撃破)' : ''}`;
+        ctx.font = '11px "Noto Sans JP", sans-serif';
+        ctx.strokeStyle = 'rgba(8, 10, 15, 0.95)';
+        ctx.lineWidth = 3;
+        ctx.strokeText(bossLabel, sx + 8, sy + 4);
+        ctx.fillStyle = boss.defeated ? '#94a3b8' : '#fecdd3';
+        ctx.fillText(bossLabel, sx + 8, sy + 4);
+      }
     }
 
     // 7. Core Sanctuary (0, 0) Marker
@@ -532,6 +539,9 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 bg-[#f59e0b] inline-block" /> チェスト
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 bg-[#c084fc] inline-block" /> 牧場
             </span>
           </div>
 

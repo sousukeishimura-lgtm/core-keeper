@@ -223,7 +223,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-[#a9a08d]">360° 盾ガード</dt>
-                        <dd className="font-mono-num text-[#f5ecd7]">右クリック長押し（盾装備時）</dd>
+                        <dd className="font-mono-num text-[#f5ecd7]">Spaceキー長押し（盾装備時）</dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-[#a9a08d]">ホットバー選択</dt>
@@ -264,7 +264,11 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                         <dd className="font-mono-num text-[#22d3ee]">U</dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-[#a9a08d]">ボス追跡・コア奉納</dt>
+                        <dt className="text-[#a9a08d]">牧場管理 (全7種家畜)</dt>
+                        <dd className="font-mono-num text-[#d8b4fe]">V</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-[#a9a08d]">全20体ボス・コア・魂</dt>
                         <dd className="font-mono-num text-[#7dd3fc]">B</dd>
                       </div>
                       <div className="flex justify-between gap-2">
@@ -284,8 +288,8 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                     <h3 className="text-xs font-bold text-[#f5e7c9]">タッチ基本操作</h3>
                     <ul className="space-y-1.5 text-xs text-[#d2c9b6] leading-relaxed">
                       <li>左移動エリア（左真ん中〜左下）: タップし続けるだけでその方向へ即移動、そのまま指を滑らせると360°自在に方向転換</li>
-                      <li>右メインボタン（採掘/攻撃）: 向いている方向で最も近い壁・敵へ自動照準！長押しで連続採掘・攻撃できます</li>
-                      <li>サブボタン（設置/調べる/食べる）: 手持ちアイテムや近くの設備に合わせて自動変化</li>
+                      <li>右メインボタン（採掘/攻撃/爆破）: 周囲360°で最も近いブロックへ自動で標準が合います！長押しで連続採掘できます</li>
+                      <li>サブボタン（設置/調べる/食べる/牧場）: 手持ちアイテムや近くの設備に合わせて自動変化</li>
                       <li>ガードボタン: 押し続けて360°盾防御（ダメージ大幅軽減）</li>
                       <li>方向回転ボタン: ドリル・コンベア・アーム装備中に右上へ表示</li>
                     </ul>
@@ -329,9 +333,16 @@ export const GuideModal: React.FC<GuideModalProps> = ({
               </div>
 
               <div className="bg-[#11151f] border border-[#38bdf8]/30 rounded p-3.5 space-y-1.5">
-                <h3 className="text-xs sm:text-sm font-bold text-[#7dd3fc]">4. 12スキル・ロードアウト・ボス進行</h3>
+                <h3 className="text-xs sm:text-sm font-bold text-[#7dd3fc]">4. 全20体ボス・タイタンソウル &amp; 爆弾</h3>
                 <p className="text-xs text-[#c7beab] leading-relaxed">
-                  採掘・近接・料理などの行動で12スキルが成長し、5レベルごとにタレントを獲得できます。第1幕ボス3体（ゲルモナス・ヴォルモース・アルカノン）を倒し、コアを聖域の台座へ奉納すると外周の大障壁が開きます。
+                  第1幕〜第5幕（虚無領域含む全20体）のボスに挑戦できます。タイタンソウルを持つボスを倒すとB画面で強力な魂バフをON/OFFできます。また爆弾（3×3 / 5×5 / 虚無爆弾）で硬い壁を一気に掘削できます。
+                </p>
+              </div>
+
+              <div className="bg-[#11151f] border border-[#c084fc]/35 rounded p-3.5 space-y-1.5 sm:col-span-2">
+                <h3 className="text-xs sm:text-sm font-bold text-[#e9d5ff]">5. 全7種家畜の牧場(V) &amp; 4種専用ポーチ(I)</h3>
+                <p className="text-xs text-[#c7beab] leading-relaxed">
+                  牧場管理(V)では作物食3種・生きた虫食3種（v1.3新種プリズムモス含む）・ケルプ食1種の全7種を飼育・繁殖できます。成体は10分毎に2食消費して産物を落とし、幼体は20分毎1食×8回で成長します。インベントリ(I)下部の鉱石・種・魚・貴重品ポーチ（5→8→10枠拡張）は製作・調理素材として直接消費可能です。
                 </p>
               </div>
             </div>

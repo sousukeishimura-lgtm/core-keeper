@@ -16,6 +16,7 @@ interface HudOverlayProps {
   onToggleCooking: () => void;
   onToggleWorldMap: () => void;
   onToggleAutomation: () => void;
+  onToggleRanch: () => void;
   onToggleGuide: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
@@ -35,6 +36,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onToggleCooking,
   onToggleWorldMap,
   onToggleAutomation,
+  onToggleRanch,
   onToggleGuide,
   onToggleMute,
   onTogglePause,
@@ -153,6 +155,12 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               <span className="font-mono-num shrink-0">
                 {Math.ceil(hud.activeFoodBuff.remainingSec)}s
               </span>
+            </div>
+          )}
+          {hud.activeSoulIds.length > 0 && (
+            <div className="text-[10px] sm:text-[11px] text-[#d8b4fe] border-t border-[#c084fc]/25 pt-1 flex items-center justify-between gap-2">
+              <span className="truncate">タイタンソウル展開中</span>
+              <span className="font-mono-num shrink-0">{hud.activeSoulIds.length}種</span>
             </div>
           )}
           {hud.blocking && (
@@ -358,14 +366,14 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     setMobileMenuOpen(false);
                     onToggleGuide();
                   }}
-                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded bg-[#231d13] border border-[#e2a94b]/55 flex items-center justify-between text-xs font-semibold text-[#fde68a] cursor-pointer"
+                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded bg-[#231d13] border border-[#e2a94b]/55 flex items-center justify-between gap-2 text-xs font-semibold text-[#fde68a] cursor-pointer"
                 >
                   <span>冒険ガイド・操作説明</span>
                   <span className="font-mono-num text-[11px] text-[#e2a94b]">
                     {guideState.completedCount}/{guideState.totalCount}
                   </span>
                 </button>
-                <div className="grid grid-cols-4 gap-1.5">
+                <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   data-testid="hud-skills-btn"
@@ -424,6 +432,18 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 >
                   <span className="font-display text-xs font-bold leading-none">U</span>
                   <span className="text-[9px] leading-tight">自動化</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="hud-ranch-btn"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onToggleRanch();
+                  }}
+                  className="w-11 h-11 rounded bg-[#141925] border border-[#c084fc]/50 flex flex-col items-center justify-center text-[#d8b4fe] cursor-pointer"
+                >
+                  <span className="font-display text-xs font-bold leading-none">V</span>
+                  <span className="text-[9px] leading-tight">牧場</span>
                 </button>
                 <button
                   type="button"
@@ -607,8 +627,23 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               </button>
             </div>
 
-            {/* System Controls (Save / Mute / Pause) */}
+            {/* System Controls (Ranch / Save / Mute / Pause) */}
             <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="hud-ranch-btn"
+                aria-label="牧場管理・全7種家畜 (V)"
+                title="牧場管理・全7種家畜 (V)"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleRanch();
+                }}
+                className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#d8b4fe] hover:text-[#f3e8ff] hover:border-[#c084fc]/70 transition-colors cursor-pointer"
+              >
+                <span className="font-display text-xs font-bold">V</span>
+              </button>
+
               <button
                 type="button"
                 tabIndex={-1}

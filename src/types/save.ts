@@ -1,5 +1,12 @@
-import { ActiveFoodBuff, CookingCodexEntry, SavedAutomationData, SkillsState } from './entity';
-import { ChestEntity, EquipmentLoadout, InventorySlot } from './item';
+import {
+  ActiveFoodBuff,
+  CookingCodexEntry,
+  CookingPotState,
+  SavedAutomationData,
+  SavedCattleData,
+  SkillsState,
+} from './entity';
+import { ChestEntity, EquipmentLoadout, InventorySlot, PlayerPouchesState } from './item';
 import { WorldConfig } from './world';
 
 export interface SavedPlayerData {
@@ -24,6 +31,7 @@ export interface SavedPlayerData {
   loadouts?: [EquipmentLoadout, EquipmentLoadout, EquipmentLoadout];
   hotbar: (InventorySlot | null)[];
   inventory: (InventorySlot | null)[];
+  pouches?: PlayerPouchesState;
   tilesMined: number;
   blocksPlaced: number;
   enemiesDefeated?: number;
@@ -39,8 +47,12 @@ export interface SavedWorldMeta {
   chests?: ChestEntity[];
   defeatedBossIds?: string[];
   socketedCoreIds?: string[];
+  unlockedSoulIds?: string[];
+  activeSoulIds?: string[];
   greatBarrierUnlocked?: boolean;
+  cookingPot?: CookingPotState;
   automation?: SavedAutomationData;
+  cattle?: SavedCattleData;
 }
 
 export interface ExportedChunkEntry {

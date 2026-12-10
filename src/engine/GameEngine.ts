@@ -1,12 +1,15 @@
 import {
-  ARC1_BOSSES,
+  ALL_BOSSES,
+  CATTLE_CONFIG,
   MINING_CONFIG,
   RECIPE_DEFS,
   SKILL_CONFIG,
+  SOUL_BOSS_DEFS,
   createEmptyLoadout,
   createStarterHotbar,
   createStarterInventory,
   getBiomeDef,
+  getCattleSpeciesDef,
   getEnemyDef,
   getGroundDef,
   getItemDef,
@@ -26,25 +29,40 @@ import {
   tileKey,
 } from '../simulation/AutomationSystem';
 import {
+  createDemoRanchState,
+  feedCattle,
+  stepCattleSimulation,
+} from '../simulation/CattleSystem';
+import {
   computeIncomingDamage,
   computeOutgoingDamage,
   getScaledEnemyStats,
   rollEnemyDrops,
 } from '../simulation/CombatSystem';
 import {
+  POUCH_KINDS,
+  POUCH_LABELS,
   addCookedDishToPlayer,
   addItemToPlayer,
+  addItemToPouches,
   addItemToSlots,
+  canMergeSlots,
+  classifyItemToPouch,
   computePlayerStats,
   consumeItemAcrossSources,
   consumeSlotDurability,
   countAvailableMaterials,
   craftRecipe,
   createChestEntity,
+  createInitialPouches,
   createInventorySlot,
   findNearbyEligibleChests,
   getActiveLoadout,
+  normalizePouches,
   reinforceEquipmentSlot,
+  storeMatchingItemsToPouches,
+  transferSlotToSlots,
+  upgradePouchTier,
 } from '../simulation/InventorySystem';
 import {
   applyMiningHit,
@@ -79,6 +97,7 @@ import {
 import { parseImportedSaveFile, serializeSaveBundleToGzip, triggerFileDownload } from '../storage/ExportImport';
 import { SaveManager } from '../storage/SaveManager';
 import {
+  ActiveBomb,
   ActiveBossHud,
   ActiveModal,
   BossStatusSummary,
@@ -91,10 +110,18 @@ import {
   HudSnapshot,
   PlayerState,
   ProjectileInstance,
+  SavedCattleData,
   SkillId,
   WorldMapMarker,
 } from '../types/entity';
-import { ChestEntity, EquipSlotKey, EquipmentLoadout, InventorySlot } from '../types/item';
+import {
+  ChestEntity,
+  EquipSlotKey,
+  EquipmentLoadout,
+  InventorySlot,
+  PlayerPouchesState,
+  PouchKind,
+} from '../types/item';
 import { SavedWorldMeta } from '../types/save';
 import {
   ActiveWallDamage,
@@ -132,7 +159,8 @@ export type SlotLocationRef =
   | { container: 'hotbar'; index: number }
   | { container: 'inventory'; index: number }
   | { container: 'chest'; chestId: string; index: number }
-  | { container: 'equip'; slotKey: EquipSlotKey };
+  | { container: 'equip'; slotKey: EquipSlotKey }
+  | { container: 'pouch'; pouchKind: PouchKind; index: number };
 
 export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
@@ -256,6 +284,14 @@ export class GameEngine {
   private lastDoorLightSignature = '';
   private touchModeActive = false;
 
+  // Phase 5: 7-Species Cattle Ranching, 4 Scrollable Pouches, Bombs & Toggleable Boss Souls
+  private pouches: PlayerPouchesState = createInitialPouches('small');
+  private cattleData: SavedCattleData = { cattle: [], troughs: [], saps: [] };
+  private activeBombs: ActiveBomb[] = [];
+  private nextBombUid = 1;
+  private unlockedSoulIds = new Set<string>();
+  private activeSoulIds = new Set<string>();
+
   constructor(container: HTMLElement, callbacks: EngineCallbacks, autoStart = false) {
     this.cb = callbacks;
     this.saveManager = new SaveManager();
@@ -281,6 +317,7 @@ export class GameEngine {
       onToggleCooking: () => this.toggleModal('cooking'),
       onToggleWorldMap: () => this.toggleModal('worldmap'),
       onToggleAutomation: () => this.toggleModal('automation'),
+      onToggleRanch: () => this.toggleModal('ranch'),
       onToggleGuide: () => this.toggleModal('guide'),
       onRotatePlacement: () => this.rotatePlacementDir(),
       onCycleLoadout: () => this.switchLoadout((this.player.activeLoadoutIndex + 1) % 3),
@@ -310,7 +347,7 @@ export class GameEngine {
     loadouts[0].offhand = createInventorySlot('wooden_shield', 1);
 
     const skills = createInitialSkillsState();
-    return {
+    const player: PlayerState = {
       x: 0.5,
       y: 3.2,
       vx: 0,
@@ -346,6 +383,10 @@ export class GameEngine {
       blocksPlaced: 0,
       enemiesDefeated: 0,
     };
+    const initStats = computePlayerStats(player);
+    player.maxHp = initStats.maxHp;
+    player.hp = initStats.maxHp;
+    return player;
   }
 
   private initWorker(): void {
@@ -430,7 +471,31 @@ export class GameEngine {
       }
       this.defeatedBossIds = new Set(saved.defeatedBossIds ?? []);
       this.socketedCoreIds = new Set(saved.socketedCoreIds ?? []);
+      this.unlockedSoulIds = new Set(saved.unlockedSoulIds ?? []);
+      this.activeSoulIds = new Set(saved.activeSoulIds ?? []);
       this.greatBarrierUnlocked = Boolean(saved.greatBarrierUnlocked);
+      this.pouches = normalizePouches(saved.player.pouches);
+      const restoredStats = this.getPlayerStats();
+      this.player.maxHp = restoredStats.maxHp;
+      this.player.hp = Math.min(this.player.hp, restoredStats.maxHp);
+      if (saved.cattle) {
+        this.cattleData = {
+          cattle: (saved.cattle.cattle ?? []).map((c) => ({ ...c })),
+          troughs: (saved.cattle.troughs ?? []).map((t) => ({ ...t })),
+          saps: (saved.cattle.saps ?? []).map((s) => ({ ...s })),
+        };
+      }
+      const restoredWithSouls = this.getPlayerStats();
+      this.player.maxHp = restoredWithSouls.maxHp;
+      this.player.hp = Math.min(this.player.hp, restoredWithSouls.maxHp);
+      if (saved.cookingPot) {
+        this.cookingPot = {
+          input1: saved.cookingPot.input1 ?? null,
+          input2: saved.cookingPot.input2 ?? null,
+          outputDish: saved.cookingPot.outputDish ?? null,
+          outputCount: saved.cookingPot.outputCount ?? 0,
+        };
+      }
       if (saved.automation) {
         this.automation.deserialize(saved.automation);
       }
@@ -566,12 +631,51 @@ export class GameEngine {
     if (modal !== 'inventory') {
       this.openChestId = null;
     }
+    if (modal !== 'crafting') {
+      this.craftStationCoords = null;
+    }
     if (modal !== 'none') {
       this.input.clearHeld();
-    } else if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
+    } else {
+      this.input.pointerInside = false;
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      this.refreshSmartHoverPreview();
     }
     this.emitHud(true);
+  }
+
+  private refreshSmartHoverPreview(): void {
+    const heldSlot = this.player.hotbar[this.player.selectedHotbarIndex];
+    const heldItem = heldSlot ? getItemDef(heldSlot.itemId) : undefined;
+    const smart = selectSmartMobileTarget({
+      playerX: this.player.x,
+      playerY: this.player.y,
+      facingX: this.player.facingX,
+      facingY: this.player.facingY,
+      aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
+      miningReach: MINING_CONFIG.baseMiningReachTiles,
+      preferCombat: heldItem?.category === 'weapon',
+      enemies: this.enemies
+        .filter((e) => e.state !== 'dying')
+        .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
+      isMineableWallAt: (mx, my) => {
+        const wId = getWallId(this.getTile(mx, my));
+        if (wId === WallId.None || wId === WallId.Obsidian) return false;
+        if (wId === WallId.GreatBarrier && !this.greatBarrierUnlocked) return false;
+        return true;
+      },
+    });
+    this.hoveredTile = { x: smart.tx, y: smart.ty };
+    const dist = Math.hypot(smart.tx + 0.5 - this.player.x, smart.ty + 0.5 - this.player.y);
+    const hasWall = getWallId(this.getTile(smart.tx, smart.ty)) !== WallId.None;
+    this.renderer.updateHoverCursor(
+      smart.tx,
+      smart.ty,
+      dist <= MINING_CONFIG.baseMiningReachTiles,
+      hasWall,
+    );
   }
 
   public toggleModal(modal: ActiveModal): void {
@@ -677,9 +781,14 @@ export class GameEngine {
     this.projectiles = [];
     this.defeatedBossIds.clear();
     this.socketedCoreIds.clear();
+    this.unlockedSoulIds.clear();
+    this.activeSoulIds.clear();
     this.greatBarrierUnlocked = false;
     this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0 };
     this.automation.clear();
+    this.pouches = createInitialPouches('small');
+    this.cattleData = { cattle: [], troughs: [], saps: [] };
+    this.activeBombs = [];
     this.mobSpawner.reset();
     this.renderer.clearChunks();
     this.player = this.createDefaultPlayer();
@@ -702,13 +811,13 @@ export class GameEngine {
   }
 
   public respawnAtCore(): void {
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.x = 0.5;
     this.player.y = 3.2;
     this.player.vx = 0;
     this.player.vy = 0;
     this.player.hunger = SKILL_CONFIG.hungerInitial; // Section 5.3: respawn hunger is strictly 70
-    const nextStats = computePlayerStats(this.player);
+    const nextStats = this.getPlayerStats();
     this.player.maxHp = nextStats.maxHp || stats.maxHp;
     this.player.hp = this.player.maxHp;
     this.player.invulnTimer = 2.0;
@@ -754,17 +863,22 @@ export class GameEngine {
   public switchLoadout(index: number): void {
     if (index < 0 || index > 2) return;
     this.player.activeLoadoutIndex = index;
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.showToast(`装備セット ${index + 1} に切替`);
     this.emitHud(true);
   }
 
+  private getPlayerStats() {
+    return computePlayerStats(this.player, Array.from(this.activeSoulIds));
+  }
+
   private readSlot(ref: SlotLocationRef): InventorySlot | null {
     if (ref.container === 'hotbar') return this.player.hotbar[ref.index] ?? null;
     if (ref.container === 'inventory') return this.player.inventory[ref.index] ?? null;
     if (ref.container === 'chest') return this.chests.get(ref.chestId)?.slots[ref.index] ?? null;
+    if (ref.container === 'pouch') return this.pouches[ref.pouchKind].slots[ref.index] ?? null;
     return getActiveLoadout(this.player)[ref.slotKey] ?? null;
   }
 
@@ -774,6 +888,8 @@ export class GameEngine {
     else if (ref.container === 'chest') {
       const c = this.chests.get(ref.chestId);
       if (c) c.slots[ref.index] = val;
+    } else if (ref.container === 'pouch') {
+      this.pouches[ref.pouchKind].slots[ref.index] = val;
     } else {
       getActiveLoadout(this.player)[ref.slotKey] = val;
     }
@@ -782,6 +898,16 @@ export class GameEngine {
   public swapSlots(a: SlotLocationRef, b: SlotLocationRef): void {
     const slotA = this.readSlot(a);
     const slotB = this.readSlot(b);
+
+    // Validate pouch category compatibility
+    if (b.container === 'pouch' && slotA && classifyItemToPouch(slotA.itemId) !== b.pouchKind) {
+      this.showToast(`${POUCH_LABELS[b.pouchKind].name}には対応するアイテムのみ収納できます`);
+      return;
+    }
+    if (a.container === 'pouch' && slotB && classifyItemToPouch(slotB.itemId) !== a.pouchKind) {
+      this.showToast(`${POUCH_LABELS[a.pouchKind].name}には対応するアイテムのみ収納できます`);
+      return;
+    }
 
     // Validate equipment slot compatibility
     if (b.container === 'equip' && slotA) {
@@ -799,10 +925,10 @@ export class GameEngine {
       }
     }
 
-    // Merge stacks if identical and stackable
-    if (slotA && slotB && slotA.itemId === slotB.itemId && a.container !== 'equip' && b.container !== 'equip') {
+    // Merge stacks only if strictly identical (preserving distinct cookedData and durability/reinforcement)
+    if (slotA && slotB && a.container !== 'equip' && b.container !== 'equip' && canMergeSlots(slotA, slotB)) {
       const def = getItemDef(slotA.itemId);
-      if (def && def.maxStack > 1 && slotB.count < def.maxStack) {
+      if (def && slotB.count < def.maxStack) {
         const move = Math.min(slotA.count, def.maxStack - slotB.count);
         slotB.count += move;
         slotA.count -= move;
@@ -814,7 +940,7 @@ export class GameEngine {
 
     this.writeSlot(a, slotB);
     this.writeSlot(b, slotA);
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.emitHud(true);
@@ -826,32 +952,48 @@ export class GameEngine {
     const def = getItemDef(slot.itemId);
     if (!def) return;
 
-    // 1. If clicking an equipped slot, move back to bag
+    // 1. If clicking an equipped slot, move back to bag/hotbar preserving exact durability & reinforcement
     if (ref.container === 'equip') {
-      if (addItemToPlayer(this.player, slot.itemId, slot.count)) {
-        // Preserve durability/reinforcement by placing slot directly in first empty slot
-        const targetArr = this.player.inventory.includes(null) ? this.player.inventory : this.player.hotbar;
-        const idx = targetArr.findIndex((s) => s?.itemId === slot.itemId);
-        if (idx >= 0) targetArr[idx] = { ...slot };
+      let rem = transferSlotToSlots(this.player.inventory, slot);
+      if (rem > 0) {
+        rem = transferSlotToSlots(this.player.hotbar, { ...slot, count: rem });
+      }
+      if (rem === 0) {
         this.writeSlot(ref, null);
+        const stats = this.getPlayerStats();
+        this.player.maxHp = stats.maxHp;
+        this.player.hp = Math.min(this.player.hp, stats.maxHp);
         this.emitHud(true);
+      } else {
+        this.showToast('インベントリに空きがありません');
       }
       return;
     }
 
-    // 2. If chest is open and item is in bag/hotbar -> move to chest (or chest -> bag)
+    // 1.5 If clicking a pouch slot, move back to inventory/hotbar
+    if (ref.container === 'pouch') {
+      let rem = transferSlotToSlots(this.player.inventory, slot);
+      if (rem > 0) rem = transferSlotToSlots(this.player.hotbar, { ...slot, count: rem });
+      if (rem === 0) this.writeSlot(ref, null);
+      else slot.count = rem;
+      this.audio.playPickup();
+      this.emitHud(true);
+      return;
+    }
+
+    // 2. If chest is open and item is in bag/hotbar -> move to chest (or chest -> bag), preserving metadata
     if (this.openChestId) {
       const chest = this.chests.get(this.openChestId);
       if (chest) {
         if (ref.container === 'chest') {
-          const rem = addItemToSlots(this.player.inventory, slot.itemId, slot.count);
+          const rem = transferSlotToSlots(this.player.inventory, slot);
           if (rem === 0) this.writeSlot(ref, null);
           else slot.count = rem;
           this.emitHud(true);
           return;
         }
         if (!def.equipSlot) {
-          const rem = addItemToSlots(chest.slots, slot.itemId, slot.count);
+          const rem = transferSlotToSlots(chest.slots, slot);
           if (rem === 0) this.writeSlot(ref, null);
           else slot.count = rem;
           this.emitHud(true);
@@ -870,7 +1012,7 @@ export class GameEngine {
       const prev = loadout[targetKey];
       loadout[targetKey] = slot;
       this.writeSlot(ref, prev);
-      const stats = computePlayerStats(this.player);
+      const stats = this.getPlayerStats();
       this.player.maxHp = stats.maxHp;
       this.player.hp = Math.min(this.player.hp, stats.maxHp);
       this.audio.playPickup();
@@ -896,7 +1038,7 @@ export class GameEngine {
 
     if (res.leveledUp) {
       const def = getSkillDef(skillId);
-      const stats = computePlayerStats(this.player);
+      const stats = this.getPlayerStats();
       this.player.maxHp = stats.maxHp;
       this.audio.playCraftChime();
       const ptSuffix = res.newTalentPoints > 0 ? ` (+${res.newTalentPoints} タレントP)` : '';
@@ -910,7 +1052,7 @@ export class GameEngine {
       if (res.reason) this.showToast(res.reason);
       return;
     }
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.audio.playPickup();
@@ -923,6 +1065,7 @@ export class GameEngine {
       this.player.hotbar,
       this.player.inventory,
       nearbyChests,
+      this.pouches,
     );
     const coins = counts.get('ancient_coin') ?? 0;
     const res = resetSkillTalents(this.player.skills, skillId, coins);
@@ -936,8 +1079,9 @@ export class GameEngine {
       this.player.hotbar,
       this.player.inventory,
       nearbyChests,
+      this.pouches,
     );
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.audio.playCraftChime();
@@ -975,6 +1119,7 @@ export class GameEngine {
       this.player.hotbar,
       this.player.inventory,
       nearbyChests,
+      this.pouches,
     );
     if (id1 === id2) {
       if ((counts.get(id1) ?? 0) < 2) {
@@ -1007,6 +1152,7 @@ export class GameEngine {
         this.player.hotbar,
         this.player.inventory,
         nearbyChests,
+        this.pouches,
       );
     } else {
       consumeItemAcrossSources(
@@ -1015,6 +1161,7 @@ export class GameEngine {
         this.player.hotbar,
         this.player.inventory,
         nearbyChests,
+        this.pouches,
       );
       consumeItemAcrossSources(
         id2,
@@ -1022,6 +1169,7 @@ export class GameEngine {
         this.player.hotbar,
         this.player.inventory,
         nearbyChests,
+        this.pouches,
       );
     }
 
@@ -1208,7 +1356,7 @@ export class GameEngine {
 
       const hpHeal = Math.round(dish.hpRestore * healMult);
       this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + dish.hungerRestore);
-      const nextStats = computePlayerStats(this.player);
+      const nextStats = this.getPlayerStats();
       this.player.maxHp = nextStats.maxHp;
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + hpHeal + permGained);
 
@@ -1234,7 +1382,7 @@ export class GameEngine {
     const hpHeal = Math.round((def.hpRestore ?? 0) * healMult);
     const hungerGain = def.hungerRestore ?? 0;
     this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + hungerGain);
-    const nextStats = computePlayerStats(this.player);
+    const nextStats = this.getPlayerStats();
     this.player.maxHp = nextStats.maxHp;
     this.player.hp = Math.min(this.player.maxHp, this.player.hp + hpHeal + permGained);
 
@@ -1250,6 +1398,7 @@ export class GameEngine {
     const chest = this.chests.get(chestId);
     if (!chest) return;
     chest.label = label.trim().slice(0, 20) || '木製チェスト';
+    this.syncMarkerAt(chest.tx, chest.ty, OverlayId.WoodenChest);
     this.emitHud(true);
   }
 
@@ -1263,7 +1412,7 @@ export class GameEngine {
       if (!slot) continue;
       const def = getItemDef(slot.itemId);
       if (def?.category === 'boss_core') continue;
-      const rem = addItemToSlots(chest.slots, slot.itemId, slot.count);
+      const rem = transferSlotToSlots(chest.slots, slot);
       if (rem < slot.count) {
         moved++;
         if (rem === 0) this.player.inventory[i] = null;
@@ -1290,7 +1439,7 @@ export class GameEngine {
     const recipe = RECIPE_DEFS.get(recipeId);
     if (!recipe) return;
     const nearbyChests = this.getNearbyChestsForCrafting();
-    const res = craftRecipe(recipe, this.player, nearbyChests);
+    const res = craftRecipe(recipe, this.player, nearbyChests, this.pouches);
     if (res.ok) {
       this.grantSkillXp('crafting', 3);
       const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
@@ -1306,13 +1455,13 @@ export class GameEngine {
     const slot = this.readSlot(ref);
     if (!slot) return;
     const nearbyChests = this.getNearbyChestsForCrafting();
-    const res = reinforceEquipmentSlot(slot, this.player, nearbyChests);
+    const res = reinforceEquipmentSlot(slot, this.player, nearbyChests, this.pouches);
     if (res.ok) {
       this.grantSkillXp('crafting', 5);
       const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
       this.audio.playCraftChime();
       this.showToast(`${name} を補強 (+15%性能 / 耐久200%)`);
-      const stats = computePlayerStats(this.player);
+      const stats = this.getPlayerStats();
       this.player.maxHp = stats.maxHp;
       this.emitHud(true);
     } else if (res.reason) {
@@ -1424,6 +1573,11 @@ export class GameEngine {
       const flags = (cell >>> 28) & 0x0f;
       this.automation.removeDevice(tx, ty);
       this.automation.unregisterFurnace(tx, ty);
+      const oldChestId = `chest_${tx}_${ty}`;
+      if (this.chests.has(oldChestId)) {
+        if (this.openChestId === oldChestId) this.openChestId = null;
+        this.chests.delete(oldChestId);
+      }
       this.setTile(tx, ty, packCell(GroundId.Sanctuary, WallId.None, OverlayId.None, 0, flags));
     };
 
@@ -1460,11 +1614,11 @@ export class GameEngine {
     placeOv(12, -4, OverlayId.RobotArm);
     this.automation.addDevice(12, -4, 'robot_arm', 1);
 
-    placeOv(13, -4, OverlayId.WoodenChest);
     const chestId = `chest_13_-4`;
     const chest = createChestEntity(13, -4);
     chest.label = '自動精錬出荷チェスト';
     this.chests.set(chestId, chest);
+    placeOv(13, -4, OverlayId.WoodenChest);
 
     // Row y = -5: Power spine (Generator + Wires + Electric Lamp)
     placeOv(10, -5, OverlayId.Generator);
@@ -1514,6 +1668,260 @@ export class GameEngine {
     this.playTimeSec += dtSec;
     this.audio.playCraftChime();
     this.showToast(`オフライン精算完了 (+${hours}時間分の自動採掘・搬送・精錬を反映)`);
+    this.emitHud(true);
+  }
+
+  // ===== PHASE 5 PUBLIC APIs: Pouches, 7-Species Ranching, Bombs & Boss Souls =====
+
+  public storeToPouches(): void {
+    const moved = storeMatchingItemsToPouches(this.player, this.pouches);
+    if (moved > 0) {
+      this.audio.playPickup();
+      this.showToast(`${moved}枠を専用ポーチへ自動収納しました`);
+      this.emitHud(true);
+    } else {
+      this.showToast('収納対象の鉱石・種・魚・貴重品がありません');
+    }
+  }
+
+  public upgradePouch(kind: PouchKind): void {
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = upgradePouchTier(this.pouches, kind, this.player, nearbyChests);
+    if (res.ok && res.nextTier) {
+      const tierLabel = res.nextTier === 'large' ? '大 (10枠)' : '中 (8枠)';
+      this.audio.playCraftChime();
+      this.showToast(`${POUCH_LABELS[kind].name}を${tierLabel}に拡張しました!`);
+      this.emitHud(true);
+    } else if (res.reason) {
+      this.showToast(res.reason);
+    }
+  }
+
+  public toggleBossSoul(soulId: string): void {
+    if (!this.unlockedSoulIds.has(soulId)) {
+      this.showToast('対応するボスを撃破すると魂が解放されます');
+      return;
+    }
+    const boss = SOUL_BOSS_DEFS.get(soulId);
+    if (this.activeSoulIds.has(soulId)) {
+      this.activeSoulIds.delete(soulId);
+      this.showToast(`${boss?.soulName ?? '巨人の魂'} をOFFにしました`);
+    } else {
+      this.activeSoulIds.add(soulId);
+      this.showToast(`${boss?.soulName ?? '巨人の魂'} をONにしました!`);
+    }
+    const stats = this.getPlayerStats();
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+    this.audio.playPickup();
+    this.emitHud(true);
+  }
+
+  public grantPhase5Kit(): void {
+    addItemToPlayer(this.player, 'bomb_basic', 8);
+    addItemToPlayer(this.player, 'bomb_large', 4);
+    addItemToPlayer(this.player, 'bomb_void', 2);
+    addItemToPlayer(this.player, 'feeding_trough', 2);
+    addItemToPlayer(this.player, 'hardened_sap', 2);
+    addItemToPlayer(this.player, 'live_bug', 12);
+    addItemToPlayer(this.player, 'glow_kelp', 12);
+    addItemToPlayer(this.player, 'cave_berry_seed', 6);
+    addItemToPlayer(this.player, 'glow_kelp_seed', 6);
+    addItemToPlayer(this.player, 'abyssal_fish', 3);
+    addItemToPlayer(this.player, 'ancient_gem', 4);
+    addItemToPlayer(this.player, 'ranch_wool', 6);
+    this.audio.playCraftChime();
+    this.showToast('Phase 5 牧場・爆弾・ポーチ収納アイテム一式を付与しました!');
+    this.emitHud(true);
+  }
+
+  public buildDemoRanchBesideSanctuary(): void {
+    const anchorX = -8;
+    const anchorY = 7;
+    this.ensureChunksAround(anchorX, anchorY, true);
+
+    for (let ty = anchorY - 3; ty <= anchorY + 3; ty++) {
+      for (let tx = anchorX - 4; tx <= anchorX + 4; tx++) {
+        const cell = this.getTile(tx, ty);
+        const flags = (cell >>> 28) & 0x0f;
+        const isFence =
+          (ty === anchorY - 3 || ty === anchorY + 3 || tx === anchorX - 4 || tx === anchorX + 4) &&
+          !(tx === anchorX + 4 && Math.abs(ty - anchorY) <= 1);
+        const isCornerTorch =
+          (tx === anchorX - 3 && ty === anchorY - 2) ||
+          (tx === anchorX + 3 && ty === anchorY - 2) ||
+          (tx === anchorX - 3 && ty === anchorY + 2) ||
+          (tx === anchorX + 3 && ty === anchorY + 2);
+        this.setTile(
+          tx,
+          ty,
+          packCell(
+            GroundId.Sanctuary,
+            isFence ? WallId.Wood : WallId.None,
+            !isFence && isCornerTorch ? OverlayId.Torch : OverlayId.None,
+            0,
+            flags,
+          ),
+        );
+      }
+    }
+
+    const demo = createDemoRanchState(anchorX + 0.5, anchorY + 0.5);
+    this.cattleData = demo;
+    for (const trough of demo.troughs) {
+      const cell = this.getTile(trough.tx, trough.ty);
+      const flags = (cell >>> 28) & 0x0f;
+      this.setTile(
+        trough.tx,
+        trough.ty,
+        packCell(GroundId.Sanctuary, WallId.None, OverlayId.FeedingTrough, 0, flags),
+      );
+      this.mapMarkers.set(`ranch_${trough.key}`, {
+        tx: trough.tx,
+        ty: trough.ty,
+        kind: 'ranch',
+        label: '牧場（全7種家畜）',
+      });
+    }
+    for (const sap of demo.saps) {
+      const cell = this.getTile(sap.tx, sap.ty);
+      const flags = (cell >>> 28) & 0x0f;
+      this.setTile(
+        sap.tx,
+        sap.ty,
+        packCell(GroundId.Sanctuary, WallId.None, OverlayId.HardenedSap, 0, flags),
+      );
+    }
+
+    // Starter feed & bombs in player bag so they can immediately hand-feed & test
+    addItemToPlayer(this.player, 'cave_berry', 10);
+    addItemToPlayer(this.player, 'live_bug', 10);
+    addItemToPlayer(this.player, 'glow_kelp', 10);
+    addItemToPlayer(this.player, 'bomb_basic', 5);
+
+    this.revealExplorationAround(anchorX, anchorY, 10);
+    this.player.x = anchorX + 4.8;
+    this.player.y = anchorY + 0.5;
+    this.player.facingX = -1;
+    this.player.facingY = 0;
+    this.staticLightsDirty = true;
+    this.renderer.lighting.markDirty();
+    this.audio.playCoreAwaken();
+    this.showToast('聖域南西に全7種家畜牧場を構築しました!');
+    this.emitHud(true);
+  }
+
+  public handFeedCattle(cattleId: string): void {
+    const c = this.cattleData.cattle.find((x) => x.id === cattleId);
+    if (!c) return;
+    const sp = getCattleSpeciesDef(c.speciesId);
+    if (!sp) return;
+
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const counts = countAvailableMaterials(
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+      this.pouches,
+    );
+    const availableFeed = sp.acceptedFeedIds.find((id) => (counts.get(id) ?? 0) > 0);
+    if (!availableFeed) {
+      const names = sp.acceptedFeedIds.map((id) => getItemDef(id)?.name ?? id).join(' / ');
+      this.showToast(`好物の餌が不足しています (${names})`);
+      return;
+    }
+
+    if (!feedCattle(c, availableFeed, 1)) {
+      this.showToast(`${c.name}はすでに満腹です`);
+      return;
+    }
+
+    consumeItemAcrossSources(
+      availableFeed,
+      1,
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+      this.pouches,
+    );
+    this.grantSkillXp('farming', 2);
+    this.audio.playPickup();
+    this.renderer.spawnParticles(c.x, 0.55, c.y, '#4ade80', 8, 2.2);
+    this.showToast(`${c.name}に${getItemDef(availableFeed)?.name ?? '餌'}を与えました!`);
+    this.emitHud(true);
+  }
+
+  public toggleCattleBreeding(cattleId: string): void {
+    const c = this.cattleData.cattle.find((x) => x.id === cattleId);
+    if (!c) return;
+    c.breedingEnabled = !c.breedingEnabled;
+    this.showToast(`${c.name}の繁殖フラグ: ${c.breedingEnabled ? 'ON' : 'OFF'}`);
+    this.emitHud(true);
+  }
+
+  public stockTrough(troughKey: string, itemId: string, amount = 5): void {
+    const trough = this.cattleData.troughs.find((t) => t.key === troughKey);
+    if (!trough) return;
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const counts = countAvailableMaterials(
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+      this.pouches,
+    );
+    const have = counts.get(itemId) ?? 0;
+    const add = Math.min(amount, have);
+    if (add <= 0) {
+      this.showToast(`${getItemDef(itemId)?.name ?? itemId} を所持していません`);
+      return;
+    }
+    consumeItemAcrossSources(
+      itemId,
+      add,
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+      this.pouches,
+    );
+    trough.feedItemId = itemId;
+    trough.count += add;
+    this.audio.playPickup();
+    this.showToast(`餌箱に${getItemDef(itemId)?.name ?? itemId} ×${add} を補充しました`);
+    this.emitHud(true);
+  }
+
+  public simulateRanchTime(minutes = 20): void {
+    if (this.cattleData.cattle.length === 0) {
+      this.showToast('先に「聖域横に全7種デモ牧場を構築」を実行してください');
+      return;
+    }
+    const dtSec = Math.max(60, minutes * 60);
+    const res = stepCattleSimulation(this.cattleData, dtSec);
+    this.playTimeSec += dtSec;
+
+    let totalItems = 0;
+    for (const prod of res.produced) {
+      totalItems += prod.count;
+      const remPouch = addItemToPouches(this.pouches, prod.itemId, prod.count);
+      if (remPouch > 0) {
+        addItemToPlayer(this.player, prod.itemId, remPouch);
+      }
+    }
+    for (const sapKey of res.consumedSapKeys) {
+      const [sx, sy] = sapKey.split(',').map(Number);
+      const cell = this.getTile(sx, sy);
+      if (getOverlayId(cell) === OverlayId.HardenedSap) {
+        const flags = (cell >>> 28) & 0x0f;
+        this.setTile(sx, sy, packCell(getGroundId(cell), WallId.None, OverlayId.None, 0, flags));
+      }
+    }
+
+    this.audio.playCraftChime();
+    const parts: string[] = [`+${minutes}分精算`];
+    if (totalItems > 0) parts.push(`産物 ×${totalItems}`);
+    if (res.bornBabies.length > 0) parts.push(`子家畜誕生 ×${res.bornBabies.length}`);
+    if (res.grownIds.length > 0) parts.push(`成体成長 ×${res.grownIds.length}`);
+    this.showToast(`牧場精算完了 (${parts.join(' / ')})`);
     this.emitHud(true);
   }
 
@@ -1570,6 +1978,7 @@ export class GameEngine {
         loadouts: this.player.loadouts,
         hotbar: this.player.hotbar,
         inventory: this.player.inventory,
+        pouches: this.pouches,
         tilesMined: this.player.tilesMined,
         blocksPlaced: this.player.blocksPlaced,
         enemiesDefeated: this.player.enemiesDefeated,
@@ -1582,8 +1991,16 @@ export class GameEngine {
       chests: Array.from(this.chests.values()),
       defeatedBossIds: Array.from(this.defeatedBossIds),
       socketedCoreIds: Array.from(this.socketedCoreIds),
+      unlockedSoulIds: Array.from(this.unlockedSoulIds),
+      activeSoulIds: Array.from(this.activeSoulIds),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
+      cookingPot: { ...this.cookingPot },
       automation: this.automation.serialize(),
+      cattle: {
+        cattle: this.cattleData.cattle.map((c) => ({ ...c })),
+        troughs: this.cattleData.troughs.map((t) => ({ ...t })),
+        saps: this.cattleData.saps.map((s) => ({ ...s })),
+      },
     };
     await this.saveManager.saveWorldMeta(meta);
 
@@ -1631,13 +2048,22 @@ export class GameEngine {
       await this.saveManager.saveWorldMeta(meta);
 
       this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...meta.config };
+      this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
+      this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
+
       const base = this.createDefaultPlayer();
+      const restoredSkills = normalizeSkillsState(meta.player.skills);
       this.player = {
         ...base,
         ...meta.player,
         loadouts: meta.player.loadouts ?? base.loadouts,
         activeLoadoutIndex: meta.player.activeLoadoutIndex ?? 0,
-        skills: normalizeSkillsState(meta.player.skills),
+        skills: restoredSkills,
+        miningLevel: restoredSkills.mining.level,
+        miningXp: restoredSkills.mining.xp,
+        miningXpNext: restoredSkills.mining.xpNext,
+        meleeLevel: restoredSkills.melee.level,
+        meleeXp: restoredSkills.melee.xp,
         permanentMaxHpBonus: meta.player.permanentMaxHpBonus ?? 0,
         consumedPermanentHpIds: [...(meta.player.consumedPermanentHpIds ?? [])],
         activeFoodBuff: meta.player.activeFoodBuff ?? null,
@@ -1647,15 +2073,45 @@ export class GameEngine {
       for (const c of meta.chests ?? []) this.chests.set(c.id, c);
       this.defeatedBossIds = new Set(meta.defeatedBossIds ?? []);
       this.socketedCoreIds = new Set(meta.socketedCoreIds ?? []);
+      this.unlockedSoulIds = new Set(meta.unlockedSoulIds ?? []);
+      this.activeSoulIds = new Set(meta.activeSoulIds ?? []);
       this.greatBarrierUnlocked = Boolean(meta.greatBarrierUnlocked);
+      this.pouches = normalizePouches(meta.player.pouches);
+      const importedStats = this.getPlayerStats();
+      this.player.maxHp = importedStats.maxHp;
+      this.player.hp = Math.min(this.player.hp, importedStats.maxHp);
+      this.cattleData = meta.cattle
+        ? {
+            cattle: (meta.cattle.cattle ?? []).map((c) => ({ ...c })),
+            troughs: (meta.cattle.troughs ?? []).map((t) => ({ ...t })),
+            saps: (meta.cattle.saps ?? []).map((s) => ({ ...s })),
+          }
+        : { cattle: [], troughs: [], saps: [] };
+      this.activeBombs = [];
+      const importedSoulStats = this.getPlayerStats();
+      this.player.maxHp = importedSoulStats.maxHp;
+      this.player.hp = Math.min(this.player.hp, importedSoulStats.maxHp);
+      this.cookingPot = meta.cookingPot
+        ? {
+            input1: meta.cookingPot.input1 ?? null,
+            input2: meta.cookingPot.input2 ?? null,
+            outputDish: meta.cookingPot.outputDish ?? null,
+            outputCount: meta.cookingPot.outputCount ?? 0,
+          }
+        : { input1: null, input2: null, outputDish: null, outputCount: 0 };
       this.automation.deserialize(meta.automation);
+      this.mobSpawner.reset();
       this.playTimeSec = meta.playTimeSec ?? 0;
       this.hasExistingSave = true;
       this.lastSavedAt = meta.savedAt;
+      this.activeModal = 'none';
+      this.openChestId = null;
+      this.craftStationCoords = null;
 
       this.chunks.clear();
       this.exploredMapChunks.clear();
       this.mapMarkers.clear();
+      this.pendingChunks.clear();
       this.wallDamage.clear();
       this.droppedItems = [];
       this.enemies = [];
@@ -1669,6 +2125,7 @@ export class GameEngine {
       }
 
       await this.ensureSurroundingChunksImmediate();
+      this.revealExplorationAround(this.player.x, this.player.y, 9);
       this.showToast('セーブデータを復元しました');
       this.setPhase('playing');
     } catch (err) {
@@ -1822,14 +2279,14 @@ export class GameEngine {
   }
 
   private ensureNearbyBossesSpawned(): void {
-    for (const bossDef of ARC1_BOSSES) {
+    for (const bossDef of ALL_BOSSES) {
       if (!bossDef.spawnAnchor || this.defeatedBossIds.has(bossDef.id)) continue;
       if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
       const dist = Math.hypot(
         this.player.x - bossDef.spawnAnchor.x,
         this.player.y - bossDef.spawnAnchor.y,
       );
-      if (dist <= 26) {
+      if (dist <= 28) {
         this.spawnEnemy(bossDef, bossDef.spawnAnchor.x + 0.5, bossDef.spawnAnchor.y + 0.5);
         this.audio.playBossRoar();
         this.showToast(`強敵出現: ${bossDef.name}!`);
@@ -1930,6 +2387,11 @@ export class GameEngine {
       this.elapsedRealSec,
       dt,
     );
+    this.renderer.updateCattleAndBombs(
+      this.cattleData.cattle,
+      this.activeBombs,
+      this.elapsedRealSec,
+    );
     this.renderer.updateCoreRelics(
       Array.from(this.socketedCoreIds),
       this.greatBarrierUnlocked,
@@ -1975,7 +2437,7 @@ export class GameEngine {
     if (this.player.swingTimer > 0) this.player.swingTimer = Math.max(0, this.player.swingTimer - dt);
     if (this.player.invulnTimer > 0) this.player.invulnTimer = Math.max(0, this.player.invulnTimer - dt);
 
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
 
@@ -2059,15 +2521,15 @@ export class GameEngine {
       this.player.activeFoodBuff.remainingSec -= dt;
       if (this.player.activeFoodBuff.remainingSec <= 0) {
         this.player.activeFoodBuff = null;
-        const nextStats = computePlayerStats(this.player);
+        const nextStats = this.getPlayerStats();
         this.player.maxHp = nextStats.maxHp;
         this.player.hp = Math.min(this.player.hp, nextStats.maxHp);
         this.emitHud(true);
       }
     }
 
-    // Combined HP regeneration (Well-Fed passive + Vitality talent + Food Buff regen)
-    const stats = computePlayerStats(this.player);
+    // Combined HP regeneration (Well-Fed passive + Vitality talent + Food Buff + Titan Soul regen)
+    const stats = this.getPlayerStats();
     const wellFedPassive = this.player.hunger >= stats.wellFedThreshold ? 0.35 : 0;
     const totalRegen = stats.hpRegenPerSec + wellFedPassive;
     if (totalRegen > 0 && this.player.hp < this.player.maxHp) {
@@ -2126,6 +2588,51 @@ export class GameEngine {
     // 4.5 Step Phase 4 Electrical Automation, Drills, Conveyors, Auto-Furnaces & Robot Arms
     this.automation.tick(dt, this.getAutomationTickContext());
 
+    // 4.6 Step Phase 5 Cattle Ranching & Active Bombs
+    this.stepActiveBombs(dt);
+    if (this.cattleData.cattle.length > 0) {
+      const ranchRes = stepCattleSimulation(this.cattleData, dt, {
+        consumeGroundFood: (cx, cy, acceptedIds, radius) => {
+          for (let i = this.droppedItems.length - 1; i >= 0; i--) {
+            const drop = this.droppedItems[i];
+            if (!acceptedIds.includes(drop.itemId)) continue;
+            if (Math.hypot(drop.x - cx, drop.y - cy) <= radius) {
+              const id = drop.itemId;
+              drop.count -= 1;
+              if (drop.count <= 0) this.droppedItems.splice(i, 1);
+              return id;
+            }
+          }
+          return null;
+        },
+      });
+      for (const prod of ranchRes.produced) {
+        this.droppedItems.push({
+          id: this.nextDropId++,
+          itemId: prod.itemId,
+          count: prod.count,
+          x: prod.x,
+          y: prod.y,
+          vx: (Math.random() - 0.5) * 1.2,
+          vy: (Math.random() - 0.5) * 1.2,
+          age: 0.25,
+        });
+      }
+      for (const sapKey of ranchRes.consumedSapKeys) {
+        const [sx, sy] = sapKey.split(',').map(Number);
+        const cell = this.getTile(sx, sy);
+        if (getOverlayId(cell) === OverlayId.HardenedSap) {
+          const flags = (cell >>> 28) & 0x0f;
+          this.setTile(sx, sy, packCell(getGroundId(cell), WallId.None, OverlayId.None, 0, flags));
+        }
+      }
+      if (ranchRes.bornBabies.length > 0) {
+        this.showToast(`牧場で新しい子家畜が誕生しました!`);
+      } else if (ranchRes.grownIds.length > 0) {
+        this.showToast(`子家畜が成体へ成長しました!`);
+      }
+    }
+
     // Refresh lighting if any electric door or lamp power changed
     let sig = '';
     for (const d of this.automation.devices.values()) {
@@ -2158,7 +2665,11 @@ export class GameEngine {
       }
       const pickupRadius = onBelt ? 0.35 : 0.6;
       if (item.age > 0.15 && dist < pickupRadius) {
-        if (addItemToPlayer(this.player, item.itemId, item.count)) {
+        // Route pouch-compatible items cleanly to pouches if main bag is full
+        const picked =
+          addItemToPlayer(this.player, item.itemId, item.count) ||
+          addItemToPouches(this.pouches, item.itemId, item.count) < item.count;
+        if (picked) {
           this.audio.playPickup();
           this.droppedItems.splice(i, 1);
           this.emitHud(true);
@@ -2171,6 +2682,86 @@ export class GameEngine {
       this.lastAutoSaveSec = this.simTimeSec;
       void this.saveAll(false);
     }
+  }
+
+  private stepActiveBombs(dt: number): void {
+    for (let i = this.activeBombs.length - 1; i >= 0; i--) {
+      const b = this.activeBombs[i];
+      b.fuseRemainingSec -= dt;
+      if (b.fuseRemainingSec <= 0) {
+        this.detonateBomb(b);
+        this.activeBombs.splice(i, 1);
+      }
+    }
+  }
+
+  private detonateBomb(bomb: ActiveBomb): void {
+    const cx = Math.floor(bomb.x);
+    const cy = Math.floor(bomb.y);
+    const rCeil = Math.ceil(bomb.radius);
+    let brokenWalls = 0;
+
+    for (let dy = -rCeil; dy <= rCeil; dy++) {
+      for (let dx = -rCeil; dx <= rCeil; dx++) {
+        const tx = cx + dx;
+        const ty = cy + dy;
+        const dist = Math.hypot(tx + 0.5 - bomb.x, ty + 0.5 - bomb.y);
+        if (dist > bomb.radius) continue;
+        const cell = this.getTile(tx, ty);
+        const wId = getWallId(cell);
+        if (wId === WallId.None) continue;
+        const wDef = getWallDef(wId);
+        if (!wDef || wDef.indestructible) continue;
+        if (wId === WallId.GreatBarrier && !this.greatBarrierUnlocked) continue;
+        const hitRes = applyMiningHit(
+          tx,
+          ty,
+          cell,
+          this.wallDamage,
+          bomb.wallDamage,
+          false,
+          this.simTimeSec,
+          this.greatBarrierUnlocked,
+        );
+        if (hitRes.hit) {
+          this.setTile(tx, ty, hitRes.newCell);
+          if (hitRes.destroyed) {
+            brokenWalls += 1;
+            this.player.tilesMined += 1;
+            for (const drop of hitRes.drops) {
+              this.droppedItems.push({
+                id: this.nextDropId++,
+                itemId: drop.itemId,
+                count: drop.count,
+                x: tx + 0.5,
+                y: ty + 0.5,
+                vx: (Math.random() - 0.5) * 2.4,
+                vy: (Math.random() - 0.5) * 2.4,
+                age: 0.1,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    let hitEnemies = 0;
+    for (const e of this.enemies) {
+      if (e.state === 'dying') continue;
+      const dist = Math.hypot(e.x - bomb.x, e.y - bomb.y);
+      if (dist <= bomb.radius + e.radius) {
+        hitEnemies += 1;
+        this.damageEnemy(e, bomb.entityDamage, false, e.x - bomb.x, e.y - bomb.y);
+      }
+    }
+
+    const expXp = Math.max(3, brokenWalls * 2 + hitEnemies * 6);
+    this.grantSkillXp('explosives', expXp);
+    this.audio.playWallBreak(0.65, bomb.x - this.player.x);
+    this.renderer.spawnParticles(bomb.x, 0.55, bomb.y, bomb.colorHex, 28, 5.2);
+    this.renderer.addCameraTrauma(0.55);
+    this.renderMinimap();
+    this.emitHud(true);
   }
 
   private getAutomationTickContext(): AutomationTickContext {
@@ -2406,20 +2997,38 @@ export class GameEngine {
     if (e.policy === 'kiter') {
       e.stateTimer = 0.15;
       this.spawnProjectile(false, e.x, e.y, nx * 8.5, ny * 8.5, e.damage, 0.26, def.primaryHex);
-    } else if (e.policy === 'boss_mage') {
+    } else if (e.policy === 'boss_mage' || e.policy === 'boss_titan') {
       e.stateTimer = 0.2;
       const baseAngle = Math.atan2(ny, nx);
-      for (const offset of [-0.36, 0, 0.36]) {
+      const offsets = e.policy === 'boss_titan' ? [-0.52, -0.26, 0, 0.26, 0.52] : [-0.36, 0, 0.36];
+      for (const offset of offsets) {
         const a = baseAngle + offset;
         this.spawnProjectile(
           false,
           e.x,
           e.y,
-          Math.cos(a) * 9.0,
-          Math.sin(a) * 9.0,
+          Math.cos(a) * 9.4,
+          Math.sin(a) * 9.4,
           e.damage,
           0.32,
-          '#c084fc',
+          def.primaryHex,
+        );
+      }
+    } else if (e.policy === 'boss_commander' || e.policy === 'boss_void') {
+      e.stateTimer = 0.25;
+      const bolts = e.policy === 'boss_void' ? 8 : 6;
+      const baseAngle = Math.atan2(ny, nx) + this.simTimeSec * 0.4;
+      for (let k = 0; k < bolts; k++) {
+        const a = baseAngle + (k * Math.PI * 2) / bolts;
+        this.spawnProjectile(
+          false,
+          e.x,
+          e.y,
+          Math.cos(a) * 9.8,
+          Math.sin(a) * 9.8,
+          e.damage,
+          0.34,
+          def.accentHex,
         );
       }
     } else if (e.policy === 'boss_slime') {
@@ -2429,17 +3038,20 @@ export class GameEngine {
       e.vx = 0;
       e.vy = 0;
       e.stateTimer = 0.22;
-      this.renderer.spawnParticles(e.x, 0.3, e.y, '#4ade80', 18, 4.2);
+      this.renderer.spawnParticles(e.x, 0.3, e.y, def.primaryHex, 18, 4.2);
       this.renderer.addCameraTrauma(0.36);
       const d = Math.hypot(this.player.x - e.x, this.player.y - e.y);
       if (d <= e.telegraphRadius) {
         this.applyDamageToPlayer(e.damage, false, true);
       }
-    } else if (e.policy === 'boss_worm' || e.policy === 'charger') {
-      const burst = e.isBoss ? 11.5 : 8.5;
+    } else if (e.policy === 'boss_worm' || e.policy === 'boss_dragon' || e.policy === 'charger') {
+      const burst = e.policy === 'boss_dragon' ? 12.8 : e.isBoss ? 11.5 : 8.5;
       e.vx = nx * burst;
       e.vy = ny * burst;
       e.stateTimer = e.isBoss ? 0.45 : 0.28;
+      if (e.policy === 'boss_dragon') {
+        this.spawnProjectile(false, e.x, e.y, nx * 10.5, ny * 10.5, e.damage * 0.85, 0.34, def.accentHex);
+      }
     } else {
       // Leaper hop lunge
       e.vx = nx * 7.8;
@@ -2513,7 +3125,7 @@ export class GameEngine {
 
   private applyDamageToPlayer(rawDamage: number, armorIgnoring: boolean, isBossSource: boolean): void {
     if (this.player.invulnTimer > 0 && !armorIgnoring) return;
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     const res = computeIncomingDamage({
       rawDamage,
       armor: stats.armor,
@@ -2590,7 +3202,13 @@ export class GameEngine {
         if (def.isBoss) {
           this.defeatedBossIds.add(def.id);
           this.audio.playCoreAwaken();
-          this.showToast(`${def.name} を撃破! コアを回収しました!`);
+          if (def.soulId && !this.unlockedSoulIds.has(def.soulId)) {
+            this.unlockedSoulIds.add(def.soulId);
+            this.activeSoulIds.add(def.soulId);
+            this.showToast(`${def.name}を撃破! 「${def.soulName ?? '巨人の魂'}」を解放・有効化!`);
+          } else {
+            this.showToast(`${def.name} を撃破! 戦利品を回収しました!`);
+          }
         }
         const drops = rollEnemyDrops(def, Boolean(this.worldConfig.hardMode));
         // Ancient Coin & Phase 3 ingredient drops
@@ -2666,14 +3284,14 @@ export class GameEngine {
   private findNearestInteractableTile(): {
     tx: number;
     ty: number;
-    kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm';
+    kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough';
   } | null {
     const ptx = Math.floor(this.player.x);
     const pty = Math.floor(this.player.y);
     let best: {
       tx: number;
       ty: number;
-      kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm';
+      kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough';
       dist: number;
     } | null = null;
 
@@ -2686,12 +3304,13 @@ export class GameEngine {
         const ovId = getOverlayId(this.getTile(tx, ty));
         if (ovId === OverlayId.None) continue;
 
-        let kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | null = null;
+        let kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough' | null = null;
         if (ovId === OverlayId.CorePedestal) kind = 'core';
         else if (ovId === OverlayId.WoodenChest) kind = 'chest';
         else if (ovId === OverlayId.CookingPot) kind = 'cooking';
         else if (ovId === OverlayId.Lever) kind = 'lever';
         else if (ovId === OverlayId.RobotArm) kind = 'arm';
+        else if (ovId === OverlayId.FeedingTrough) kind = 'trough';
         else {
           const ovDef = getOverlayDef(ovId);
           if (ovDef?.isStation && ovDef.stationKind) kind = 'station';
@@ -2725,6 +3344,7 @@ export class GameEngine {
         tapOvId === OverlayId.CookingPot ||
         tapOvId === OverlayId.Lever ||
         tapOvId === OverlayId.RobotArm ||
+        tapOvId === OverlayId.FeedingTrough ||
         Boolean(tapOvDef?.isStation && tapOvDef.stationKind);
 
       if (tapInReach && isTapInteractive) {
@@ -2739,7 +3359,8 @@ export class GameEngine {
           heldItem.category === 'bridge' ||
           heldItem.category === 'station' ||
           heldItem.category === 'chest' ||
-          heldItem.category === 'automation');
+          heldItem.category === 'automation' ||
+          heldItem.category === 'ranch');
       const isTapEmptyTile = getWallId(tapCell) === WallId.None && tapOvId === OverlayId.None;
 
       if (tapInReach && isTapPlaceable && isTapEmptyTile) {
@@ -2803,10 +3424,54 @@ export class GameEngine {
       ty = holdPt.ty;
     } else if (!this.touchModeActive && this.input.pointerInside) {
       const worldPt = this.renderer.screenToWorldTile(this.input.pointerX, this.input.pointerY);
-      wx = worldPt.wx;
-      wz = worldPt.wz;
-      tx = worldPt.tx;
-      ty = worldPt.ty;
+      const ptrDist = Math.hypot(worldPt.tx + 0.5 - this.player.x, worldPt.ty + 0.5 - this.player.y);
+      const ptrInReach = ptrDist <= MINING_CONFIG.baseMiningReachTiles;
+      const ptrCell = this.getTile(worldPt.tx, worldPt.ty);
+      const ptrOv = getOverlayId(ptrCell);
+      const isHoldingPlaceable =
+        heldItem &&
+        (heldItem.category === 'block' ||
+          heldItem.category === 'light' ||
+          heldItem.category === 'bridge' ||
+          heldItem.category === 'station' ||
+          heldItem.category === 'chest' ||
+          heldItem.category === 'automation' ||
+          heldItem.category === 'ranch' ||
+          heldItem.category === 'bomb' ||
+          heldItem.category === 'seed');
+      const isHoldingWeapon = heldItem?.category === 'weapon';
+      const ptrOvDef = getOverlayDef(ptrOv);
+      const pointerTargetsExplicitBlock = ptrInReach && isMineableTarget(worldPt.tx, worldPt.ty);
+      const pointerTargetsInteractable =
+        ptrInReach &&
+        (ptrOv === OverlayId.CorePedestal ||
+          ptrOv === OverlayId.WoodenChest ||
+          ptrOv === OverlayId.CookingPot ||
+          ptrOv === OverlayId.Lever ||
+          ptrOv === OverlayId.RobotArm ||
+          ptrOv === OverlayId.FeedingTrough ||
+          ptrOv === OverlayId.HardenedSap ||
+          Boolean(ptrOvDef?.isStation && ptrOvDef.stationKind));
+
+      if (!isHoldingPlaceable && !isHoldingWeapon && !pointerTargetsExplicitBlock && !pointerTargetsInteractable) {
+        const smart = resolveSmartAim(this.player.facingX, this.player.facingY);
+        if (smart.kind === 'wall') {
+          wx = smart.wx;
+          wz = smart.wz;
+          tx = smart.tx;
+          ty = smart.ty;
+        } else {
+          wx = worldPt.wx;
+          wz = worldPt.wz;
+          tx = worldPt.tx;
+          ty = worldPt.ty;
+        }
+      } else {
+        wx = worldPt.wx;
+        wz = worldPt.wz;
+        tx = worldPt.tx;
+        ty = worldPt.ty;
+      }
     } else {
       const smart = resolveSmartAim(this.player.facingX, this.player.facingY);
       wx = smart.wx;
@@ -2847,7 +3512,8 @@ export class GameEngine {
           heldItem.category === 'bridge' ||
           heldItem.category === 'station' ||
           heldItem.category === 'chest' ||
-          heldItem.category === 'automation');
+          heldItem.category === 'automation' ||
+          heldItem.category === 'ranch');
       const placeTx = Math.floor(this.player.x + this.player.facingX * 1.15);
       const placeTy = Math.floor(this.player.y + this.player.facingY * 1.15);
 
@@ -2914,6 +3580,34 @@ export class GameEngine {
     const item = slot ? getItemDef(slot.itemId) : undefined;
     const isWeapon = item?.category === 'weapon';
 
+    // Phase 5 Bomb deployment on primary click/button
+    if (item?.category === 'bomb' && item.bombRadius) {
+      const dxB = aimX - this.player.x;
+      const dyB = aimZ - this.player.y;
+      const distB = Math.hypot(dxB, dyB);
+      const throwDist = Math.min(3.5, Math.max(0.8, distB));
+      const bx = this.player.x + (dxB / Math.max(0.05, distB)) * throwDist;
+      const by = this.player.y + (dyB / Math.max(0.05, distB)) * throwDist;
+      this.activeBombs.push({
+        uid: this.nextBombUid++,
+        itemId: item.id,
+        x: bx,
+        y: by,
+        fuseRemainingSec: item.bombFuseSec ?? 1.4,
+        maxFuseSec: item.bombFuseSec ?? 1.4,
+        radius: item.bombRadius,
+        wallDamage: item.bombWallDamage ?? 240,
+        entityDamage: item.bombEntityDamage ?? 85,
+        colorHex: item.accentHex,
+      });
+      this.consumeSelectedHotbar(1);
+      this.actionCooldownSec = 0.45;
+      this.audio.playPlaceBlock(true, bx - this.player.x);
+      this.showToast(`${item.name}を設置! 退避してください!`);
+      this.emitHud(true);
+      return true;
+    }
+
     const dx = aimX - this.player.x;
     const dy = aimZ - this.player.y;
     const len = Math.max(0.01, Math.hypot(dx, dy));
@@ -2929,7 +3623,7 @@ export class GameEngine {
       this.player.swingDuration = cooldownSec * 0.75;
       this.player.swingTimer = this.player.swingDuration;
 
-      const stats = computePlayerStats(this.player);
+      const stats = this.getPlayerStats();
       const roll = computeOutgoingDamage({
         baseDamage: stats.weaponDamage,
         critChance: stats.critChance,
@@ -2986,7 +3680,7 @@ export class GameEngine {
     this.audio.playSwordSwing(nx);
 
     if (targets.length > 0) {
-      const stats = computePlayerStats(this.player);
+      const stats = this.getPlayerStats();
       for (const e of targets) {
         const roll = computeOutgoingDamage({
           baseDamage: stats.weaponDamage,
@@ -3021,7 +3715,7 @@ export class GameEngine {
     this.player.swingDuration = cooldownSec * 0.85;
     this.player.swingTimer = this.player.swingDuration;
 
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     const reinforceMult = slot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
     const miningDmg = computeMiningDamage({
       toolDamage: Math.round((item?.miningDamage ?? 0) * reinforceMult),
@@ -3083,11 +3777,15 @@ export class GameEngine {
 
     const chipHex = wallDef?.baseHex ?? '#d97706';
     if (result.destroyed) {
-      // Remove Phase 4 automation device or auto-furnace registration
+      // Remove Phase 4 automation device, auto-furnace, or Phase 5 ranch furniture
       if (overlayToDeviceKind(prevOvId)) {
         this.automation.removeDevice(tx, ty);
       } else if (prevOvId === OverlayId.Furnace) {
         this.automation.unregisterFurnace(tx, ty);
+      } else if (prevOvId === OverlayId.FeedingTrough) {
+        this.cattleData.troughs = this.cattleData.troughs.filter((t) => !(t.tx === tx && t.ty === ty));
+      } else if (prevOvId === OverlayId.HardenedSap) {
+        this.cattleData.saps = this.cattleData.saps.filter((s) => !(s.tx === tx && s.ty === ty));
       }
 
       // If breaking a placed Wooden Chest, spill its stored contents safely!
@@ -3109,6 +3807,7 @@ export class GameEngine {
               });
             }
           }
+          if (this.openChestId === chestId) this.openChestId = null;
           this.chests.delete(chestId);
         }
       }
@@ -3194,6 +3893,12 @@ export class GameEngine {
       return;
     }
 
+    // 2.7 Interact with Phase 5 Feeding Trough -> open Ranching Hub
+    if (ovId === OverlayId.FeedingTrough) {
+      this.setActiveModal('ranch');
+      return;
+    }
+
     // 3. Interact with placed Station (Workbench Tier 1..8, Furnace, Reinforce Bench)
     if (ovDef?.isStation && ovDef.stationKind && ovDef.stationKind !== 'cooking') {
       this.openStationCrafting(ovDef.stationKind, ovDef.workbenchTier ?? 0, { x: tx, y: ty });
@@ -3206,6 +3911,27 @@ export class GameEngine {
     const item = getItemDef(slot.itemId);
     if (!item) return;
 
+    // Bomb deployment via right-click / secondary button as well
+    if (item.category === 'bomb' && item.bombRadius) {
+      this.activeBombs.push({
+        uid: this.nextBombUid++,
+        itemId: item.id,
+        x: tx + 0.5,
+        y: ty + 0.5,
+        fuseRemainingSec: item.bombFuseSec ?? 1.4,
+        maxFuseSec: item.bombFuseSec ?? 1.4,
+        radius: item.bombRadius,
+        wallDamage: item.bombWallDamage ?? 240,
+        entityDamage: item.bombEntityDamage ?? 85,
+        colorHex: item.accentHex,
+      });
+      this.consumeSelectedHotbar(1);
+      this.audio.playPlaceBlock(true, tx + 0.5 - this.player.x);
+      this.showToast(`${item.name}を設置! 退避してください!`);
+      this.emitHud(true);
+      return;
+    }
+
     const isPlayerOnTile =
       Math.floor(this.player.x - PLAYER_RADIUS) <= tx &&
       Math.floor(this.player.x + PLAYER_RADIUS) >= tx &&
@@ -3214,7 +3940,6 @@ export class GameEngine {
 
     const res = tryPlaceItemAt(cell, item.id, isPlayerOnTile);
     if (res.placed) {
-      this.setTile(tx, ty, res.newCell);
       if (res.kind === 'chest') {
         const chest = createChestEntity(tx, ty);
         this.chests.set(chest.id, chest);
@@ -3225,7 +3950,24 @@ export class GameEngine {
         if (devKind) {
           this.automation.addDevice(tx, ty, devKind, this.placementDir);
         }
+      } else if (item.placeOverlayId === OverlayId.FeedingTrough) {
+        const key = tileKey(tx, ty);
+        if (!this.cattleData.troughs.some((t) => t.key === key)) {
+          this.cattleData.troughs.push({ key, tx, ty, feedItemId: null, count: 0 });
+        }
+      } else if (item.placeOverlayId === OverlayId.HardenedSap) {
+        const key = tileKey(tx, ty);
+        if (!this.cattleData.saps.some((s) => s.key === key)) {
+          this.cattleData.saps.push({
+            key,
+            tx,
+            ty,
+            charges: CATTLE_CONFIG.sapInitialCharges,
+            bugTimerSec: 0,
+          });
+        }
       }
+      this.setTile(tx, ty, res.newCell);
       this.consumeSelectedHotbar(1);
       this.player.blocksPlaced += 1;
       const dx = tx + 0.5 - this.player.x;
@@ -3419,20 +4161,28 @@ export class GameEngine {
   }
 
   private buildBossSummaries(): BossStatusSummary[] {
-    return ARC1_BOSSES.map((b) => {
+    return ALL_BOSSES.map((b) => {
       const ax = b.spawnAnchor?.x ?? 0;
       const ay = b.spawnAnchor?.y ?? 0;
-      const coreItemId = BOSS_CORE_BY_ID[b.id] ?? 'core_slime';
+      const coreItemId = BOSS_CORE_BY_ID[b.id] ?? '';
       return {
         id: b.id,
         name: b.name,
+        arc: b.arc ?? 5,
         biomeName: getBiomeDef(b.biomeId).name,
         anchorX: ax,
         anchorY: ay,
         distance: Math.round(Math.hypot(ax - this.player.x, ay - this.player.y)),
         defeated: this.defeatedBossIds.has(b.id),
         coreItemId,
-        coreSocketed: this.socketedCoreIds.has(coreItemId),
+        coreSocketed: coreItemId ? this.socketedCoreIds.has(coreItemId) : false,
+        maxHp: b.maxHp,
+        primaryHex: b.primaryHex,
+        soulId: b.soulId,
+        soulName: b.soulName,
+        soulDescription: b.soulDescription,
+        soulUnlocked: b.soulId ? this.unlockedSoulIds.has(b.soulId) : false,
+        soulActive: b.soulId ? this.activeSoulIds.has(b.soulId) : false,
       };
     });
   }
@@ -3458,7 +4208,7 @@ export class GameEngine {
 
   private emitHud(_force: boolean): void {
     const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
-    const stats = computePlayerStats(this.player);
+    const stats = this.getPlayerStats();
     const held = this.player.hotbar[this.player.selectedHotbarIndex];
     const heldDef = held ? getItemDef(held.itemId) : undefined;
     const reinforceMult = held?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
@@ -3510,11 +4260,19 @@ export class GameEngine {
       this.player.hotbar,
       this.player.inventory,
       nearbyChests,
+      this.pouches,
     );
     const clonedSkills = {} as PlayerState['skills'];
     for (const key of Object.keys(this.player.skills) as SkillId[]) {
       const sp = this.player.skills[key];
       clonedSkills[key] = { ...sp, talents: { ...sp.talents } };
+    }
+    const clonedPouches = {} as PlayerPouchesState;
+    for (const pk of POUCH_KINDS) {
+      clonedPouches[pk] = {
+        ...this.pouches[pk],
+        slots: this.pouches[pk].slots.map((s) => (s ? { ...s } : null)),
+      };
     }
 
     this.cb.onHudUpdate({
@@ -3565,10 +4323,16 @@ export class GameEngine {
       ],
       hotbar: this.player.hotbar.map((s) => (s ? { ...s } : null)),
       inventory: this.player.inventory.map((s) => (s ? { ...s } : null)),
+      pouches: clonedPouches,
       chests: Array.from(this.chests.values()).map((c) => ({
         ...c,
         slots: c.slots.map((s) => (s ? { ...s } : null)),
       })),
+      cattle: this.cattleData.cattle.map((c) => ({ ...c })),
+      troughs: this.cattleData.troughs.map((t) => ({ ...t })),
+      saps: this.cattleData.saps.map((s) => ({ ...s })),
+      unlockedSoulIds: Array.from(this.unlockedSoulIds),
+      activeSoulIds: Array.from(this.activeSoulIds),
       hoveredTileName: hoveredName,
       hoveredTileHp: hoveredHp,
       hoveredTileCoords: this.hoveredTile ? { ...this.hoveredTile } : null,

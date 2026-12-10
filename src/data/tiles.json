@@ -841,6 +841,29 @@
       "lightColor": [0.96, 0.28, 0.36],
       "atlasTile": 150,
       "baseHex": "#ef4444"
+    },
+    {
+      "id": 70,
+      "key": "feeding_trough",
+      "name": "牧場の餌箱",
+      "dropItemId": "feeding_trough",
+      "isProp": true,
+      "blocksMovement": true,
+      "lightEmission": 0,
+      "lightColor": [0, 0, 0],
+      "atlasTile": 151,
+      "baseHex": "#b45309"
+    },
+    {
+      "id": 71,
+      "key": "hardened_sap",
+      "name": "硬質樹液（活き虫湧出）",
+      "dropItemId": "hardened_sap",
+      "isProp": true,
+      "lightEmission": 3.4,
+      "lightColor": [0.98, 0.72, 0.22],
+      "atlasTile": 152,
+      "baseHex": "#f59e0b"
     }
   ]
 }

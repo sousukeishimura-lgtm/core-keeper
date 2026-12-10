@@ -204,10 +204,41 @@ export function doesTileBlockLight(cell: number): boolean {
   return wallDef ? wallDef.blocksLight : false;
 }
 
+export const VOID_REACH_CHAMBERS: { x: number; y: number; radius: number; ground: GroundId }[] = [
+  // Void Reach Central Chamber + 6 surrounding Sub-Chambers (Section 4.3)
+  { x: 1410, y: 120, radius: 16, ground: GroundId.VoidRift },
+  { x: 1380, y: 0, radius: 11, ground: GroundId.VoidRift },
+  { x: 1445, y: 80, radius: 9, ground: GroundId.VoidRift },
+  { x: 1445, y: 160, radius: 9, ground: GroundId.VoidRift },
+  { x: 1370, y: 165, radius: 9, ground: GroundId.VoidRift },
+  { x: 1370, y: 75, radius: 9, ground: GroundId.VoidRift },
+  { x: 0, y: -1390, radius: 13, ground: GroundId.VoidRift },
+];
+
 const BOSS_ARENAS: { x: number; y: number; radius: number; ground: GroundId }[] = [
+  // Arc 1
   { x: 0, y: -64, radius: 11, ground: GroundId.Dirt },
   { x: 165, y: 12, radius: 12, ground: GroundId.Clay },
   { x: -250, y: -20, radius: 12, ground: GroundId.Stone },
+  // Arc 2
+  { x: 420, y: -220, radius: 13, ground: GroundId.Forest },
+  { x: -180, y: 540, radius: 13, ground: GroundId.SunkenSand },
+  { x: -520, y: -380, radius: 13, ground: GroundId.DesertSand },
+  // Arc 3
+  { x: 660, y: -140, radius: 14, ground: GroundId.Forest },
+  { x: -120, y: 760, radius: 14, ground: GroundId.SunkenSand },
+  { x: -780, y: -460, radius: 14, ground: GroundId.Crystal },
+  // Arc 4
+  { x: 880, y: 460, radius: 15, ground: GroundId.Crystal },
+  // Arc 5
+  { x: 195, y: -110, radius: 11, ground: GroundId.Clay },
+  { x: 460, y: 240, radius: 12, ground: GroundId.Forest },
+  { x: -340, y: 480, radius: 12, ground: GroundId.SunkenSand },
+  { x: -620, y: -210, radius: 12, ground: GroundId.DesertSand },
+  { x: 140, y: 640, radius: 13, ground: GroundId.SunkenSand },
+  { x: 960, y: -320, radius: 13, ground: GroundId.Crystal },
+  { x: -1150, y: 420, radius: 14, ground: GroundId.Fossil },
+  ...VOID_REACH_CHAMBERS,
 ];
 
 /**
@@ -231,15 +262,17 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
         continue;
       }
 
-      // Stamp open circular arenas for Arc 1 bosses with perimeter torches
+      // Stamp open circular arenas for all 20 bosses & Void Reach chambers with perimeter torches
       let stampedArena = false;
       for (const arena of BOSS_ARENAS) {
         const adx = tx - arena.x;
         const ady = ty - arena.y;
         const adist = Math.hypot(adx, ady);
         if (adist <= arena.radius) {
+          const torchRing = Math.max(5, Math.min(8, Math.floor(arena.radius * 0.65)));
           const isTorch =
-            (Math.abs(adx) === 7 && ady === 0) || (Math.abs(ady) === 7 && adx === 0);
+            (Math.abs(adx) === torchRing && ady === 0) ||
+            (Math.abs(ady) === torchRing && adx === 0);
           cells[idx] = packCell(
             arena.ground,
             WallId.None,

@@ -1,0 +1,210 @@
+import * as THREE from 'three';
+import { getCattleSpeciesDef } from '../data/registry';
+import { ActiveBomb, CattleColorGene, CattleEntity } from '../types/entity';
+
+interface CattleVisual {
+  root: THREE.Group;
+  body: THREE.Group;
+  bodyMat: THREE.MeshStandardMaterial;
+  accentMat: THREE.MeshStandardMaterial;
+  speciesId: string;
+  colorGene: CattleColorGene;
+}
+
+interface BombVisual {
+  root: THREE.Group;
+  sphereMat: THREE.MeshStandardMaterial;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+}
+
+function getGeneTint(gene: CattleColorGene): number | null {
+  if (gene === 'golden') return 0xfacc15;
+  if (gene === 'prism') return 0xe879f9;
+  if (gene === 'abyssal') return 0x38bdf8;
+  return null;
+}
+
+export class CattleRenderer {
+  private scene: THREE.Scene;
+  private cattleVisuals = new Map<string, CattleVisual>();
+  private bombVisuals = new Map<number, BombVisual>();
+
+  private bodyGeo = new THREE.BoxGeometry(0.56, 0.36, 0.72);
+  private headGeo = new THREE.BoxGeometry(0.32, 0.28, 0.32);
+  private wingGeo = new THREE.BoxGeometry(0.58, 0.06, 0.28);
+  private eyeGeo = new THREE.BoxGeometry(0.06, 0.06, 0.05);
+  private bombGeo = new THREE.SphereGeometry(0.28, 12, 10);
+  private ringGeo = new THREE.RingGeometry(0.88, 1.0, 24);
+
+  constructor(scene: THREE.Scene) {
+    this.scene = scene;
+    this.ringGeo.rotateX(-Math.PI / 2);
+  }
+
+  private buildCattleVisual(c: CattleEntity): CattleVisual {
+    const sp = getCattleSpeciesDef(c.speciesId);
+    const geneTint = getGeneTint(c.colorGene);
+    const primaryColor = geneTint ?? new THREE.Color(sp?.primaryHex ?? '#e2d4c0').getHex();
+    const accentColor = new THREE.Color(sp?.accentHex ?? '#8c5a3c').getHex();
+
+    const root = new THREE.Group();
+    const body = new THREE.Group();
+    root.add(body);
+
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: primaryColor,
+      emissive: geneTint ? new THREE.Color(geneTint) : new THREE.Color(0x000000),
+      emissiveIntensity: geneTint ? 0.28 : 0,
+      roughness: 0.55,
+      metalness: geneTint ? 0.35 : 0.08,
+    });
+    const accentMat = new THREE.MeshStandardMaterial({
+      color: accentColor,
+      roughness: 0.65,
+    });
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
+
+    const torso = new THREE.Mesh(this.bodyGeo, bodyMat);
+    torso.position.y = 0.28;
+    body.add(torso);
+
+    const head = new THREE.Mesh(this.headGeo, accentMat);
+    head.position.set(0, 0.36, 0.44);
+    body.add(head);
+
+    const eyeL = new THREE.Mesh(this.eyeGeo, eyeMat);
+    eyeL.position.set(-0.1, 0.4, 0.6);
+    body.add(eyeL);
+
+    const eyeR = new THREE.Mesh(this.eyeGeo, eyeMat);
+    eyeR.position.set(0.1, 0.4, 0.6);
+    body.add(eyeR);
+
+    if (sp?.feedType === 'bug' && c.speciesId === 'moth_prism') {
+      const wing = new THREE.Mesh(this.wingGeo, accentMat);
+      wing.position.set(0, 0.42, -0.04);
+      body.add(wing);
+    } else if (sp?.feedType === 'kelp') {
+      const fin = new THREE.Mesh(this.wingGeo, accentMat);
+      fin.rotation.z = Math.PI / 2;
+      fin.scale.set(0.6, 1, 0.8);
+      fin.position.set(0, 0.52, -0.08);
+      body.add(fin);
+    }
+
+    this.scene.add(root);
+    return {
+      root,
+      body,
+      bodyMat,
+      accentMat,
+      speciesId: c.speciesId,
+      colorGene: c.colorGene,
+    };
+  }
+
+  public syncCattle(cattle: CattleEntity[], elapsedSec: number): void {
+    const active = new Set<string>();
+
+    for (const c of cattle) {
+      active.add(c.id);
+      let vis = this.cattleVisuals.get(c.id);
+      if (!vis) {
+        vis = this.buildCattleVisual(c);
+        this.cattleVisuals.set(c.id, vis);
+      }
+
+      vis.root.position.set(c.x, 0, c.y);
+      const scale = c.isBaby ? 0.58 : 0.96;
+      vis.body.scale.setScalar(scale);
+      vis.body.position.y = Math.abs(Math.sin(elapsedSec * 3.8 + c.x * 1.7)) * 0.05;
+      vis.body.rotation.y = Math.atan2(Math.cos(c.wanderAngle), Math.sin(c.wanderAngle));
+    }
+
+    for (const [id, vis] of this.cattleVisuals.entries()) {
+      if (!active.has(id)) {
+        this.scene.remove(vis.root);
+        vis.bodyMat.dispose();
+        vis.accentMat.dispose();
+        this.cattleVisuals.delete(id);
+      }
+    }
+  }
+
+  public syncBombs(bombs: ActiveBomb[], elapsedSec: number): void {
+    const active = new Set<number>();
+
+    for (const b of bombs) {
+      active.add(b.uid);
+      let vis = this.bombVisuals.get(b.uid);
+      if (!vis) {
+        const root = new THREE.Group();
+        const sphereMat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(b.colorHex),
+          emissive: new THREE.Color(b.colorHex),
+          emissiveIntensity: 0.5,
+          roughness: 0.35,
+          metalness: 0.4,
+        });
+        const sphere = new THREE.Mesh(this.bombGeo, sphereMat);
+        sphere.position.y = 0.3;
+        root.add(sphere);
+
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(b.colorHex),
+          transparent: true,
+          opacity: 0.5,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const ring = new THREE.Mesh(this.ringGeo, ringMat);
+        ring.position.y = 0.05;
+        ring.scale.setScalar(b.radius);
+        root.add(ring);
+
+        this.scene.add(root);
+        vis = { root, sphereMat, ring, ringMat };
+        this.bombVisuals.set(b.uid, vis);
+      }
+
+      vis.root.position.set(b.x, 0, b.y);
+      const progress = 1 - b.fuseRemainingSec / Math.max(0.1, b.maxFuseSec);
+      const flash = 0.5 + Math.sin(elapsedSec * (14 + progress * 28)) * 0.5;
+      vis.sphereMat.emissiveIntensity = 0.45 + flash * 1.6;
+      vis.ringMat.opacity = 0.25 + flash * 0.45;
+      const pulse = 1 + progress * 0.24 + flash * 0.08;
+      vis.root.children[0].scale.setScalar(pulse);
+    }
+
+    for (const [uid, vis] of this.bombVisuals.entries()) {
+      if (!active.has(uid)) {
+        this.scene.remove(vis.root);
+        vis.sphereMat.dispose();
+        vis.ringMat.dispose();
+        this.bombVisuals.delete(uid);
+      }
+    }
+  }
+
+  public dispose(): void {
+    for (const vis of this.cattleVisuals.values()) {
+      this.scene.remove(vis.root);
+      vis.bodyMat.dispose();
+      vis.accentMat.dispose();
+    }
+    this.cattleVisuals.clear();
+    for (const vis of this.bombVisuals.values()) {
+      this.scene.remove(vis.root);
+      vis.sphereMat.dispose();
+      vis.ringMat.dispose();
+    }
+    this.bombVisuals.clear();
+    this.bodyGeo.dispose();
+    this.headGeo.dispose();
+    this.wingGeo.dispose();
+    this.eyeGeo.dispose();
+    this.bombGeo.dispose();
+    this.ringGeo.dispose();
+  }
+}

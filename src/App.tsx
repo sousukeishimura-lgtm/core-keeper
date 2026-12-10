@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createEmptyLoadout, createStarterHotbar, createStarterInventory } from './data/registry';
 import { GameEngine } from './engine/GameEngine';
+import { createInitialPouches } from './simulation/InventorySystem';
 import { createInitialSkillsState } from './simulation/SurvivalSystem';
 import { DebugMetrics, HudSnapshot } from './types/entity';
 import { AutomationModal } from './ui/AutomationModal';
@@ -13,6 +14,7 @@ import { HudOverlay } from './ui/HudOverlay';
 import { InventoryModal } from './ui/InventoryModal';
 import { MobileTouchControls } from './ui/MobileTouchControls';
 import { PauseModal, TouchControlMode } from './ui/PauseModal';
+import { RanchModal } from './ui/RanchModal';
 import { SkillTreeModal } from './ui/SkillTreeModal';
 import { TitleOverlay } from './ui/TitleOverlay';
 import { WorldMapModal } from './ui/WorldMapModal';
@@ -78,6 +80,7 @@ const INITIAL_HUD: HudSnapshot = {
   loadouts: [createEmptyLoadout(), createEmptyLoadout(), createEmptyLoadout()],
   hotbar: createStarterHotbar(),
   inventory: createStarterInventory(),
+  pouches: createInitialPouches(),
   chests: [],
   hoveredTileName: null,
   hoveredTileHp: null,
@@ -86,7 +89,12 @@ const INITIAL_HUD: HudSnapshot = {
   activeBoss: null,
   bossSummaries: [],
   socketedCores: [],
+  unlockedSoulIds: [],
+  activeSoulIds: [],
   greatBarrierUnlocked: false,
+  cattle: [],
+  troughs: [],
+  saps: [],
   tilesMined: 0,
   blocksPlaced: 0,
   enemiesDefeated: 0,
@@ -248,6 +256,7 @@ export default function App() {
           onToggleCooking={() => engineRef.current?.toggleModal('cooking')}
           onToggleWorldMap={() => engineRef.current?.toggleModal('worldmap')}
           onToggleAutomation={() => engineRef.current?.toggleModal('automation')}
+          onToggleRanch={() => engineRef.current?.toggleModal('ranch')}
           onToggleGuide={() => engineRef.current?.toggleModal('guide')}
           onToggleMute={() => engineRef.current?.toggleMute()}
           onTogglePause={() => engineRef.current?.togglePause()}
@@ -278,6 +287,8 @@ export default function App() {
           onQuickAction={(ref) => engineRef.current?.quickEquipOrTransfer(ref)}
           onRenameChest={(id, label) => engineRef.current?.renameChest(id, label)}
           onDepositAll={() => engineRef.current?.depositAllToOpenChest()}
+          onStoreToPouches={() => engineRef.current?.storeToPouches()}
+          onUpgradePouch={(kind) => engineRef.current?.upgradePouch(kind)}
         />
       )}
 
@@ -297,6 +308,24 @@ export default function App() {
           iconUrls={iconUrls}
           onClose={() => engineRef.current?.setActiveModal('none')}
           onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
+          onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
+          onTeleportBoss={(tx, ty) => engineRef.current?.teleportTo(tx, ty)}
+        />
+      )}
+
+      {hud.phase === 'playing' && hud.activeModal === 'ranch' && (
+        <RanchModal
+          hud={hud}
+          iconUrls={iconUrls}
+          onClose={() => engineRef.current?.setActiveModal('none')}
+          onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
+          onSimulateTime={(mins) => engineRef.current?.simulateRanchTime(mins)}
+          onHandFeed={(id) => engineRef.current?.handFeedCattle(id)}
+          onToggleBreeding={(id) => engineRef.current?.toggleCattleBreeding(id)}
+          onStockTrough={(key, itemId, amt) =>
+            engineRef.current?.stockTrough(key, itemId, amt)
+          }
+          onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
         />
       )}
 
@@ -445,6 +474,8 @@ export default function App() {
           onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
           onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
           onSimulateOfflineHour={() => engineRef.current?.simulateAutomationOffline(1)}
+          onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
+          onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
           onClose={() => setShowDebug(false)}
         />
       )}

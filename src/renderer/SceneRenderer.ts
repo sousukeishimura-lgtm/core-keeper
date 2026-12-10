@@ -3,7 +3,9 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { getEnemyDef, getItemDef } from '../data/registry';
 import { ChunkData, LightSource } from '../types/world';
 import {
+  ActiveBomb,
   AutomationDevice,
+  CattleEntity,
   DroppedItem,
   EnemyInstance,
   GamePhase,
@@ -12,6 +14,7 @@ import {
   ProjectileInstance,
 } from '../types/entity';
 import { AutomationRenderer } from './AutomationRenderer';
+import { CattleRenderer } from './CattleRenderer';
 import { ChunkMeshManager } from './ChunkMeshManager';
 import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle, createProceduralAtlas } from './ProceduralAtlas';
@@ -89,6 +92,7 @@ export class SceneRenderer {
   public readonly lighting: LightingSystem;
   public readonly chunkMeshes: ChunkMeshManager;
   public readonly automationRenderer: AutomationRenderer;
+  public readonly cattleRenderer: CattleRenderer;
 
   private container: HTMLElement;
   private resizeObserver: ResizeObserver;
@@ -110,9 +114,12 @@ export class SceneRenderer {
   private coreRingB: THREE.Mesh;
   private coreRelicOrbs: THREE.Mesh[] = [];
 
-  // Hover tile selection cursor
-  private hoverCursor: THREE.LineSegments;
+  // Hover tile selection cursor (3D wireframe box + top-face auto-aim lock rim)
+  private hoverCursor: THREE.Group;
+  private hoverWire: THREE.LineSegments;
   private hoverMat: THREE.LineBasicMaterial;
+  private hoverTopRim: THREE.Mesh;
+  private hoverTopMat: THREE.MeshBasicMaterial;
 
   // Pooled 3D particle InstancedMesh
   private particleMesh: THREE.InstancedMesh;
@@ -187,6 +194,7 @@ export class SceneRenderer {
     this.chunkMeshes = new ChunkMeshManager(this.atlas, this.lighting);
     this.scene.add(this.chunkMeshes.root);
     this.automationRenderer = new AutomationRenderer(this.scene);
+    this.cattleRenderer = new CattleRenderer(this.scene);
 
     // Build Composite 3D Explorer & Core Monument
     const exp = this.buildCompositeExplorer();
@@ -207,10 +215,27 @@ export class SceneRenderer {
     this.coreRelicOrbs = core.relicOrbs;
     this.scene.add(this.coreMonument);
 
-    // Tile hover cursor frame
-    const boxEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.02, 0.9, 1.02));
-    this.hoverMat = new THREE.LineBasicMaterial({ color: 0xf5b954, transparent: true, opacity: 0.85 });
-    this.hoverCursor = new THREE.LineSegments(boxEdges, this.hoverMat);
+    // Tile hover cursor frame + crisp top-face targeting reticle
+    this.hoverCursor = new THREE.Group();
+    const boxEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.04, 0.9, 1.04));
+    this.hoverMat = new THREE.LineBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.95 });
+    this.hoverWire = new THREE.LineSegments(boxEdges, this.hoverMat);
+    this.hoverCursor.add(this.hoverWire);
+
+    const rimGeo = new THREE.RingGeometry(0.46, 0.62, 4);
+    rimGeo.rotateZ(Math.PI / 4);
+    rimGeo.rotateX(-Math.PI / 2);
+    this.hoverTopMat = new THREE.MeshBasicMaterial({
+      color: 0xfde047,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.hoverTopRim = new THREE.Mesh(rimGeo, this.hoverTopMat);
+    this.hoverTopRim.position.y = 0.455;
+    this.hoverCursor.add(this.hoverTopRim);
+
     this.hoverCursor.visible = false;
     this.scene.add(this.hoverCursor);
 
@@ -535,8 +560,11 @@ export class SceneRenderer {
     this.hoverCursor.visible = true;
     this.hoverCursor.position.set(tx + 0.5, hasWall ? 0.45 : 0.08, ty + 0.5);
     this.hoverCursor.scale.set(1, hasWall ? 1 : 0.16, 1);
-    this.hoverMat.color.setHex(inReach ? 0xf5b954 : 0xef4444);
-    this.hoverMat.opacity = inReach ? 0.9 : 0.45;
+    this.hoverMat.color.setHex(inReach ? 0xfbbf24 : 0xef4444);
+    this.hoverMat.opacity = inReach ? 0.95 : 0.45;
+    this.hoverTopRim.visible = hasWall;
+    this.hoverTopMat.color.setHex(inReach ? 0xfde047 : 0xf87171);
+    this.hoverTopMat.opacity = inReach ? 0.85 : 0.35;
   }
 
   public updateDroppedItems(items: DroppedItem[], elapsedSec: number, alpha = 1): void {
@@ -665,7 +693,11 @@ export class SceneRenderer {
         crown.position.y = r * 1.48;
         bodyGroup.add(crown);
       }
-    } else if (enemy.policy === 'charger' || enemy.policy === 'boss_worm') {
+    } else if (
+      enemy.policy === 'charger' ||
+      enemy.policy === 'boss_worm' ||
+      enemy.policy === 'boss_dragon'
+    ) {
       const head = new THREE.Mesh(new THREE.SphereGeometry(r * 0.9, 12, 10), bodyMat);
       head.position.y = r * 0.75;
       bodyGroup.add(head);
@@ -683,7 +715,8 @@ export class SceneRenderer {
 
       if (enemy.isBoss) {
         segmentMeshes = [];
-        for (let i = 0; i < 4; i++) {
+        const segCount = enemy.policy === 'boss_dragon' ? 5 : 4;
+        for (let i = 0; i < segCount; i++) {
           const seg = new THREE.Mesh(
             new THREE.SphereGeometry(r * (0.78 - i * 0.08), 10, 8),
             i % 2 === 0 ? accentMat : bodyMat,
@@ -1137,6 +1170,15 @@ export class SceneRenderer {
     this.automationRenderer.sync(devices, boulders, elapsedSec, dt);
   }
 
+  public updateCattleAndBombs(
+    cattle: CattleEntity[],
+    bombs: ActiveBomb[],
+    elapsedSec: number,
+  ): void {
+    this.cattleRenderer.syncCattle(cattle, elapsedSec);
+    this.cattleRenderer.syncBombs(bombs, elapsedSec);
+  }
+
   public getDrawCalls(): number {
     return this.renderer.info.render.calls;
   }
@@ -1145,6 +1187,7 @@ export class SceneRenderer {
     this.resizeObserver.disconnect();
     this.chunkMeshes.dispose();
     this.automationRenderer.dispose();
+    this.cattleRenderer.dispose();
     this.lighting.dispose();
     this.atlas.dispose();
     this.dropGeo.dispose();
@@ -1165,8 +1208,10 @@ export class SceneRenderer {
     this.slashBursts = [];
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
-    this.hoverCursor.geometry.dispose();
+    this.hoverWire.geometry.dispose();
     this.hoverMat.dispose();
+    this.hoverTopRim.geometry.dispose();
+    this.hoverTopMat.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

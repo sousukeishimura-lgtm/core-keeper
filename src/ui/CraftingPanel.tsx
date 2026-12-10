@@ -59,8 +59,8 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
   );
 
   const availableMap = useMemo(
-    () => countAvailableMaterials(hud.hotbar, hud.inventory, nearbyChests),
-    [hud.hotbar, hud.inventory, nearbyChests],
+    () => countAvailableMaterials(hud.hotbar, hud.inventory, nearbyChests, hud.pouches),
+    [hud.hotbar, hud.inventory, nearbyChests, hud.pouches],
   );
 
   const recipes = useMemo(() => {
@@ -129,7 +129,7 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap shrink-0"
           >
             閉じる (Esc)
           </button>
@@ -168,6 +168,7 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
                 ['all', '全て'],
                 ['station', '設備'],
                 ['automation', '電力・自動化'],
+                ['ranch', '牧場・爆弾'],
                 ['tool', 'ツール'],
                 ['weapon', '武器'],
                 ['armor', '防具・盾'],

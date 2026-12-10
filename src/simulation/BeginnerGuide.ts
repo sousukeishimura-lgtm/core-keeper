@@ -123,7 +123,7 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
       title: '戦闘とスキル育成を試す',
       shortTask: '敵を2体倒すか、いずれかのスキルをLv.2にする',
       pcHint:
-        '2番の剣で攻撃し、右クリック長押し（盾装備時）で360°ガードできます。Kキーで12種のスキルとタレントを確認できます。',
+        '2番の剣で攻撃し、Spaceキー長押し（盾装備時）で360°ガードできます。Kキーで12種のスキルとタレントを確認できます。',
       touchHint:
         '2番の剣で攻撃し、「ガード」ボタンで防御できます。右上メニューの「K スキル」で成長状況を確認できます。',
       completed: skillDone,
@@ -153,13 +153,28 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
       title: '3体のボスを倒し大障壁を解放する',
       shortTask: `ボスを討伐し、コアを3つ奉納する (${hud.socketedCores.length}/3)`,
       pcHint:
-        'Bキーで第1幕ボス（ゲルモナス・ヴォルモース・アルカノン）の方角を確認できます。3体のコアを聖域の台座に奉納すると外周の大障壁が解放されます。',
+        'Bキーで第1幕〜第5幕の全20体ボスの座標とタイタンソウルを確認できます。第1幕ボス3体のコアを聖域の台座に奉納すると外周の大障壁が解放されます。',
       touchHint:
-        '右上メニューの「B コア」で3体のボスの居場所を確認し、討伐後に聖域の台座へコアを奉納して大障壁を解放しましょう。',
+        '右上メニューの「B コア」で全20体ボスの居場所を確認し、第1幕3体のコアを聖域の台座へ奉納して大障壁を解放しましょう。',
       completed: bossesDone,
       progressText: bossesDone ? '大障壁 解放済' : `${hud.socketedCores.length}/3 コア`,
       targetModal: 'core',
       actionLabel: 'ボス・コアを開く (B)',
+    },
+    {
+      id: 'phase5_ranch',
+      order: 8,
+      title: '全7種家畜の牧場と専用ポーチを活用する',
+      shortTask: `牧場(V)で家畜を飼育する (${hud.cattle?.length ?? 0}頭)`,
+      pcHint:
+        'Vキーで牧場管理を開き「聖域横に全7種デモ牧場を構築」を押すと、全7種（作物・虫・ケルプ食）の飼育・繁殖と産物生産をすぐ体験できます。Iキーの4種専用ポーチも活用しましょう。',
+      touchHint:
+        '右上メニューの「V 牧場」から「聖域横に全7種デモ牧場を構築」を押すと、全7種の飼育と産物生産をすぐ体験できます。',
+      completed: (hud.cattle?.length ?? 0) >= 1,
+      progressText:
+        (hud.cattle?.length ?? 0) >= 1 ? `飼育中 (${hud.cattle.length}頭)` : '牧場未構築',
+      targetModal: 'ranch',
+      actionLabel: '牧場を開く (V)',
     },
   ];
 

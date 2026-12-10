@@ -361,9 +361,16 @@ export function tryPlaceItemAt(
     };
   }
 
-  // Light / Prop placement (Torch, Glow Mushroom)
-  if ((item.category === 'light' || item.category === 'consumable') && item.placeOverlayId) {
+  // Light / Prop / Ranch facility placement (Torch, Glow Mushroom, Feeding Trough, Hardened Sap)
+  if (
+    (item.category === 'light' || item.category === 'consumable' || item.category === 'ranch') &&
+    item.placeOverlayId
+  ) {
+    const ovDef = getOverlayDef(item.placeOverlayId);
     if (wallId === WallId.None && overlayId === OverlayId.None && groundDef.walkable) {
+      if (ovDef?.blocksMovement && isPlayerStandingOnTile) {
+        return { placed: false, newCell: cell, kind: 'none', reason: '自分の足元には設置できません' };
+      }
       return {
         placed: true,
         newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),

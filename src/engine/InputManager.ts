@@ -9,6 +9,7 @@ export interface InputCallbacks {
   onToggleCooking: () => void;
   onToggleWorldMap: () => void;
   onToggleAutomation: () => void;
+  onToggleRanch: () => void;
   onToggleGuide: () => void;
   onRotatePlacement: () => void;
   onCycleLoadout: () => void;
@@ -222,6 +223,14 @@ export class InputManager {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
         this.cb.onToggleAutomation();
+        return;
+      }
+    }
+
+    if (code === 'KeyV') {
+      if (document.body.dataset.state === 'playing') {
+        e.preventDefault();
+        this.cb.onToggleRanch();
         return;
       }
     }

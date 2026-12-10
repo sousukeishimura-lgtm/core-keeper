@@ -1,11 +1,12 @@
 import automationRaw from './automation.json';
 import biomesRaw from './biomes.json';
 import bossesRaw from './bosses.json';
+import cattleRaw from './cattle.json';
 import itemsRaw from './items.json';
 import recipesRaw from './recipes.json';
 import skillsRaw from './skills.json';
 import tilesRaw from './tiles.json';
-import { EnemyDef, SkillDef, SkillId } from '../types/entity';
+import { CattleSpeciesDef, EnemyDef, SkillDef, SkillId } from '../types/entity';
 import { EquipmentLoadout, InventorySlot, ItemDef, RecipeDef } from '../types/item';
 import {
   BiomeDef,
@@ -19,6 +20,16 @@ import {
 } from '../types/world';
 
 export const AUTOMATION_CONFIG = automationRaw;
+export const CATTLE_CONFIG = cattleRaw.config;
+export const ALL_CATTLE_SPECIES: CattleSpeciesDef[] = cattleRaw.species as CattleSpeciesDef[];
+export const CATTLE_SPECIES_DEFS = new Map<string, CattleSpeciesDef>();
+for (const sp of ALL_CATTLE_SPECIES) {
+  CATTLE_SPECIES_DEFS.set(sp.id, sp);
+}
+export function getCattleSpeciesDef(id: string): CattleSpeciesDef | undefined {
+  return CATTLE_SPECIES_DEFS.get(id);
+}
+
 export const MINING_CONFIG = tilesRaw.miningConfig;
 export const SKILL_CONFIG = skillsRaw.config;
 export const WORLD_RADIUS_LIMIT = biomesRaw.worldRadiusLimit;
@@ -70,11 +81,19 @@ export function getSkillDef(id: SkillId): SkillDef {
 
 export const ALL_ENEMIES: EnemyDef[] = bossesRaw.enemies as EnemyDef[];
 export const ENEMY_DEFS = new Map<string, EnemyDef>();
+export const ALL_BOSSES: EnemyDef[] = [];
 export const ARC1_BOSSES: EnemyDef[] = [];
+export const SOUL_BOSS_DEFS = new Map<string, EnemyDef>();
 for (const e of ALL_ENEMIES) {
   ENEMY_DEFS.set(e.id, e);
-  if (e.isBoss && e.arc === 1) {
-    ARC1_BOSSES.push(e);
+  if (e.isBoss) {
+    ALL_BOSSES.push(e);
+    if (e.arc === 1) {
+      ARC1_BOSSES.push(e);
+    }
+    if (e.soulId) {
+      SOUL_BOSS_DEFS.set(e.soulId, e);
+    }
   }
 }
 
