@@ -1,0 +1,170 @@
+import React, { useRef } from 'react';
+import { HudSnapshot } from '../types/entity';
+
+export type TouchControlMode = 'auto' | 'on' | 'off';
+
+interface PauseModalProps {
+  hud: HudSnapshot;
+  touchMode: TouchControlMode;
+  onCycleTouchMode: () => void;
+  onResume: () => void;
+  onToggleHardMode: () => void;
+  onSave: () => void;
+  onExport: () => void;
+  onImport: (file: File) => void;
+  onResetWorld: () => void;
+  onReturnTitle: () => void;
+}
+
+const TOUCH_MODE_LABELS: Record<TouchControlMode, string> = {
+  auto: '自動判定',
+  on: '常時ON',
+  off: 'OFF',
+};
+
+export const PauseModal: React.FC<PauseModalProps> = ({
+  hud,
+  touchMode,
+  onCycleTouchMode,
+  onResume,
+  onToggleHardMode,
+  onSave,
+  onExport,
+  onImport,
+  onResetWorld,
+  onReturnTitle,
+}) => {
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  return (
+    <div
+      className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
+      style={{ backgroundColor: 'rgba(7, 9, 14, 0.78)' }}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pause-title"
+    >
+      <div className="abyss-panel rounded-lg max-w-md w-full p-5 sm:p-6 space-y-4 sm:space-y-5 max-h-[92dvh] overflow-y-auto">
+        <div className="space-y-1">
+          <h2 id="pause-title" className="font-display text-2xl font-bold text-[#f5ecd7] tracking-wide">
+            一時停止
+          </h2>
+          <p className="text-xs text-[#b0a794]">
+            {hud.biomeName} · Seed <span className="font-mono-num">{hud.seed}</span>
+          </p>
+        </div>
+
+        {/* 4 Tabular Run Stats */}
+        <div className="grid grid-cols-4 gap-2 py-3 border-y border-[#c89a4b]/20">
+          <div>
+            <div className="text-[11px] text-[#a9a08d]">採掘</div>
+            <div className="font-mono-num text-lg font-semibold text-[#f5ecd7]">{hud.tilesMined}</div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[#a9a08d]">設置</div>
+            <div className="font-mono-num text-lg font-semibold text-[#f5ecd7]">{hud.blocksPlaced}</div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[#a9a08d]">討伐</div>
+            <div className="font-mono-num text-lg font-semibold text-[#f87171]">{hud.enemiesDefeated}</div>
+          </div>
+          <div>
+            <div className="text-[11px] text-[#a9a08d]">コア</div>
+            <div className="font-mono-num text-lg font-semibold text-[#38bdf8]">
+              {hud.socketedCores.length}/3
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            onClick={onResume}
+            className="w-full min-h-[44px] py-2.5 px-4 text-sm font-bold text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] rounded-md cursor-pointer transition-colors"
+          >
+            探索に戻る (Esc)
+          </button>
+
+          <button
+            type="button"
+            data-testid="pause-touch-mode-btn"
+            onClick={onCycleTouchMode}
+            className="w-full min-h-[40px] py-2 px-3 text-xs font-semibold rounded-md border bg-[#141c28] border-[#38bdf8]/45 text-[#d7e9f7] hover:bg-[#1b2738] cursor-pointer transition-colors flex items-center justify-between"
+          >
+            <span>タッチ操作パッド (仮想スティック)</span>
+            <span className="font-mono-num font-bold text-[#7dd3fc]">
+              {TOUCH_MODE_LABELS[touchMode]}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleHardMode}
+            className={`w-full min-h-[40px] py-2 px-3 text-xs font-semibold rounded-md border cursor-pointer transition-colors flex items-center justify-between ${
+              hud.hardMode
+                ? 'bg-[#361717] border-[#ef4444]/60 text-[#fecaca]'
+                : 'bg-[#171c26] border-[#8c7e66]/35 text-[#d6ceb9] hover:bg-[#222938]'
+            }`}
+          >
+            <span>ハードモード (敵HP/攻撃 2x · ボスドロップ 1.5x)</span>
+            <span className="font-mono-num font-bold">{hud.hardMode ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onSave}
+              className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
+            >
+              今すぐ保存
+            </button>
+            <button
+              type="button"
+              onClick={onExport}
+              className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
+            >
+              バックアップ書出
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="py-2 px-3 text-sm font-medium text-[#d1cbbd] bg-[#151922] hover:bg-[#1e2431] border border-[#8c7e66]/30 rounded-md cursor-pointer transition-colors"
+            >
+              セーブ復元
+            </button>
+            <button
+              type="button"
+              onClick={onResetWorld}
+              className="py-2 px-3 text-sm font-medium text-[#f0b4a8] bg-[#2a1818] hover:bg-[#3a2020] border border-[#a84a3e]/40 rounded-md cursor-pointer transition-colors"
+            >
+              ワールド初期化
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onReturnTitle}
+            className="w-full py-2 px-4 text-xs font-medium text-[#b5ac9a] hover:text-[#f5ecd7] transition-colors cursor-pointer"
+          >
+            タイトル画面へ戻る
+          </button>
+
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".gzip,.gz,.json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onImport(file);
+              e.target.value = '';
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+};

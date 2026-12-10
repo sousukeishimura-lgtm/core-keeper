@@ -1,0 +1,1065 @@
+import { AUTOMATION_CONFIG, getItemDef, getWallDef } from '../data/registry';
+import {
+  AutoFurnaceState,
+  AutomationArmHud,
+  AutomationBoulderHud,
+  AutomationDevice,
+  AutomationDeviceKind,
+  AutomationFurnaceHud,
+  AutomationHudSummary,
+  DroppedItem,
+  OreBoulderEntity,
+  SavedAutomationData,
+} from '../types/entity';
+import { ChestEntity } from '../types/item';
+import { Direction, OverlayId, WallId } from '../types/world';
+
+export const DIR_DX: readonly [number, number, number, number] = [0, 1, 0, -1];
+export const DIR_DY: readonly [number, number, number, number] = [-1, 0, 1, 0];
+export const DIR_LABELS: readonly [string, string, string, string] = ['北 (↑)', '東 (→)', '南 (↓)', '西 (←)'];
+
+export function tileKey(tx: number, ty: number): string {
+  return `${tx},${ty}`;
+}
+
+export function oppositeDir(dir: Direction): Direction {
+  return ((dir + 2) & 3) as Direction;
+}
+
+export function rotateDirCW(dir: Direction): Direction {
+  return ((dir + 1) & 3) as Direction;
+}
+
+export function overlayToDeviceKind(overlayId: OverlayId): AutomationDeviceKind | null {
+  switch (overlayId) {
+    case OverlayId.Wire:
+      return 'wire';
+    case OverlayId.Generator:
+      return 'generator';
+    case OverlayId.Lever:
+      return 'lever';
+    case OverlayId.PressurePlate:
+      return 'pressure_plate';
+    case OverlayId.KineticDynamo:
+      return 'kinetic_dynamo';
+    case OverlayId.LogicCircuit:
+      return 'logic_circuit';
+    case OverlayId.CrossCircuit:
+      return 'cross_circuit';
+    case OverlayId.DelayCircuit:
+      return 'delay_circuit';
+    case OverlayId.ElectricLamp:
+      return 'electric_lamp';
+    case OverlayId.ElectricDoor:
+      return 'electric_door';
+    case OverlayId.Conveyor:
+      return 'conveyor';
+    case OverlayId.Drill:
+      return 'drill';
+    case OverlayId.RobotArm:
+      return 'robot_arm';
+    case OverlayId.FishTrap:
+      return 'fish_trap';
+    default:
+      return null;
+  }
+}
+
+export function deviceKindToOverlay(kind: AutomationDeviceKind): OverlayId {
+  switch (kind) {
+    case 'wire':
+      return OverlayId.Wire;
+    case 'generator':
+      return OverlayId.Generator;
+    case 'lever':
+      return OverlayId.Lever;
+    case 'pressure_plate':
+      return OverlayId.PressurePlate;
+    case 'kinetic_dynamo':
+      return OverlayId.KineticDynamo;
+    case 'logic_circuit':
+      return OverlayId.LogicCircuit;
+    case 'cross_circuit':
+      return OverlayId.CrossCircuit;
+    case 'delay_circuit':
+      return OverlayId.DelayCircuit;
+    case 'electric_lamp':
+      return OverlayId.ElectricLamp;
+    case 'electric_door':
+      return OverlayId.ElectricDoor;
+    case 'conveyor':
+      return OverlayId.Conveyor;
+    case 'drill':
+      return OverlayId.Drill;
+    case 'robot_arm':
+      return OverlayId.RobotArm;
+    case 'fish_trap':
+      return OverlayId.FishTrap;
+  }
+}
+
+export function boulderOverlayToOre(overlayId: OverlayId): string | null {
+  const map = AUTOMATION_CONFIG.boulderOreMap as Record<string, string>;
+  return map[String(overlayId)] ?? null;
+}
+
+export function oreToBoulderOverlay(oreItemId: string): OverlayId {
+  switch (oreItemId) {
+    case 'tin_ore':
+      return OverlayId.OreBoulderTin;
+    case 'iron_ore':
+      return OverlayId.OreBoulderIron;
+    case 'gold_ore':
+      return OverlayId.OreBoulderGold;
+    case 'crimson_ore':
+      return OverlayId.OreBoulderCrimson;
+    default:
+      return OverlayId.OreBoulderCopper;
+  }
+}
+
+export function getSmeltedIngotId(oreItemId: string): string | null {
+  const map = AUTOMATION_CONFIG.oreToIngot as Record<string, string>;
+  return map[oreItemId] ?? null;
+}
+
+/**
+ * Exact Drill diminishing returns formula:
+ * 1 drill = 27/h, 8 drills = 15/h each (total 120/h -> 1,800 reserve depleted in 15.0h).
+ * r(n) = 27 - (12 / 7) * (n - 1)
+ */
+export function getDrillHourlyRate(drillCount: number): number {
+  const maxN = AUTOMATION_CONFIG.boulder.maxDrillsPerBoulder;
+  const r1 = AUTOMATION_CONFIG.boulder.drillSingleRatePerHour;
+  const rMax = AUTOMATION_CONFIG.boulder.drillEightRatePerHour;
+  const n = Math.max(1, Math.min(maxN, Math.floor(drillCount)));
+  return r1 - ((r1 - rMax) / (maxN - 1)) * (n - 1);
+}
+
+/**
+ * Electric lamp intensity multiplier (0..1):
+ * power === 0 -> 0
+ * power 1..5 (weak signal) -> linearly dimmed (1/6 .. 5/6)
+ * power >= 6 -> 1.0 (full brightness)
+ */
+export function getLampLightFactor(power: number): number {
+  if (power <= 0) return 0;
+  const weakMax = AUTOMATION_CONFIG.power.weakSignalThreshold;
+  if (power <= weakMax) {
+    return power / (weakMax + 1);
+  }
+  return 1.0;
+}
+
+export interface AutomationTickContext {
+  droppedItems: DroppedItem[];
+  chests: Map<string, ChestEntity>;
+  actors: { x: number; y: number }[];
+  spawnDrop: (itemId: string, count: number, x: number, y: number) => void;
+  insertIntoChest: (chest: ChestEntity, itemId: string, count: number) => number;
+  extractFromChest?: (chest: ChestEntity, filterItemId: string | null) => string | null;
+  getWallAt?: (tx: number, ty: number) => WallId;
+  breakWallAt?: (tx: number, ty: number) => void;
+  onBoulderDepleted?: (tx: number, ty: number) => void;
+}
+
+function isPassiveConductor(kind: AutomationDeviceKind): boolean {
+  return (
+    kind === 'wire' ||
+    kind === 'generator' ||
+    kind === 'lever' ||
+    kind === 'pressure_plate' ||
+    kind === 'kinetic_dynamo' ||
+    kind === 'electric_lamp' ||
+    kind === 'electric_door' ||
+    kind === 'drill' ||
+    kind === 'robot_arm'
+  );
+}
+
+function isPowerConsumerOrWire(kind: AutomationDeviceKind): boolean {
+  return isPassiveConductor(kind) || kind === 'cross_circuit';
+}
+
+export class AutomationSystem {
+  public devices = new Map<string, AutomationDevice>();
+  public boulders = new Map<string, OreBoulderEntity>();
+  public furnaces = new Map<string, AutoFurnaceState>();
+
+  private trapRollCounter = 0;
+
+  public clear(): void {
+    this.devices.clear();
+    this.boulders.clear();
+    this.furnaces.clear();
+  }
+
+  public addDevice(
+    tx: number,
+    ty: number,
+    kind: AutomationDeviceKind,
+    dir: Direction = 1,
+  ): AutomationDevice {
+    const key = tileKey(tx, ty);
+    const device: AutomationDevice = {
+      key,
+      tx,
+      ty,
+      kind,
+      dir,
+      power: 0,
+      powerNS: kind === 'cross_circuit' ? 0 : undefined,
+      powerEW: kind === 'cross_circuit' ? 0 : undefined,
+      leverOn: kind === 'lever' ? false : undefined,
+      platePressed: kind === 'pressure_plate' ? false : undefined,
+      pulseTimer: kind === 'kinetic_dynamo' ? 0 : undefined,
+      delaySec: kind === 'delay_circuit' ? AUTOMATION_CONFIG.power.defaultDelaySec : undefined,
+      delayQueue: kind === 'delay_circuit' ? [] : undefined,
+      delayOutput: kind === 'delay_circuit' ? 0 : undefined,
+      workAccum: 0,
+      swingAnim: 0,
+      holdingItemId: null,
+      filterItemId: null,
+      trapStorage: kind === 'fish_trap' ? {} : undefined,
+      wallProgress: 0,
+    };
+    this.devices.set(key, device);
+    this.evaluatePowerNetwork();
+    return device;
+  }
+
+  public removeDevice(tx: number, ty: number): AutomationDevice | null {
+    const key = tileKey(tx, ty);
+    const existing = this.devices.get(key) ?? null;
+    if (existing) {
+      this.devices.delete(key);
+      this.evaluatePowerNetwork();
+    }
+    return existing;
+  }
+
+  public getDevice(tx: number, ty: number): AutomationDevice | undefined {
+    return this.devices.get(tileKey(tx, ty));
+  }
+
+  public addBoulder(tx: number, ty: number, oreItemId: string, remaining?: number): OreBoulderEntity {
+    const key = tileKey(tx, ty);
+    const maxReserve = AUTOMATION_CONFIG.boulder.maxReserve;
+    const boulder: OreBoulderEntity = {
+      key,
+      tx,
+      ty,
+      oreItemId,
+      remaining: remaining ?? maxReserve,
+      maxReserve,
+    };
+    this.boulders.set(key, boulder);
+    return boulder;
+  }
+
+  public getBoulder(tx: number, ty: number): OreBoulderEntity | undefined {
+    return this.boulders.get(tileKey(tx, ty));
+  }
+
+  public registerFurnace(tx: number, ty: number): AutoFurnaceState {
+    const key = tileKey(tx, ty);
+    let f = this.furnaces.get(key);
+    if (!f) {
+      f = {
+        key,
+        tx,
+        ty,
+        inputOreId: null,
+        inputCount: 0,
+        progressSec: 0,
+        outputIngotId: null,
+        outputCount: 0,
+      };
+      this.furnaces.set(key, f);
+    }
+    return f;
+  }
+
+  public unregisterFurnace(tx: number, ty: number): AutoFurnaceState | null {
+    const key = tileKey(tx, ty);
+    const existing = this.furnaces.get(key) ?? null;
+    this.furnaces.delete(key);
+    return existing;
+  }
+
+  public toggleLever(tx: number, ty: number): boolean | null {
+    const d = this.devices.get(tileKey(tx, ty));
+    if (!d || d.kind !== 'lever') return null;
+    d.leverOn = !d.leverOn;
+    this.evaluatePowerNetwork();
+    return d.leverOn;
+  }
+
+  public triggerKineticDynamo(tx: number, ty: number): boolean {
+    const d = this.devices.get(tileKey(tx, ty));
+    if (!d || d.kind !== 'kinetic_dynamo') return false;
+    d.pulseTimer = AUTOMATION_CONFIG.power.kineticDynamoPulseSec;
+    this.evaluatePowerNetwork();
+    return true;
+  }
+
+  public setArmFilter(key: string, filterItemId: string | null): boolean {
+    const d = this.devices.get(key);
+    if (!d || d.kind !== 'robot_arm') return false;
+    d.filterItemId = filterItemId || null;
+    return true;
+  }
+
+  public rotateDevice(tx: number, ty: number): Direction | null {
+    const d = this.devices.get(tileKey(tx, ty));
+    if (!d) return null;
+    d.dir = rotateDirCW(d.dir);
+    this.evaluatePowerNetwork();
+    return d.dir;
+  }
+
+  public isDoorBlocking(tx: number, ty: number): boolean {
+    const d = this.devices.get(tileKey(tx, ty));
+    if (!d || d.kind !== 'electric_door') return false;
+    return d.power <= 0;
+  }
+
+  /**
+   * Computes signal strength exported from neighbor at (nx, ny) entering (tx, ty)
+   * along travel direction `intoDir` (i.e., neighbor is at oppositeDir(intoDir) from (tx, ty)).
+   */
+  private getExportedSignalFrom(
+    neighbor: AutomationDevice | undefined,
+    travelDir: Direction,
+  ): number {
+    if (!neighbor) return 0;
+    if (neighbor.kind === 'cross_circuit') {
+      return travelDir === 0 || travelDir === 2 ? neighbor.powerNS ?? 0 : neighbor.powerEW ?? 0;
+    }
+    if (neighbor.kind === 'logic_circuit') {
+      return neighbor.dir === travelDir ? neighbor.power : 0;
+    }
+    if (neighbor.kind === 'delay_circuit') {
+      return neighbor.dir === travelDir ? neighbor.delayOutput ?? 0 : 0;
+    }
+    if (isPassiveConductor(neighbor.kind)) {
+      return neighbor.power;
+    }
+    return 0;
+  }
+
+  /**
+   * Full BFS / max-strength power propagation with:
+   * - Generator (S0=23), Lever (11), PressurePlate (11), KineticDynamo (15 pulse)
+   * - Wire & passive devices (-1 per tile)
+   * - CrossCircuit (isolated NS & EW axes, -1 per tile)
+   * - LogicCircuit (3 orthogonal inputs != dir; outputs max(inputs)-1 IFF exactly 2 inputs > 0)
+   * - DelayCircuit (buffered output emitted in facing dir)
+   */
+  public evaluatePowerNetwork(): void {
+    // Keep track of logic circuit outputs across relaxation passes
+    const logicOutputs = new Map<string, number>();
+
+    const maxPasses = 8;
+    for (let pass = 0; pass < maxPasses; pass++) {
+      // Reset passive & cross strengths
+      for (const dev of this.devices.values()) {
+        if (dev.kind === 'cross_circuit') {
+          dev.power = 0;
+          dev.powerNS = 0;
+          dev.powerEW = 0;
+        } else if (dev.kind === 'logic_circuit') {
+          dev.power = logicOutputs.get(dev.key) ?? 0;
+        } else if (dev.kind === 'delay_circuit') {
+          dev.power = dev.delayOutput ?? 0;
+        } else {
+          dev.power = 0;
+        }
+      }
+
+      // Queue entries: { dev, axis: 'all' | 'ns' | 'ew', strength }
+      interface QueueNode {
+        dev: AutomationDevice;
+        axis: 'all' | 'ns' | 'ew';
+        strength: number;
+      }
+      const queue: QueueNode[] = [];
+
+      const enqueue = (dev: AutomationDevice, axis: 'all' | 'ns' | 'ew', strength: number) => {
+        if (strength <= 0) return;
+        if (dev.kind === 'cross_circuit') {
+          if (axis === 'ns') {
+            if (strength <= (dev.powerNS ?? 0)) return;
+            dev.powerNS = strength;
+            dev.power = Math.max(dev.powerNS, dev.powerEW ?? 0);
+            queue.push({ dev, axis: 'ns', strength });
+          } else if (axis === 'ew') {
+            if (strength <= (dev.powerEW ?? 0)) return;
+            dev.powerEW = strength;
+            dev.power = Math.max(dev.powerNS ?? 0, dev.powerEW);
+            queue.push({ dev, axis: 'ew', strength });
+          }
+          return;
+        }
+        if (isPassiveConductor(dev.kind)) {
+          if (strength <= dev.power) return;
+          dev.power = strength;
+          queue.push({ dev, axis: 'all', strength });
+        }
+      };
+
+      // Seed direct power sources & active gate outputs
+      for (const dev of this.devices.values()) {
+        if (dev.kind === 'generator') {
+          enqueue(dev, 'all', AUTOMATION_CONFIG.power.generatorStrength);
+        } else if (dev.kind === 'lever' && dev.leverOn) {
+          enqueue(dev, 'all', AUTOMATION_CONFIG.power.leverStrength);
+        } else if (dev.kind === 'pressure_plate' && dev.platePressed) {
+          enqueue(dev, 'all', AUTOMATION_CONFIG.power.pressurePlateStrength);
+        } else if (dev.kind === 'kinetic_dynamo' && (dev.pulseTimer ?? 0) > 0) {
+          enqueue(dev, 'all', AUTOMATION_CONFIG.power.kineticDynamoStrength);
+        } else if (dev.kind === 'logic_circuit' && dev.power > 0) {
+          // Emit into front tile in direction dev.dir (already attenuated by -1 at gate output)
+          const nx = dev.tx + DIR_DX[dev.dir];
+          const ny = dev.ty + DIR_DY[dev.dir];
+          const target = this.devices.get(tileKey(nx, ny));
+          if (target && isPowerConsumerOrWire(target.kind)) {
+            const targetAxis =
+              target.kind === 'cross_circuit'
+                ? dev.dir === 0 || dev.dir === 2
+                  ? 'ns'
+                  : 'ew'
+                : 'all';
+            enqueue(target, targetAxis, dev.power);
+          }
+        } else if (dev.kind === 'delay_circuit' && (dev.delayOutput ?? 0) > 0) {
+          const outVal = dev.delayOutput ?? 0;
+          const nx = dev.tx + DIR_DX[dev.dir];
+          const ny = dev.ty + DIR_DY[dev.dir];
+          const target = this.devices.get(tileKey(nx, ny));
+          if (target && isPowerConsumerOrWire(target.kind)) {
+            const targetAxis =
+              target.kind === 'cross_circuit'
+                ? dev.dir === 0 || dev.dir === 2
+                  ? 'ns'
+                  : 'ew'
+                : 'all';
+            enqueue(target, targetAxis, outVal);
+          }
+        }
+      }
+
+      // Max-strength BFS propagation
+      let head = 0;
+      while (head < queue.length) {
+        const cur = queue[head++];
+        const { dev, axis, strength } = cur;
+        // Skip stale queue entries
+        if (dev.kind === 'cross_circuit') {
+          const currentAxisStrength = axis === 'ns' ? (dev.powerNS ?? 0) : (dev.powerEW ?? 0);
+          if (strength < currentAxisStrength) continue;
+        } else if (strength < dev.power) {
+          continue;
+        }
+
+        const nextStrength = strength - 1;
+        if (nextStrength <= 0) continue;
+
+        const dirs: Direction[] =
+          dev.kind === 'cross_circuit'
+            ? axis === 'ns'
+              ? [0, 2]
+              : [1, 3]
+            : [0, 1, 2, 3];
+
+        for (const d of dirs) {
+          const nx = dev.tx + DIR_DX[d];
+          const ny = dev.ty + DIR_DY[d];
+          const neighbor = this.devices.get(tileKey(nx, ny));
+          if (!neighbor || !isPowerConsumerOrWire(neighbor.kind)) continue;
+          const targetAxis =
+            neighbor.kind === 'cross_circuit'
+              ? d === 0 || d === 2
+                ? 'ns'
+                : 'ew'
+              : 'all';
+          enqueue(neighbor, targetAxis, nextStrength);
+        }
+      }
+
+      // Evaluate all logic circuits from current settled passive field
+      let anyLogicChanged = false;
+      for (const dev of this.devices.values()) {
+        if (dev.kind !== 'logic_circuit') continue;
+        let poweredCount = 0;
+        let maxInput = 0;
+        for (let d = 0; d < 4; d++) {
+          if (d === dev.dir) continue; // output side is excluded from inputs
+          const nx = dev.tx + DIR_DX[d];
+          const ny = dev.ty + DIR_DY[d];
+          const neighbor = this.devices.get(tileKey(nx, ny));
+          // Signal travels from neighbor into (dev.tx, dev.ty), which is oppositeDir(d)
+          const travelDir = oppositeDir(d as Direction);
+          const sig = this.getExportedSignalFrom(neighbor, travelDir);
+          if (sig > 0) {
+            poweredCount++;
+            if (sig > maxInput) maxInput = sig;
+          }
+        }
+        const required = AUTOMATION_CONFIG.power.logicRequiredPoweredInputs;
+        const newOut = poweredCount === required ? Math.max(0, maxInput - 1) : 0;
+        const prevOut = logicOutputs.get(dev.key) ?? 0;
+        if (newOut !== prevOut) {
+          logicOutputs.set(dev.key, newOut);
+          anyLogicChanged = true;
+        }
+        dev.power = newOut;
+      }
+
+      if (!anyLogicChanged) break;
+    }
+  }
+
+  /**
+   * Real-time tick (20Hz or variable dt).
+   */
+  public tick(dtSec: number, ctx: AutomationTickContext): void {
+    if (dtSec <= 0) return;
+    this.stepInternal(dtSec, ctx, false);
+  }
+
+  /**
+   * Offscreen / unloaded chunk & fast-forward bulk settlement.
+   * Executes the exact same pipeline deterministically over arbitrary elapsed durations (e.g. 3600s = 1 hour).
+   */
+  public settleElapsedTime(totalDtSec: number, ctx: AutomationTickContext): void {
+    if (totalDtSec <= 0) return;
+    if (totalDtSec <= 0.5) {
+      this.stepInternal(totalDtSec, ctx, false);
+      return;
+    }
+    const stepDt = totalDtSec > 30 ? 2.0 : 0.25;
+    let remaining = totalDtSec;
+    while (remaining > 1e-6) {
+      const dt = Math.min(stepDt, remaining);
+      this.stepInternal(dt, ctx, stepDt >= 1.0);
+      remaining -= dt;
+    }
+  }
+
+  private stepInternal(dtSec: number, ctx: AutomationTickContext, isMacroStep: boolean): void {
+    let networkDirty = false;
+
+    // 1. Update pressure plates & kinetic dynamo pulse timers
+    for (const dev of this.devices.values()) {
+      if (dev.kind === 'pressure_plate') {
+        let pressed = false;
+        for (const a of ctx.actors) {
+          if (Math.floor(a.x) === dev.tx && Math.floor(a.y) === dev.ty) {
+            pressed = true;
+            break;
+          }
+        }
+        if (pressed !== !!dev.platePressed) {
+          dev.platePressed = pressed;
+          networkDirty = true;
+        }
+      } else if (dev.kind === 'kinetic_dynamo' && (dev.pulseTimer ?? 0) > 0) {
+        dev.pulseTimer = Math.max(0, (dev.pulseTimer ?? 0) - dtSec);
+        if (dev.pulseTimer === 0) {
+          networkDirty = true;
+        }
+      } else if (dev.kind === 'robot_arm' && (dev.swingAnim ?? 0) > 0) {
+        dev.swingAnim = Math.max(0, (dev.swingAnim ?? 0) - dtSec * 2.2);
+        if (dev.swingAnim === 0) {
+          dev.holdingItemId = null;
+        }
+      }
+    }
+
+    // 2. Update delay circuits (sample rear input and advance delay queues)
+    for (const dev of this.devices.values()) {
+      if (dev.kind !== 'delay_circuit') continue;
+      const rearDir = oppositeDir(dev.dir);
+      const rx = dev.tx + DIR_DX[rearDir];
+      const ry = dev.ty + DIR_DY[rearDir];
+      const rearNeighbor = this.devices.get(tileKey(rx, ry));
+      const rawIn = this.getExportedSignalFrom(rearNeighbor, dev.dir);
+      const targetOut = Math.max(0, rawIn - 1);
+
+      const queue = dev.delayQueue ?? (dev.delayQueue = []);
+      const lastScheduled = queue.length > 0 ? queue[queue.length - 1].value : (dev.delayOutput ?? 0);
+      if (targetOut !== lastScheduled) {
+        queue.push({
+          remainingSec: dev.delaySec ?? AUTOMATION_CONFIG.power.defaultDelaySec,
+          value: targetOut,
+        });
+      }
+
+      for (const entry of queue) {
+        entry.remainingSec -= dtSec;
+      }
+      while (queue.length > 0 && queue[0].remainingSec <= 0) {
+        const ready = queue.shift()!;
+        if (ready.value !== (dev.delayOutput ?? 0)) {
+          dev.delayOutput = ready.value;
+          networkDirty = true;
+        }
+      }
+    }
+
+    if (networkDirty) {
+      this.evaluatePowerNetwork();
+    }
+
+    // 3. Map drills to adjacent ore boulders (max 8 drills per boulder)
+    const boulderDrills = new Map<string, AutomationDevice[]>();
+    for (const dev of this.devices.values()) {
+      if (dev.kind !== 'drill') continue;
+      const fx = dev.tx + DIR_DX[dev.dir];
+      const fy = dev.ty + DIR_DY[dev.dir];
+      const bKey = tileKey(fx, fy);
+      if (this.boulders.has(bKey)) {
+        let list = boulderDrills.get(bKey);
+        if (!list) {
+          list = [];
+          boulderDrills.set(bKey, list);
+        }
+        list.push(dev);
+      }
+    }
+
+    // 4. Execute powered drills (ore boulders OR wall mining ignoring resistance except Obsidian)
+    for (const dev of this.devices.values()) {
+      if (dev.kind !== 'drill' || dev.power <= 0) continue;
+      const fx = dev.tx + DIR_DX[dev.dir];
+      const fy = dev.ty + DIR_DY[dev.dir];
+      const bKey = tileKey(fx, fy);
+      const boulder = this.boulders.get(bKey);
+
+      if (boulder && boulder.remaining > 0) {
+        const attached = boulderDrills.get(bKey) ?? [dev];
+        const myIndex = attached.indexOf(dev);
+        const maxDrills = AUTOMATION_CONFIG.boulder.maxDrillsPerBoulder;
+        if (myIndex >= 0 && myIndex < maxDrills) {
+          const activeCount = Math.min(attached.length, maxDrills);
+          const ratePerHour = getDrillHourlyRate(activeCount);
+          const orePerSec = ratePerHour / 3600;
+          dev.workAccum = (dev.workAccum ?? 0) + orePerSec * dtSec;
+          if (dev.workAccum >= 1.0) {
+            const produced = Math.min(Math.floor(dev.workAccum), boulder.remaining);
+            dev.workAccum -= produced;
+            boulder.remaining -= produced;
+            // Eject ore to rear 1 tile
+            const rearDir = oppositeDir(dev.dir);
+            const ex = dev.tx + DIR_DX[rearDir] + 0.5;
+            const ey = dev.ty + DIR_DY[rearDir] + 0.5;
+            if (produced > 0) {
+              ctx.spawnDrop(boulder.oreItemId, produced, ex, ey);
+            }
+            if (boulder.remaining <= 0) {
+              this.boulders.delete(bKey);
+              ctx.onBoulderDepleted?.(boulder.tx, boulder.ty);
+            }
+          }
+        }
+        continue;
+      }
+
+      // Wall mining (ignores mining resistance except indestructible Obsidian)
+      if (ctx.getWallAt && ctx.breakWallAt) {
+        const wallId = ctx.getWallAt(fx, fy);
+        if (wallId !== WallId.None) {
+          const wallDef = getWallDef(wallId);
+          if (wallDef && !wallDef.indestructible && wallDef.miningResistance < 9999999) {
+            dev.wallProgress = (dev.wallProgress ?? 0) + AUTOMATION_CONFIG.boulder.drillWallDamagePerSec * dtSec;
+            if (dev.wallProgress >= wallDef.maxHp) {
+              dev.wallProgress = 0;
+              ctx.breakWallAt(fx, fy);
+            }
+          }
+        } else {
+          dev.wallProgress = 0;
+        }
+      }
+    }
+
+    // 5. Fish / Bug Traps (no power required)
+    const trapInterval = AUTOMATION_CONFIG.logistics.fishTrapCatchIntervalSec;
+    const trapMax = AUTOMATION_CONFIG.logistics.fishTrapMaxStorage;
+    const trapPool = AUTOMATION_CONFIG.logistics.fishTrapPool;
+    const totalWeight = trapPool.reduce((s, p) => s + p.weight, 0);
+
+    for (const dev of this.devices.values()) {
+      if (dev.kind !== 'fish_trap') continue;
+      if (!dev.trapStorage) dev.trapStorage = {};
+      const currentTotal = Object.values(dev.trapStorage).reduce((s, c) => s + c, 0);
+      if (currentTotal >= trapMax) continue;
+
+      dev.workAccum = (dev.workAccum ?? 0) + dtSec;
+      while (dev.workAccum >= trapInterval) {
+        dev.workAccum -= trapInterval;
+        const storedNow = Object.values(dev.trapStorage).reduce((s, c) => s + c, 0);
+        if (storedNow >= trapMax) break;
+        // Deterministic weighted selection
+        this.trapRollCounter = (this.trapRollCounter + 1) % 10000;
+        const roll = ((this.trapRollCounter * 37 + dev.tx * 13 + dev.ty * 29) % totalWeight + totalWeight) % totalWeight;
+        let acc = 0;
+        let picked = trapPool[0].itemId;
+        for (const p of trapPool) {
+          acc += p.weight;
+          if (roll < acc) {
+            picked = p.itemId;
+            break;
+          }
+        }
+        dev.trapStorage[picked] = (dev.trapStorage[picked] ?? 0) + 1;
+      }
+    }
+
+    // 6. Conveyor Belts (power-free item movement)
+    this.stepConveyors(dtSec, ctx.droppedItems, isMacroStep);
+
+    // 7. Auto-Smelting Furnaces
+    const smeltSec = AUTOMATION_CONFIG.logistics.autoFurnaceSmeltSec;
+    for (const furnace of this.furnaces.values()) {
+      if (!furnace.inputOreId || furnace.inputCount <= 0) {
+        furnace.progressSec = 0;
+        continue;
+      }
+      const ingotId = getSmeltedIngotId(furnace.inputOreId);
+      if (!ingotId) continue;
+      if (furnace.outputIngotId && furnace.outputIngotId !== ingotId && furnace.outputCount > 0) {
+        continue; // wait for output to be cleared
+      }
+      furnace.progressSec += dtSec;
+      while (furnace.progressSec >= smeltSec && furnace.inputCount > 0) {
+        furnace.progressSec -= smeltSec;
+        furnace.inputCount--;
+        furnace.outputIngotId = ingotId;
+        furnace.outputCount++;
+        if (furnace.inputCount === 0) {
+          furnace.inputOreId = null;
+          furnace.progressSec = 0;
+        }
+      }
+    }
+
+    // 8. Robot Arms (strict 1-tile gap pickup behind arm, dropoff 1 tile ahead)
+    const armCycle = AUTOMATION_CONFIG.logistics.robotArmCycleSec;
+    const chestByTile = new Map<string, ChestEntity>();
+    for (const ch of ctx.chests.values()) {
+      chestByTile.set(tileKey(ch.tx, ch.ty), ch);
+    }
+
+    for (const dev of this.devices.values()) {
+      if (dev.kind !== 'robot_arm' || dev.power <= 0) continue;
+      dev.workAccum = (dev.workAccum ?? 0) + dtSec;
+      while (dev.workAccum >= armCycle) {
+        const moved = this.tryRobotArmTransfer(dev, ctx, chestByTile);
+        if (moved) {
+          dev.workAccum -= armCycle;
+        } else {
+          // Keep ready for immediate next transfer without unbounded accumulation
+          dev.workAccum = Math.min(dev.workAccum, armCycle);
+          break;
+        }
+      }
+    }
+  }
+
+  private stepConveyors(dtSec: number, droppedItems: DroppedItem[], isMacroStep: boolean): void {
+    const speed = AUTOMATION_CONFIG.logistics.conveyorSpeedTilesPerSec;
+    const maxTravel = speed * dtSec;
+
+    for (const drop of droppedItems) {
+      let curTx = Math.floor(drop.x);
+      let curTy = Math.floor(drop.y);
+      const belt = this.devices.get(tileKey(curTx, curTy));
+      if (!belt || belt.kind !== 'conveyor') continue;
+
+      if (isMacroStep) {
+        // Trace tile-by-tile along conveyor chain without overshooting the first non-conveyor tile
+        let remainingTravel = maxTravel;
+        let steps = 0;
+        while (remainingTravel >= 0.5 && steps < 64) {
+          const curBelt = this.devices.get(tileKey(curTx, curTy));
+          if (!curBelt || curBelt.kind !== 'conveyor') break;
+          const nx = curTx + DIR_DX[curBelt.dir];
+          const ny = curTy + DIR_DY[curBelt.dir];
+          curTx = nx;
+          curTy = ny;
+          drop.x = curTx + 0.5;
+          drop.y = curTy + 0.5;
+          remainingTravel -= 1.0;
+          steps++;
+        }
+      } else {
+        const dx = DIR_DX[belt.dir];
+        const dy = DIR_DY[belt.dir];
+        // Smoothly pull item to center line of the conveyor + advance along belt direction
+        if (dx !== 0) {
+          const targetY = curTy + 0.5;
+          drop.y += (targetY - drop.y) * Math.min(1, dtSec * 10);
+          drop.x += dx * maxTravel;
+        } else {
+          const targetX = curTx + 0.5;
+          drop.x += (targetX - drop.x) * Math.min(1, dtSec * 10);
+          drop.y += dy * maxTravel;
+        }
+        // Damp any residual throw velocity while on belt
+        drop.vx = 0;
+        drop.vy = 0;
+      }
+    }
+  }
+
+  private tryRobotArmTransfer(
+    arm: AutomationDevice,
+    ctx: AutomationTickContext,
+    chestByTile: Map<string, ChestEntity>,
+  ): boolean {
+    const rearDir = oppositeDir(arm.dir);
+    const px = arm.tx + DIR_DX[rearDir];
+    const py = arm.ty + DIR_DY[rearDir];
+    const qx = arm.tx + DIR_DX[arm.dir];
+    const qy = arm.ty + DIR_DY[arm.dir];
+
+    const pKey = tileKey(px, py);
+    const qKey = tileKey(qx, qy);
+    const filter = arm.filterItemId ?? null;
+
+    const targetFurnace = this.furnaces.get(qKey);
+    const targetChest = chestByTile.get(qKey);
+
+    const canAcceptAtDest = (itemId: string): boolean => {
+      if (targetFurnace) {
+        const ingotId = getSmeltedIngotId(itemId);
+        if (!ingotId) return false;
+        if (targetFurnace.inputOreId && targetFurnace.inputOreId !== itemId && targetFurnace.inputCount > 0) {
+          return false;
+        }
+        return targetFurnace.inputCount < AUTOMATION_CONFIG.logistics.autoFurnaceMaxQueue;
+      }
+      if (targetChest) {
+        const def = getItemDef(itemId);
+        const maxStack = def?.maxStack ?? 999;
+        return targetChest.slots.some((s) => !s || (s.itemId === itemId && s.count < maxStack));
+      }
+      return true;
+    };
+
+    const deliverToDest = (itemId: string): boolean => {
+      if (targetFurnace) {
+        targetFurnace.inputOreId = itemId;
+        targetFurnace.inputCount++;
+        return true;
+      }
+      if (targetChest) {
+        const leftover = ctx.insertIntoChest(targetChest, itemId, 1);
+        return leftover === 0;
+      }
+      ctx.spawnDrop(itemId, 1, qx + 0.5, qy + 0.5);
+      return true;
+    };
+
+    // Source 1: Dropped item strictly on pickup tile (px, py) — NEVER on arm's own tile (arm.tx, arm.ty)!
+    for (let i = 0; i < ctx.droppedItems.length; i++) {
+      const drop = ctx.droppedItems[i];
+      const dtx = Math.floor(drop.x);
+      const dty = Math.floor(drop.y);
+      if (dtx !== px || dty !== py) continue;
+      if (filter && drop.itemId !== filter) continue;
+      if (!canAcceptAtDest(drop.itemId)) continue;
+
+      const movedId = drop.itemId;
+      if (deliverToDest(movedId)) {
+        drop.count--;
+        if (drop.count <= 0) {
+          ctx.droppedItems.splice(i, 1);
+        }
+        arm.swingAnim = 1.0;
+        arm.holdingItemId = movedId;
+        return true;
+      }
+    }
+
+    // Source 2: Auto-Furnace output on pickup tile (px, py)
+    const srcFurnace = this.furnaces.get(pKey);
+    if (srcFurnace && srcFurnace.outputIngotId && srcFurnace.outputCount > 0) {
+      const outId = srcFurnace.outputIngotId;
+      if ((!filter || filter === outId) && canAcceptAtDest(outId)) {
+        if (deliverToDest(outId)) {
+          srcFurnace.outputCount--;
+          if (srcFurnace.outputCount <= 0) {
+            srcFurnace.outputCount = 0;
+            srcFurnace.outputIngotId = null;
+          }
+          arm.swingAnim = 1.0;
+          arm.holdingItemId = outId;
+          return true;
+        }
+      }
+    }
+
+    // Source 3: Fish / Bug Trap on pickup tile (px, py)
+    const srcDevice = this.devices.get(pKey);
+    if (srcDevice && srcDevice.kind === 'fish_trap' && srcDevice.trapStorage) {
+      const keys = Object.keys(srcDevice.trapStorage);
+      for (const itemId of keys) {
+        const qty = srcDevice.trapStorage[itemId] ?? 0;
+        if (qty <= 0) continue;
+        if (filter && itemId !== filter) continue;
+        if (!canAcceptAtDest(itemId)) continue;
+        if (deliverToDest(itemId)) {
+          srcDevice.trapStorage[itemId] = qty - 1;
+          if (srcDevice.trapStorage[itemId] <= 0) {
+            delete srcDevice.trapStorage[itemId];
+          }
+          arm.swingAnim = 1.0;
+          arm.holdingItemId = itemId;
+          return true;
+        }
+      }
+    }
+
+    // Source 4: Chest on pickup tile (px, py)
+    const srcChest = chestByTile.get(pKey);
+    if (srcChest && srcChest !== targetChest && ctx.extractFromChest) {
+      for (const slot of srcChest.slots) {
+        if (!slot || slot.count <= 0) continue;
+        if (filter && slot.itemId !== filter) continue;
+        if (!canAcceptAtDest(slot.itemId)) continue;
+        const extracted = ctx.extractFromChest(srcChest, slot.itemId);
+        if (extracted) {
+          deliverToDest(extracted);
+          arm.swingAnim = 1.0;
+          arm.holdingItemId = extracted;
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  public getHudSummary(): AutomationHudSummary {
+    let generatorCount = 0;
+    let poweredDeviceCount = 0;
+    let activeDrillCount = 0;
+    const arms: AutomationArmHud[] = [];
+    const drillsByBoulder = new Map<string, { attached: number; powered: number }>();
+
+    for (const dev of this.devices.values()) {
+      if (dev.kind === 'generator') generatorCount++;
+      if (dev.power > 0) poweredDeviceCount++;
+      if (dev.kind === 'drill') {
+        if (dev.power > 0) activeDrillCount++;
+        const fx = dev.tx + DIR_DX[dev.dir];
+        const fy = dev.ty + DIR_DY[dev.dir];
+        const bKey = tileKey(fx, fy);
+        if (this.boulders.has(bKey)) {
+          const stat = drillsByBoulder.get(bKey) ?? { attached: 0, powered: 0 };
+          stat.attached++;
+          if (dev.power > 0) stat.powered++;
+          drillsByBoulder.set(bKey, stat);
+        }
+      } else if (dev.kind === 'robot_arm') {
+        arms.push({
+          key: dev.key,
+          tx: dev.tx,
+          ty: dev.ty,
+          dir: dev.dir,
+          power: dev.power,
+          filterItemId: dev.filterItemId ?? null,
+          holdingItemId: dev.holdingItemId ?? null,
+        });
+      }
+    }
+
+    let totalOrePerHour = 0;
+    const boulders: AutomationBoulderHud[] = [];
+    const maxDrills = AUTOMATION_CONFIG.boulder.maxDrillsPerBoulder;
+    for (const b of this.boulders.values()) {
+      const stat = drillsByBoulder.get(b.key) ?? { attached: 0, powered: 0 };
+      const effectiveAttached = Math.min(stat.attached, maxDrills);
+      const effectivePowered = Math.min(stat.powered, maxDrills);
+      const ratePerHour =
+        effectivePowered > 0
+          ? Math.round(getDrillHourlyRate(effectiveAttached) * effectivePowered * 10) / 10
+          : 0;
+      totalOrePerHour += ratePerHour;
+      boulders.push({
+        key: b.key,
+        tx: b.tx,
+        ty: b.ty,
+        oreItemId: b.oreItemId,
+        oreName: getItemDef(b.oreItemId)?.name ?? b.oreItemId,
+        remaining: b.remaining,
+        maxReserve: b.maxReserve,
+        attachedDrills: stat.attached,
+        poweredDrills: stat.powered,
+        ratePerHour,
+      });
+    }
+
+    const smeltSec = AUTOMATION_CONFIG.logistics.autoFurnaceSmeltSec;
+    const furnaces: AutomationFurnaceHud[] = [];
+    for (const f of this.furnaces.values()) {
+      if (f.inputCount > 0 || f.outputCount > 0) {
+        furnaces.push({
+          key: f.key,
+          tx: f.tx,
+          ty: f.ty,
+          inputOreId: f.inputOreId,
+          inputCount: f.inputCount,
+          outputIngotId: f.outputIngotId,
+          outputCount: f.outputCount,
+          progressPct: f.inputCount > 0 ? Math.min(100, Math.round((f.progressSec / smeltSec) * 100)) : 0,
+        });
+      }
+    }
+
+    return {
+      totalDevices: this.devices.size,
+      generatorCount,
+      poweredDeviceCount,
+      activeDrillCount,
+      totalOrePerHour: Math.round(totalOrePerHour * 10) / 10,
+      boulders,
+      arms,
+      furnaces,
+    };
+  }
+
+  public serialize(): SavedAutomationData {
+    return {
+      devices: Array.from(this.devices.values()).map((d) => ({
+        ...d,
+        delayQueue: d.delayQueue ? d.delayQueue.map((q) => ({ ...q })) : undefined,
+        trapStorage: d.trapStorage ? { ...d.trapStorage } : undefined,
+      })),
+      boulders: Array.from(this.boulders.values()).map((b) => ({ ...b })),
+      furnaces: Array.from(this.furnaces.values()).map((f) => ({ ...f })),
+    };
+  }
+
+  public deserialize(data?: SavedAutomationData): void {
+    this.clear();
+    if (!data) return;
+    for (const d of data.devices ?? []) {
+      this.devices.set(d.key, {
+        ...d,
+        delayQueue: d.delayQueue ? d.delayQueue.map((q) => ({ ...q })) : d.kind === 'delay_circuit' ? [] : undefined,
+        trapStorage: d.trapStorage ? { ...d.trapStorage } : d.kind === 'fish_trap' ? {} : undefined,
+      });
+    }
+    for (const b of data.boulders ?? []) {
+      this.boulders.set(b.key, { ...b });
+    }
+    for (const f of data.furnaces ?? []) {
+      this.furnaces.set(f.key, { ...f });
+    }
+    this.evaluatePowerNetwork();
+  }
+}

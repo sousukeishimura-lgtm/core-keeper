@@ -1,0 +1,401 @@
+import { MINING_CONFIG, getGroundDef, getItemDef, getOverlayDef, getWallDef } from '../data/registry';
+import {
+  ActiveWallDamage,
+  GroundId,
+  OverlayId,
+  WallId,
+  getGroundId,
+  getOverlayId,
+  getWallId,
+  packCell,
+  setCellDamageStage,
+} from '../types/world';
+
+export interface MiningDamageInput {
+  toolDamage: number;
+  flatBonus?: number;
+  miningLevel: number;
+  percentBonuses?: number[];
+  isBareHand?: boolean;
+}
+
+export interface MiningHitResult {
+  hit: boolean;
+  effectiveDamage: number;
+  destroyed: boolean;
+  resisted: boolean;
+  xpGained: number;
+  drops: { itemId: string; count: number }[];
+  newCell: number;
+  remainingHp: number;
+  maxHp: number;
+  soundPitch: number;
+}
+
+/**
+ * Exact mining damage formula from Section 5.1:
+ * D_mine = (D_tool + D_flat + Lv_mining) * (1 + sum(P_bonus))
+ */
+export function computeMiningDamage(input: MiningDamageInput): number {
+  const flat = input.flatBonus ?? 0;
+  const pctSum = (input.percentBonuses ?? []).reduce((a, b) => a + b, 0);
+  const base = input.isBareHand
+    ? MINING_CONFIG.bareHandDamage + input.miningLevel * 0.25
+    : input.toolDamage + flat + input.miningLevel;
+  return Math.floor(base * (1 + pctSum));
+}
+
+/**
+ * Effective wall damage from Section 5.1:
+ * - Indestructible walls (Obsidian): always 0
+ * - Placed Drill: ignores mining resistance on destructible walls
+ * - Bare hands: bypasses resistance subtraction for low chip damage
+ * - Normal tools: D_eff = D_mine > R_wall ? D_mine - R_wall : 0
+ */
+export function computeEffectiveDamage(
+  miningDamage: number,
+  wallResistance: number,
+  options: { isBareHand?: boolean; isDrill?: boolean; indestructible?: boolean } = {},
+): number {
+  if (options.indestructible || wallResistance >= 9_999_999) {
+    return 0;
+  }
+  if (options.isDrill || options.isBareHand) {
+    return Math.max(1, miningDamage);
+  }
+  if (miningDamage <= wallResistance) {
+    return 0;
+  }
+  return miningDamage - wallResistance;
+}
+
+/**
+ * Section 5.1 one-shot break threshold: D_mine >= H_wall + R_wall
+ */
+export function isOneShotWall(
+  miningDamage: number,
+  wallHp: number,
+  wallResistance: number,
+): boolean {
+  if (wallResistance >= 9_999_999) return false;
+  return miningDamage >= wallHp + wallResistance;
+}
+
+export function tileDamageKey(tx: number, ty: number): string {
+  return `${tx},${ty}`;
+}
+
+export function computeDamageStage(currentHp: number, maxHp: number): number {
+  if (currentHp >= maxHp || maxHp <= 0) return 0;
+  const ratio = 1 - currentHp / maxHp;
+  return Math.min(4, Math.max(1, Math.ceil(ratio * 4)));
+}
+
+/**
+ * Applies a mining strike to a tile (Wall or breakable Overlay prop/bridge).
+ */
+export function applyMiningHit(
+  tx: number,
+  ty: number,
+  cell: number,
+  damageMap: Map<string, ActiveWallDamage>,
+  miningDamage: number,
+  isBareHand: boolean,
+  nowSec: number,
+  greatBarrierUnlocked = false,
+): MiningHitResult {
+  const groundId = getGroundId(cell);
+  const wallId = getWallId(cell);
+  const overlayId = getOverlayId(cell);
+  const key = tileDamageKey(tx, ty);
+
+  // Case 1: Tile has a Wall
+  if (wallId !== WallId.None) {
+    const wallDef = getWallDef(wallId);
+    if (!wallDef) {
+      return {
+        hit: false,
+        effectiveDamage: 0,
+        destroyed: false,
+        resisted: false,
+        xpGained: 0,
+        drops: [],
+        newCell: cell,
+        remainingHp: 0,
+        maxHp: 0,
+        soundPitch: 1,
+      };
+    }
+
+    const effectiveResistance =
+      wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 0 : wallDef.miningResistance;
+    const effectiveMaxHp =
+      wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 60 : wallDef.maxHp;
+
+    const eff = computeEffectiveDamage(miningDamage, effectiveResistance, {
+      isBareHand,
+      indestructible: wallDef.indestructible,
+    });
+
+    if (eff <= 0) {
+      return {
+        hit: true,
+        effectiveDamage: 0,
+        destroyed: false,
+        resisted: true,
+        xpGained: 0,
+        drops: [],
+        newCell: cell,
+        remainingHp: effectiveMaxHp,
+        maxHp: effectiveMaxHp,
+        soundPitch: wallDef.soundPitch * 1.25,
+      };
+    }
+
+    const existing = damageMap.get(key);
+    const prevHp = existing ? existing.currentHp : effectiveMaxHp;
+    const remainingHp = Math.max(0, prevHp - eff);
+    const xpGained = eff >= MINING_CONFIG.xpMinEffectiveDamage ? 1 : 0;
+
+    if (remainingHp <= 0) {
+      damageMap.delete(key);
+      const drops: { itemId: string; count: number }[] = [];
+      if (wallDef.dropItemId) {
+        drops.push({ itemId: wallDef.dropItemId, count: 1 });
+      }
+      if (overlayId !== OverlayId.None) {
+        const overlayDef = getOverlayDef(overlayId);
+        if (overlayDef?.dropItemId) {
+          drops.push({ itemId: overlayDef.dropItemId, count: 1 });
+        }
+      }
+      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, (cell >>> 28) & 0x0f);
+      return {
+        hit: true,
+        effectiveDamage: eff,
+        destroyed: true,
+        resisted: false,
+        xpGained,
+        drops,
+        newCell,
+        remainingHp: 0,
+        maxHp: effectiveMaxHp,
+        soundPitch: wallDef.soundPitch,
+      };
+    }
+
+    damageMap.set(key, {
+      tx,
+      ty,
+      currentHp: remainingHp,
+      maxHp: effectiveMaxHp,
+      lastHitTime: nowSec,
+    });
+
+    const stage = computeDamageStage(remainingHp, effectiveMaxHp);
+    const newCell = setCellDamageStage(cell, stage);
+
+    return {
+      hit: true,
+      effectiveDamage: eff,
+      destroyed: false,
+      resisted: false,
+      xpGained,
+      drops: [],
+      newCell,
+      remainingHp,
+      maxHp: effectiveMaxHp,
+      soundPitch: wallDef.soundPitch,
+    };
+  }
+
+  // Case 2: No wall, but breakable prop/station/chest/bridge/automation overlay
+  if (overlayId !== OverlayId.None && overlayId !== OverlayId.CorePedestal) {
+    const overlayDef = getOverlayDef(overlayId);
+    if (overlayDef?.isBoulder) {
+      return {
+        hit: true,
+        effectiveDamage: 0,
+        destroyed: false,
+        resisted: true,
+        xpGained: 0,
+        drops: [],
+        newCell: cell,
+        remainingHp: 1800,
+        maxHp: 1800,
+        soundPitch: 1.55,
+      };
+    }
+    if (overlayDef) {
+      const drops = overlayDef.dropItemId ? [{ itemId: overlayDef.dropItemId, count: 1 }] : [];
+      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, (cell >>> 28) & 0x0f);
+      return {
+        hit: true,
+        effectiveDamage: miningDamage,
+        destroyed: true,
+        resisted: false,
+        xpGained: 0,
+        drops,
+        newCell,
+        remainingHp: 0,
+        maxHp: 1,
+        soundPitch: 1.15,
+      };
+    }
+  }
+
+  return {
+    hit: false,
+    effectiveDamage: 0,
+    destroyed: false,
+    resisted: false,
+    xpGained: 0,
+    drops: [],
+    newCell: cell,
+    remainingHp: 0,
+    maxHp: 0,
+    soundPitch: 1,
+  };
+}
+
+/**
+ * Section 5.1: Walls recover to full HP 5.0 seconds after their last hit.
+ * Returns list of healed tile coordinates so the chunk mesh can clear crack decals.
+ */
+export function tickWallRegeneration(
+  damageMap: Map<string, ActiveWallDamage>,
+  nowSec: number,
+  regenDelaySec = MINING_CONFIG.wallRegenDelaySec,
+): { tx: number; ty: number }[] {
+  const healed: { tx: number; ty: number }[] = [];
+  for (const [key, entry] of damageMap.entries()) {
+    if (nowSec - entry.lastHitTime >= regenDelaySec) {
+      healed.push({ tx: entry.tx, ty: entry.ty });
+      damageMap.delete(key);
+    }
+  }
+  return healed;
+}
+
+export interface PlacementResult {
+  placed: boolean;
+  newCell: number;
+  kind: 'none' | 'ground' | 'wall' | 'bridge' | 'prop' | 'station' | 'chest' | 'automation';
+  reason?: string;
+}
+
+/**
+ * Exact dual placement rules from Section 5.1 + Phase 2 stations & chests:
+ * 1. Block item on Void/Chasm (or water fill) -> forms Ground
+ * 2. Block item on existing Ground (no wall, player not overlapping) -> builds Wall
+ * 3. Bridge item on Chasm or Water -> places Bridge overlay without erasing water
+ * 4. Light/Prop/Station/Chest item on walkable Ground -> places Overlay
+ */
+export function tryPlaceItemAt(
+  cell: number,
+  itemId: string,
+  isPlayerStandingOnTile: boolean,
+): PlacementResult {
+  const item = getItemDef(itemId);
+  if (!item) return { placed: false, newCell: cell, kind: 'none' };
+
+  const groundId = getGroundId(cell);
+  const wallId = getWallId(cell);
+  const overlayId = getOverlayId(cell);
+  const flags = (cell >>> 28) & 0x0f;
+  const groundDef = getGroundDef(groundId);
+
+  // Bridge placement: allowed on Void/Chasm or Water, preserves underlying groundId
+  if (item.category === 'bridge' && item.placeOverlayId) {
+    if (
+      wallId === WallId.None &&
+      overlayId === OverlayId.None &&
+      (groundDef.isChasm || groundDef.isWater)
+    ) {
+      return {
+        placed: true,
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        kind: 'bridge',
+      };
+    }
+    return { placed: false, newCell: cell, kind: 'none', reason: '渓谷または水上に設置できます' };
+  }
+
+  // Station or Chest placement
+  if ((item.category === 'station' || item.category === 'chest') && item.placeOverlayId) {
+    if (wallId === WallId.None && overlayId === OverlayId.None && groundDef.walkable) {
+      if (isPlayerStandingOnTile) {
+        return { placed: false, newCell: cell, kind: 'none', reason: '自分の足元には設置できません' };
+      }
+      return {
+        placed: true,
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        kind: item.category === 'chest' ? 'chest' : 'station',
+      };
+    }
+    return { placed: false, newCell: cell, kind: 'none', reason: '空いている床に設置できます' };
+  }
+
+  // Phase 4 Automation device placement
+  if (item.category === 'automation' && item.placeOverlayId) {
+    const ovDef = getOverlayDef(item.placeOverlayId);
+    const validGround =
+      item.placeOverlayId === OverlayId.FishTrap
+        ? groundDef.walkable || Boolean(groundDef.isWater)
+        : groundDef.walkable;
+    if (wallId === WallId.None && overlayId === OverlayId.None && validGround) {
+      if (ovDef?.blocksMovement && isPlayerStandingOnTile) {
+        return { placed: false, newCell: cell, kind: 'none', reason: '自分の足元には設置できません' };
+      }
+      return {
+        placed: true,
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        kind: 'automation',
+      };
+    }
+    return {
+      placed: false,
+      newCell: cell,
+      kind: 'none',
+      reason: item.placeOverlayId === OverlayId.FishTrap ? '床または水上に設置できます' : '空いている床に設置できます',
+    };
+  }
+
+  // Light / Prop placement (Torch, Glow Mushroom)
+  if ((item.category === 'light' || item.category === 'consumable') && item.placeOverlayId) {
+    if (wallId === WallId.None && overlayId === OverlayId.None && groundDef.walkable) {
+      return {
+        placed: true,
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        kind: 'prop',
+      };
+    }
+    return { placed: false, newCell: cell, kind: 'none', reason: '空いている床に設置できます' };
+  }
+
+  // Dual Block Placement Rule
+  if (item.category === 'block' && item.placeGroundId !== undefined && item.placeWallId !== undefined) {
+    if (wallId !== WallId.None || overlayId !== OverlayId.None) {
+      return { placed: false, newCell: cell, kind: 'none', reason: '既に障害物があります' };
+    }
+    if (groundId === GroundId.Void || groundId === GroundId.Water) {
+      return {
+        placed: true,
+        newCell: packCell(item.placeGroundId, WallId.None, OverlayId.None, 0, flags),
+        kind: 'ground',
+      };
+    }
+    if (groundDef.walkable) {
+      if (isPlayerStandingOnTile) {
+        return { placed: false, newCell: cell, kind: 'none', reason: '自分の足元には壁を置けません' };
+      }
+      return {
+        placed: true,
+        newCell: packCell(groundId, item.placeWallId, OverlayId.None, 0, flags),
+        kind: 'wall',
+      };
+    }
+  }
+
+  return { placed: false, newCell: cell, kind: 'none' };
+}

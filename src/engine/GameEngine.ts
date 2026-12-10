@@ -1,0 +1,3622 @@
+import {
+  ARC1_BOSSES,
+  MINING_CONFIG,
+  RECIPE_DEFS,
+  SKILL_CONFIG,
+  createEmptyLoadout,
+  createStarterHotbar,
+  createStarterInventory,
+  getBiomeDef,
+  getEnemyDef,
+  getGroundDef,
+  getItemDef,
+  getOverlayDef,
+  getSkillDef,
+  getWallDef,
+} from '../data/registry';
+import { SceneRenderer } from '../renderer/SceneRenderer';
+import {
+  AutomationSystem,
+  AutomationTickContext,
+  DIR_LABELS,
+  getLampLightFactor,
+  oreToBoulderOverlay,
+  overlayToDeviceKind,
+  rotateDirCW,
+  tileKey,
+} from '../simulation/AutomationSystem';
+import {
+  computeIncomingDamage,
+  computeOutgoingDamage,
+  getScaledEnemyStats,
+  rollEnemyDrops,
+} from '../simulation/CombatSystem';
+import {
+  addCookedDishToPlayer,
+  addItemToPlayer,
+  addItemToSlots,
+  computePlayerStats,
+  consumeItemAcrossSources,
+  consumeSlotDurability,
+  countAvailableMaterials,
+  craftRecipe,
+  createChestEntity,
+  createInventorySlot,
+  findNearbyEligibleChests,
+  getActiveLoadout,
+  reinforceEquipmentSlot,
+} from '../simulation/InventorySystem';
+import {
+  applyMiningHit,
+  computeMiningDamage,
+  tickWallRegeneration,
+  tileDamageKey,
+  tryPlaceItemAt,
+} from '../simulation/MiningSystem';
+import { MobSpawnSystem } from '../simulation/MobSpawnSystem';
+import {
+  addSkillXp,
+  allocateTalentPoint,
+  applyPermanentHpSources,
+  computeSkillBonuses,
+  createActiveFoodBuff,
+  createInitialSkillsState,
+  normalizeSkillsState,
+  recordCookingCodex,
+  resetSkillTalents,
+  rollCookingQuality,
+  stepWalkingHungerDrain,
+  synthesizeCookedDish,
+} from '../simulation/SurvivalSystem';
+import { selectSmartMobileTarget } from '../simulation/TouchControlMath';
+import {
+  DEFAULT_WORLD_CONFIG,
+  doesTileBlockLight,
+  generateChunkCells,
+  getBiomeAt,
+  isTileWalkable,
+} from '../simulation/WorldGenerator';
+import { parseImportedSaveFile, serializeSaveBundleToGzip, triggerFileDownload } from '../storage/ExportImport';
+import { SaveManager } from '../storage/SaveManager';
+import {
+  ActiveBossHud,
+  ActiveModal,
+  BossStatusSummary,
+  CookingPotState,
+  DebugMetrics,
+  DroppedItem,
+  EnemyDef,
+  EnemyInstance,
+  GamePhase,
+  HudSnapshot,
+  PlayerState,
+  ProjectileInstance,
+  SkillId,
+  WorldMapMarker,
+} from '../types/entity';
+import { ChestEntity, EquipSlotKey, EquipmentLoadout, InventorySlot } from '../types/item';
+import { SavedWorldMeta } from '../types/save';
+import {
+  ActiveWallDamage,
+  CHUNK_SIZE,
+  ChunkData,
+  Direction,
+  GroundId,
+  LightSource,
+  OverlayId,
+  WallId,
+  WorldConfig,
+  chunkKey,
+  getGroundId,
+  getOverlayId,
+  getWallId,
+  isCellExplored,
+  localIndex,
+  packCell,
+  setCellDamageStage,
+  setCellExplored,
+  worldToChunkCoord,
+  worldToLocalCoord,
+} from '../types/world';
+import { WorkerRequest, WorkerResponse } from '../workers/workerProtocol';
+import { AudioEngine } from './AudioEngine';
+import { InputManager } from './InputManager';
+
+const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
+const PLAYER_SPEED = 5.4;
+const PLAYER_RADIUS = 0.28;
+const WORLD_ID = 'default';
+const MAX_ATTACK_TOKENS = 3;
+
+export type SlotLocationRef =
+  | { container: 'hotbar'; index: number }
+  | { container: 'inventory'; index: number }
+  | { container: 'chest'; chestId: string; index: number }
+  | { container: 'equip'; slotKey: EquipSlotKey };
+
+export interface EngineCallbacks {
+  onHudUpdate: (hud: HudSnapshot) => void;
+  onDebugUpdate: (metrics: DebugMetrics) => void;
+  onToggleDebug: () => void;
+  onIconsReady: (icons: Map<string, string>) => void;
+}
+
+const BOSS_CORE_BY_ID: Record<string, string> = {
+  boss_glurch_slime: 'core_slime',
+  boss_ghorm_worm: 'core_worm',
+  boss_malugaz_mage: 'core_mage',
+};
+
+/**
+ * Core Abyssal Core engine (Phase 1 + Phase 2):
+ * 20Hz fixed simulation + 60fps 2.5D Three.js renderer, Web Worker chunking,
+ * 40-slot inventory + 3 loadouts + 18-slot chests, 8-tier crafting & reinforcement,
+ * combat (75% armor cap + 360° shield block), 16x16 mob spawns, and Arc 1 Bosses.
+ */
+export class GameEngine {
+  private renderer: SceneRenderer;
+  private audio: AudioEngine;
+  private input: InputManager;
+  private saveManager: SaveManager;
+  private mobSpawner: MobSpawnSystem;
+  private cb: EngineCallbacks;
+
+  private worker: Worker | null = null;
+  private workerRequestId = 0;
+  private pendingChunks = new Set<string>();
+  private lastWorkerMs = 0;
+  private opfsAvailable = false;
+
+  private phase: GamePhase = 'title';
+  private activeModal: ActiveModal = 'none';
+  private openChestId: string | null = null;
+  private craftStationKind: 'hand' | 'workbench' | 'furnace' | 'reinforce' = 'hand';
+  private craftStationTier = 0;
+  private craftStationCoords: { x: number; y: number } | null = null;
+
+  private worldConfig: WorldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false };
+  private chunks = new Map<string, ChunkData>();
+  private wallDamage = new Map<string, ActiveWallDamage>();
+  private chests = new Map<string, ChestEntity>();
+  private droppedItems: DroppedItem[] = [];
+  private enemies: EnemyInstance[] = [];
+  private projectiles: ProjectileInstance[] = [];
+  private defeatedBossIds = new Set<string>();
+  private socketedCoreIds = new Set<string>();
+  private greatBarrierUnlocked = false;
+
+  private nextDropId = 1;
+  private nextEnemyUid = 1;
+  private nextProjectileUid = 1;
+
+  private player: PlayerState;
+  private minimapCanvas: HTMLCanvasElement | null = null;
+
+  private frameHandle = 0;
+  private destroyed = false;
+  private lastFrameTime = 0;
+  private logicAccum = 0;
+  private simTimeSec = 0;
+  private playTimeSec = 0;
+  private elapsedRealSec = 0;
+  private hitstopSec = 0;
+  private timeScale = 1;
+  private actionCooldownSec = 0;
+  private footstepAccum = 0;
+  private lastSpawnEvalSec = -5;
+  private envDamageAccum = 0;
+  private hpRegenAccum = 0;
+
+  private hoveredTile: { x: number; y: number } | null = null;
+  private lastHudEmit = 0;
+  private lastDebugEmit = 0;
+  private lastAutoSaveSec = 0;
+  private lastSavedAt: number | null = null;
+  private storageUsedKb = 0;
+  private fpsSmooth = 60;
+  private frameMsSmooth = 16;
+
+  private toastMessage: string | null = null;
+  private toastUntilSec = 0;
+
+  private lightsCache: LightSource[] = [];
+  private staticLightsCache: {
+    tx: number;
+    ty: number;
+    ovId: OverlayId;
+    radius: number;
+    intensity: number;
+    color: [number, number, number];
+  }[] = [];
+  private lastLightScanTileX = Number.NaN;
+  private lastLightScanTileY = Number.NaN;
+  private staticLightsDirty = true;
+
+  private lastPlayerTileX = Number.NaN;
+  private lastPlayerTileY = Number.NaN;
+  private minimapDirty = true;
+  private lastMinimapRenderMs = 0;
+  private enemyPrevPos = new Map<number, { x: number; y: number }>();
+  private hasExistingSave = false;
+
+  // Phase 3: 2-Slot Cooking Pot & persistent World Map explored cache
+  private cookingPot: CookingPotState = {
+    input1: null,
+    input2: null,
+    outputDish: null,
+    outputCount: 0,
+  };
+  private exploredMapChunks = new Map<string, { cx: number; cy: number; colors: Uint32Array }>();
+  private mapMarkers = new Map<string, WorldMapMarker>();
+  private regenCarry = 0;
+
+  // Phase 4: Electrical Automation, Logic Circuits, Ore Boulders & Logistics
+  private automation = new AutomationSystem();
+  private placementDir: Direction = 1;
+  private lastDoorLightSignature = '';
+  private touchModeActive = false;
+
+  constructor(container: HTMLElement, callbacks: EngineCallbacks, autoStart = false) {
+    this.cb = callbacks;
+    this.saveManager = new SaveManager();
+    this.mobSpawner = new MobSpawnSystem();
+    this.audio = new AudioEngine();
+    this.renderer = new SceneRenderer(container);
+
+    const settings = this.saveManager.loadSettings();
+    this.audio.setMuted(settings.muted);
+    this.worldConfig.seed = settings.lastSeed;
+
+    this.player = this.createDefaultPlayer();
+    this.cb.onIconsReady(this.renderer.atlas.iconUrls);
+
+    this.input = new InputManager(this.renderer.renderer.domElement, {
+      onSelectHotbar: (idx) => this.selectHotbar(idx),
+      onWheelHotbar: (delta) => this.selectHotbar((this.player.selectedHotbarIndex + delta + 10) % 10),
+      onTogglePause: () => this.handleEscapeOrPause(),
+      onToggleInventory: () => this.toggleModal('inventory'),
+      onToggleCrafting: () => this.openHandOrNearbyCrafting(),
+      onToggleCoreModal: () => this.toggleModal('core'),
+      onToggleSkills: () => this.toggleModal('skills'),
+      onToggleCooking: () => this.toggleModal('cooking'),
+      onToggleWorldMap: () => this.toggleModal('worldmap'),
+      onToggleAutomation: () => this.toggleModal('automation'),
+      onToggleGuide: () => this.toggleModal('guide'),
+      onRotatePlacement: () => this.rotatePlacementDir(),
+      onCycleLoadout: () => this.switchLoadout((this.player.activeLoadoutIndex + 1) % 3),
+      onToggleDebug: () => this.cb.onToggleDebug(),
+      onToggleMute: () => this.toggleMute(),
+      onQuickSave: () => void this.saveAll(true),
+      onTitleStart: () => {
+        if (this.phase === 'title') this.startGame();
+      },
+      onUserGesture: () => this.audio.unlock(),
+    });
+
+    this.initWorker();
+    void this.bootstrapPersistence(autoStart);
+
+    this.lastFrameTime = performance.now();
+    this.scheduleNextFrame();
+  }
+
+  private createDefaultPlayer(): PlayerState {
+    const loadouts: [EquipmentLoadout, EquipmentLoadout, EquipmentLoadout] = [
+      createEmptyLoadout(),
+      createEmptyLoadout(),
+      createEmptyLoadout(),
+    ];
+    // Equip starter wooden shield in loadout 1 offhand so Space 360° block works right away
+    loadouts[0].offhand = createInventorySlot('wooden_shield', 1);
+
+    const skills = createInitialSkillsState();
+    return {
+      x: 0.5,
+      y: 3.2,
+      vx: 0,
+      vy: 0,
+      facingX: 0,
+      facingY: 1,
+      hp: 100,
+      maxHp: 100,
+      hunger: SKILL_CONFIG.hungerInitial,
+      maxHunger: SKILL_CONFIG.hungerMax,
+      walkDistanceAccum: 0,
+      runXpDistAccum: 0,
+      miningLevel: skills.mining.level,
+      miningXp: skills.mining.xp,
+      miningXpNext: skills.mining.xpNext,
+      meleeLevel: skills.melee.level,
+      meleeXp: skills.melee.xp,
+      skills,
+      permanentMaxHpBonus: 0,
+      consumedPermanentHpIds: [],
+      activeFoodBuff: null,
+      cookingCodex: [],
+      selectedHotbarIndex: 0,
+      activeLoadoutIndex: 0,
+      loadouts,
+      hotbar: createStarterHotbar(),
+      inventory: createStarterInventory(),
+      swingTimer: 0,
+      swingDuration: 0.22,
+      invulnTimer: 0,
+      blocking: false,
+      tilesMined: 0,
+      blocksPlaced: 0,
+      enemiesDefeated: 0,
+    };
+  }
+
+  private initWorker(): void {
+    try {
+      this.worker = new Worker(new URL('../workers/world.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
+        const msg = e.data;
+        if (msg.type === 'READY') {
+          this.opfsAvailable = msg.opfsAvailable;
+        } else if (msg.type === 'CHUNK_DATA') {
+          const key = chunkKey(msg.cx, msg.cy);
+          this.pendingChunks.delete(key);
+          this.lastWorkerMs = msg.elapsedMs;
+          const cells = new Uint32Array(msg.buffer);
+          this.installChunk(msg.cx, msg.cy, cells, false);
+        }
+      };
+      this.worker.onerror = () => {
+        this.worker = null;
+      };
+    } catch {
+      this.worker = null;
+    }
+  }
+
+  private postWorker(req: WorkerRequest, transfer?: Transferable[]): void {
+    if (!this.worker) return;
+    if (transfer && transfer.length > 0) {
+      this.worker.postMessage(req, transfer);
+    } else {
+      this.worker.postMessage(req);
+    }
+  }
+
+  private async bootstrapPersistence(autoStart: boolean): Promise<void> {
+    const info = await this.saveManager.requestPersistentStorage();
+    this.storageUsedKb = info.usedKb;
+
+    const saved = await this.saveManager.loadWorldMeta(WORLD_ID);
+    if (saved) {
+      this.hasExistingSave = true;
+      this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...saved.config };
+      this.playTimeSec = saved.playTimeSec ?? 0;
+      this.lastSavedAt = saved.savedAt;
+      const base = this.createDefaultPlayer();
+      const restoredSkills = normalizeSkillsState(saved.player.skills);
+      if (!saved.player.skills && saved.player.miningLevel > 1) {
+        restoredSkills.mining.level = saved.player.miningLevel;
+        restoredSkills.mining.xp = saved.player.miningXp;
+      }
+      this.player = {
+        ...base,
+        ...saved.player,
+        skills: restoredSkills,
+        miningLevel: restoredSkills.mining.level,
+        miningXp: restoredSkills.mining.xp,
+        miningXpNext: restoredSkills.mining.xpNext,
+        meleeLevel: restoredSkills.melee.level,
+        meleeXp: restoredSkills.melee.xp,
+        permanentMaxHpBonus: saved.player.permanentMaxHpBonus ?? 0,
+        consumedPermanentHpIds: [...(saved.player.consumedPermanentHpIds ?? [])],
+        activeFoodBuff: saved.player.activeFoodBuff ?? null,
+        cookingCodex: [...(saved.player.cookingCodex ?? [])],
+        loadouts: saved.player.loadouts ?? base.loadouts,
+        activeLoadoutIndex: saved.player.activeLoadoutIndex ?? 0,
+        enemiesDefeated: saved.player.enemiesDefeated ?? 0,
+        vx: 0,
+        vy: 0,
+        facingX: 0,
+        facingY: 1,
+        walkDistanceAccum: 0,
+        runXpDistAccum: 0,
+        swingTimer: 0,
+        invulnTimer: 0,
+        blocking: false,
+      };
+      this.chests.clear();
+      for (const c of saved.chests ?? []) {
+        this.chests.set(c.id, c);
+      }
+      this.defeatedBossIds = new Set(saved.defeatedBossIds ?? []);
+      this.socketedCoreIds = new Set(saved.socketedCoreIds ?? []);
+      this.greatBarrierUnlocked = Boolean(saved.greatBarrierUnlocked);
+      if (saved.automation) {
+        this.automation.deserialize(saved.automation);
+      }
+    }
+
+    this.postWorker({
+      type: 'INIT_WORLD',
+      worldId: WORLD_ID,
+      config: this.worldConfig,
+    });
+
+    await this.ensureSurroundingChunksImmediate();
+    if (!saved?.automation) {
+      this.seedStarterOreBoulders();
+    }
+    this.revealExplorationAround(this.player.x, this.player.y, 9);
+    this.seedInitialCavernSlimes();
+
+    if (autoStart) {
+      this.startGame();
+    } else {
+      this.setPhase('title');
+    }
+    this.emitHud(true);
+  }
+
+  private seedStarterOreBoulders(): void {
+    const starterBoulders: { tx: number; ty: number; oreId: string }[] = [
+      { tx: 6, ty: -4, oreId: 'copper_ore' },
+      { tx: 16, ty: 12, oreId: 'tin_ore' },
+      { tx: -16, ty: -14, oreId: 'iron_ore' },
+    ];
+    for (const b of starterBoulders) {
+      if (this.automation.getBoulder(b.tx, b.ty)) continue;
+      const cell = this.getTile(b.tx, b.ty);
+      if (cell !== 0) {
+        const gId = getGroundId(cell) === GroundId.Void ? GroundId.Dirt : getGroundId(cell);
+        const flags = (cell >>> 28) & 0x0f;
+        this.setTile(b.tx, b.ty, packCell(gId, WallId.None, oreToBoulderOverlay(b.oreId), 0, flags));
+      }
+      this.automation.addBoulder(b.tx, b.ty, b.oreId);
+    }
+  }
+
+  private seedInitialCavernSlimes(): void {
+    const slimeDef = getEnemyDef('slime_ling');
+    if (!slimeDef) return;
+    const spots: [number, number][] = [
+      [14, 10],
+      [-14, 12],
+      [8, -16],
+    ];
+    for (const [sx, sy] of spots) {
+      if (isTileWalkable(this.getTile(sx, sy))) {
+        this.spawnEnemy(slimeDef, sx + 0.5, sy + 0.5);
+      }
+    }
+  }
+
+  private async ensureSurroundingChunksImmediate(): Promise<void> {
+    const pcx = worldToChunkCoord(Math.floor(this.player.x));
+    const pcy = worldToChunkCoord(Math.floor(this.player.y));
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = pcx + dx;
+        const cy = pcy + dy;
+        const key = chunkKey(cx, cy);
+        if (this.chunks.has(key)) continue;
+        const fallback = await this.saveManager.loadChunkFallback(WORLD_ID, cx, cy);
+        const cells = fallback ?? generateChunkCells(cx, cy, this.worldConfig);
+        this.installChunk(cx, cy, cells, false);
+      }
+    }
+  }
+
+  private installChunk(cx: number, cy: number, cells: Uint32Array, dirtySave: boolean): void {
+    const key = chunkKey(cx, cy);
+    const chunk: ChunkData = {
+      cx,
+      cy,
+      key,
+      cells,
+      dirtyMesh: true,
+      dirtySave,
+      generatedAt: performance.now(),
+    };
+    this.chunks.set(key, chunk);
+    this.syncChunkToWorldMapCache(chunk);
+    this.renderer.syncChunk(chunk);
+  }
+
+  public setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
+    this.minimapCanvas = canvas;
+    this.minimapDirty = true;
+    this.renderMinimap();
+  }
+
+  public getHasExistingSave(): boolean {
+    return this.hasExistingSave;
+  }
+
+  public getSeed(): number {
+    return this.worldConfig.seed;
+  }
+
+  public setPhase(phase: GamePhase): void {
+    this.phase = phase;
+    document.body.dataset.state = phase;
+    if (phase === 'playing') {
+      this.input.clearHeld();
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+    } else if (phase === 'paused' || phase === 'gameover') {
+      this.activeModal = 'none';
+      this.openChestId = null;
+      this.input.clearHeld();
+      if (phase === 'paused') void this.saveAll(false);
+    }
+    this.emitHud(true);
+  }
+
+  private handleEscapeOrPause(): void {
+    if (this.phase === 'playing' && this.activeModal !== 'none') {
+      this.setActiveModal('none');
+      return;
+    }
+    this.togglePause();
+  }
+
+  public setActiveModal(modal: ActiveModal): void {
+    this.activeModal = modal;
+    if (modal !== 'inventory') {
+      this.openChestId = null;
+    }
+    if (modal !== 'none') {
+      this.input.clearHeld();
+    } else if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.emitHud(true);
+  }
+
+  public toggleModal(modal: ActiveModal): void {
+    if (this.phase !== 'playing') return;
+    if (this.activeModal === modal) {
+      this.setActiveModal('none');
+    } else {
+      this.setActiveModal(modal);
+    }
+  }
+
+  public openHandOrNearbyCrafting(): void {
+    if (this.phase !== 'playing') return;
+    if (this.activeModal === 'crafting') {
+      this.setActiveModal('none');
+      return;
+    }
+    // Check if standing near a placed station (within 3.5 tiles) to auto-connect highest tier
+    let bestKind: 'hand' | 'workbench' | 'furnace' | 'reinforce' = 'hand';
+    let bestTier = 0;
+    let bestCoords: { x: number; y: number } | null = null;
+    const px = Math.floor(this.player.x);
+    const py = Math.floor(this.player.y);
+
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const tx = px + dx;
+        const ty = py + dy;
+        const ovId = getOverlayId(this.getTile(tx, ty));
+        const ov = getOverlayDef(ovId);
+        if (!ov?.isStation || ov.stationKind === 'cooking') continue;
+        if (ov.stationKind === 'workbench' && (ov.workbenchTier ?? 1) > bestTier) {
+          bestKind = 'workbench';
+          bestTier = ov.workbenchTier ?? 1;
+          bestCoords = { x: tx, y: ty };
+        } else if (bestKind === 'hand' && ov.stationKind) {
+          bestKind = ov.stationKind;
+          bestTier = ov.workbenchTier ?? 0;
+          bestCoords = { x: tx, y: ty };
+        }
+      }
+    }
+
+    this.craftStationKind = bestKind;
+    this.craftStationTier = bestTier;
+    this.craftStationCoords = bestCoords;
+    this.setActiveModal('crafting');
+  }
+
+  public openStationCrafting(
+    kind: 'hand' | 'workbench' | 'furnace' | 'reinforce',
+    tier: number,
+    coords: { x: number; y: number } | null,
+  ): void {
+    this.craftStationKind = kind;
+    this.craftStationTier = tier;
+    this.craftStationCoords = coords;
+    this.setActiveModal('crafting');
+  }
+
+  public openChest(chestId: string): void {
+    if (!this.chests.has(chestId)) return;
+    this.openChestId = chestId;
+    this.setActiveModal('inventory');
+  }
+
+  public startGame(newSeed?: number): void {
+    this.audio.unlock();
+    if (
+      typeof newSeed === 'number' &&
+      Number.isFinite(newSeed) &&
+      newSeed !== this.worldConfig.seed &&
+      !this.hasExistingSave
+    ) {
+      this.worldConfig.seed = Math.floor(Math.abs(newSeed)) || 20260417;
+      void this.resetWorldWithSeed(this.worldConfig.seed, true);
+      return;
+    }
+    this.setPhase('playing');
+  }
+
+  public async resetWorldWithSeed(seed: number, enterPlaying = true): Promise<void> {
+    this.audio.unlock();
+    this.worldConfig = {
+      ...DEFAULT_WORLD_CONFIG,
+      seed: Math.floor(Math.abs(seed)) || 20260417,
+      hardMode: this.worldConfig.hardMode ?? false,
+    };
+    this.saveManager.saveSettings({ muted: this.audio.isMuted(), lastSeed: this.worldConfig.seed });
+
+    await this.saveManager.clearWorld(WORLD_ID);
+    this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
+    this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
+
+    this.chunks.clear();
+    this.exploredMapChunks.clear();
+    this.mapMarkers.clear();
+    this.pendingChunks.clear();
+    this.wallDamage.clear();
+    this.chests.clear();
+    this.droppedItems = [];
+    this.enemies = [];
+    this.projectiles = [];
+    this.defeatedBossIds.clear();
+    this.socketedCoreIds.clear();
+    this.greatBarrierUnlocked = false;
+    this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0 };
+    this.automation.clear();
+    this.mobSpawner.reset();
+    this.renderer.clearChunks();
+    this.player = this.createDefaultPlayer();
+    this.playTimeSec = 0;
+    this.hasExistingSave = false;
+    this.activeModal = 'none';
+    this.openChestId = null;
+
+    await this.ensureSurroundingChunksImmediate();
+    this.seedStarterOreBoulders();
+    this.revealExplorationAround(this.player.x, this.player.y, 9);
+    this.seedInitialCavernSlimes();
+    await this.saveAll(false);
+    this.showToast(`新規ワールド生成 (Seed: ${this.worldConfig.seed})`);
+    if (enterPlaying) {
+      this.setPhase('playing');
+    } else {
+      this.emitHud(true);
+    }
+  }
+
+  public respawnAtCore(): void {
+    const stats = computePlayerStats(this.player);
+    this.player.x = 0.5;
+    this.player.y = 3.2;
+    this.player.vx = 0;
+    this.player.vy = 0;
+    this.player.hunger = SKILL_CONFIG.hungerInitial; // Section 5.3: respawn hunger is strictly 70
+    const nextStats = computePlayerStats(this.player);
+    this.player.maxHp = nextStats.maxHp || stats.maxHp;
+    this.player.hp = this.player.maxHp;
+    this.player.invulnTimer = 2.0;
+    this.projectiles = [];
+    // Despawn non-boss enemies crowding the sanctuary
+    this.enemies = this.enemies.filter((e) => e.isBoss || Math.hypot(e.x, e.y) > 14);
+    this.ensureChunksAround(this.player.x, this.player.y, true);
+    this.setPhase('playing');
+    this.showToast('コア聖域へ帰還しました (満腹度 70)');
+  }
+
+  public togglePause(): void {
+    if (this.phase === 'playing') {
+      this.setPhase('paused');
+    } else if (this.phase === 'paused') {
+      this.setPhase('playing');
+    }
+  }
+
+  public toggleMute(): void {
+    const next = !this.audio.isMuted();
+    this.audio.setMuted(next);
+    this.saveManager.saveSettings({ muted: next, lastSeed: this.worldConfig.seed });
+    this.emitHud(true);
+  }
+
+  public toggleHardMode(): void {
+    this.worldConfig.hardMode = !this.worldConfig.hardMode;
+    this.showToast(
+      this.worldConfig.hardMode
+        ? 'ハードモード有効化 (敵HP/攻撃 2.0x · ボスドロップ 1.5x)'
+        : '通常モードへ切替',
+    );
+    this.emitHud(true);
+  }
+
+  public selectHotbar(index: number): void {
+    if (index < 0 || index >= 10) return;
+    this.player.selectedHotbarIndex = index;
+    this.emitHud(true);
+  }
+
+  public switchLoadout(index: number): void {
+    if (index < 0 || index > 2) return;
+    this.player.activeLoadoutIndex = index;
+    const stats = computePlayerStats(this.player);
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+    this.showToast(`装備セット ${index + 1} に切替`);
+    this.emitHud(true);
+  }
+
+  private readSlot(ref: SlotLocationRef): InventorySlot | null {
+    if (ref.container === 'hotbar') return this.player.hotbar[ref.index] ?? null;
+    if (ref.container === 'inventory') return this.player.inventory[ref.index] ?? null;
+    if (ref.container === 'chest') return this.chests.get(ref.chestId)?.slots[ref.index] ?? null;
+    return getActiveLoadout(this.player)[ref.slotKey] ?? null;
+  }
+
+  private writeSlot(ref: SlotLocationRef, val: InventorySlot | null): void {
+    if (ref.container === 'hotbar') this.player.hotbar[ref.index] = val;
+    else if (ref.container === 'inventory') this.player.inventory[ref.index] = val;
+    else if (ref.container === 'chest') {
+      const c = this.chests.get(ref.chestId);
+      if (c) c.slots[ref.index] = val;
+    } else {
+      getActiveLoadout(this.player)[ref.slotKey] = val;
+    }
+  }
+
+  public swapSlots(a: SlotLocationRef, b: SlotLocationRef): void {
+    const slotA = this.readSlot(a);
+    const slotB = this.readSlot(b);
+
+    // Validate equipment slot compatibility
+    if (b.container === 'equip' && slotA) {
+      const def = getItemDef(slotA.itemId);
+      if (!def?.equipSlot || (def.equipSlot !== b.slotKey && !(def.category === 'ring' && (b.slotKey === 'ring1' || b.slotKey === 'ring2')))) {
+        this.showToast('その部位には装備できません');
+        return;
+      }
+    }
+    if (a.container === 'equip' && slotB) {
+      const def = getItemDef(slotB.itemId);
+      if (!def?.equipSlot || (def.equipSlot !== a.slotKey && !(def.category === 'ring' && (a.slotKey === 'ring1' || a.slotKey === 'ring2')))) {
+        this.showToast('その部位には装備できません');
+        return;
+      }
+    }
+
+    // Merge stacks if identical and stackable
+    if (slotA && slotB && slotA.itemId === slotB.itemId && a.container !== 'equip' && b.container !== 'equip') {
+      const def = getItemDef(slotA.itemId);
+      if (def && def.maxStack > 1 && slotB.count < def.maxStack) {
+        const move = Math.min(slotA.count, def.maxStack - slotB.count);
+        slotB.count += move;
+        slotA.count -= move;
+        if (slotA.count <= 0) this.writeSlot(a, null);
+        this.emitHud(true);
+        return;
+      }
+    }
+
+    this.writeSlot(a, slotB);
+    this.writeSlot(b, slotA);
+    const stats = computePlayerStats(this.player);
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+    this.emitHud(true);
+  }
+
+  public quickEquipOrTransfer(ref: SlotLocationRef): void {
+    const slot = this.readSlot(ref);
+    if (!slot) return;
+    const def = getItemDef(slot.itemId);
+    if (!def) return;
+
+    // 1. If clicking an equipped slot, move back to bag
+    if (ref.container === 'equip') {
+      if (addItemToPlayer(this.player, slot.itemId, slot.count)) {
+        // Preserve durability/reinforcement by placing slot directly in first empty slot
+        const targetArr = this.player.inventory.includes(null) ? this.player.inventory : this.player.hotbar;
+        const idx = targetArr.findIndex((s) => s?.itemId === slot.itemId);
+        if (idx >= 0) targetArr[idx] = { ...slot };
+        this.writeSlot(ref, null);
+        this.emitHud(true);
+      }
+      return;
+    }
+
+    // 2. If chest is open and item is in bag/hotbar -> move to chest (or chest -> bag)
+    if (this.openChestId) {
+      const chest = this.chests.get(this.openChestId);
+      if (chest) {
+        if (ref.container === 'chest') {
+          const rem = addItemToSlots(this.player.inventory, slot.itemId, slot.count);
+          if (rem === 0) this.writeSlot(ref, null);
+          else slot.count = rem;
+          this.emitHud(true);
+          return;
+        }
+        if (!def.equipSlot) {
+          const rem = addItemToSlots(chest.slots, slot.itemId, slot.count);
+          if (rem === 0) this.writeSlot(ref, null);
+          else slot.count = rem;
+          this.emitHud(true);
+          return;
+        }
+      }
+    }
+
+    // 3. Equip armor / shield / ring directly into active loadout
+    if (def.equipSlot) {
+      const loadout = getActiveLoadout(this.player);
+      let targetKey: EquipSlotKey = def.equipSlot;
+      if (def.category === 'ring' && loadout.ring1 && !loadout.ring2) {
+        targetKey = 'ring2';
+      }
+      const prev = loadout[targetKey];
+      loadout[targetKey] = slot;
+      this.writeSlot(ref, prev);
+      const stats = computePlayerStats(this.player);
+      this.player.maxHp = stats.maxHp;
+      this.player.hp = Math.min(this.player.hp, stats.maxHp);
+      this.audio.playPickup();
+      this.emitHud(true);
+      return;
+    }
+
+    // 4. Consume food / potion / cooked meal / permanent HP fruit
+    if (slot.cookedData || def.hpRestore || def.hungerRestore || def.permanentMaxHpOnce) {
+      this.consumeItemSlot(ref, def);
+    }
+  }
+
+  private grantSkillXp(skillId: SkillId, amount: number): void {
+    if (amount <= 0) return;
+    const res = addSkillXp(this.player.skills, skillId, amount);
+    // Sync legacy mining/melee mirrors for HUD & saves
+    this.player.miningLevel = this.player.skills.mining.level;
+    this.player.miningXp = this.player.skills.mining.xp;
+    this.player.miningXpNext = this.player.skills.mining.xpNext;
+    this.player.meleeLevel = this.player.skills.melee.level;
+    this.player.meleeXp = this.player.skills.melee.xp;
+
+    if (res.leveledUp) {
+      const def = getSkillDef(skillId);
+      const stats = computePlayerStats(this.player);
+      this.player.maxHp = stats.maxHp;
+      this.audio.playCraftChime();
+      const ptSuffix = res.newTalentPoints > 0 ? ` (+${res.newTalentPoints} タレントP)` : '';
+      this.showToast(`${def.name}スキル Lv.${res.newLevel} に上昇!${ptSuffix}`);
+    }
+  }
+
+  public allocateTalent(skillId: SkillId, talentId: string): void {
+    const res = allocateTalentPoint(this.player.skills, skillId, talentId);
+    if (!res.ok) {
+      if (res.reason) this.showToast(res.reason);
+      return;
+    }
+    const stats = computePlayerStats(this.player);
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+    this.audio.playPickup();
+    this.emitHud(true);
+  }
+
+  public resetSkillTalentsWithCoins(skillId: SkillId): void {
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const counts = countAvailableMaterials(
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+    );
+    const coins = counts.get('ancient_coin') ?? 0;
+    const res = resetSkillTalents(this.player.skills, skillId, coins);
+    if (!res.ok) {
+      if (res.reason) this.showToast(res.reason);
+      return;
+    }
+    consumeItemAcrossSources(
+      'ancient_coin',
+      res.coinsSpent,
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+    );
+    const stats = computePlayerStats(this.player);
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+    this.audio.playCraftChime();
+    const def = getSkillDef(skillId);
+    this.showToast(
+      `${def.name}のタレントをリセット (${res.coinsSpent}古代コイン消費 / ${res.refundedPoints}P返還)`,
+    );
+    this.emitHud(true);
+  }
+
+  public setCookingInput(slotIndex: 1 | 2, itemId: string | null): void {
+    if (itemId !== null) {
+      const def = getItemDef(itemId);
+      if (!def || !def.isCookable) return;
+    }
+    if (slotIndex === 1) this.cookingPot.input1 = itemId;
+    else this.cookingPot.input2 = itemId;
+    this.emitHud(true);
+  }
+
+  public cookInPot(): void {
+    if (this.cookingPot.outputDish && this.cookingPot.outputCount > 0) {
+      this.showToast('先に完成した料理を手動で取り出してください');
+      return;
+    }
+    const id1 = this.cookingPot.input1;
+    const id2 = this.cookingPot.input2;
+    if (!id1 || !id2) {
+      this.showToast('2つの食材スロットに素材をセットしてください');
+      return;
+    }
+
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const counts = countAvailableMaterials(
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+    );
+    if (id1 === id2) {
+      if ((counts.get(id1) ?? 0) < 2) {
+        this.showToast(`${getItemDef(id1)?.name ?? id1} が2個必要です`);
+        return;
+      }
+    } else {
+      if ((counts.get(id1) ?? 0) < 1) {
+        this.showToast(`${getItemDef(id1)?.name ?? id1} が不足しています`);
+        return;
+      }
+      if ((counts.get(id2) ?? 0) < 1) {
+        this.showToast(`${getItemDef(id2)?.name ?? id2} が不足しています`);
+        return;
+      }
+    }
+
+    const bonuses = computeSkillBonuses(this.player.skills);
+    const quality = rollCookingQuality(bonuses.cookingQualityBonus);
+    const dish = synthesizeCookedDish(id1, id2, quality, bonuses.foodDurationPct);
+    if (!dish) {
+      this.showToast('調理できない組み合わせです');
+      return;
+    }
+
+    if (id1 === id2) {
+      consumeItemAcrossSources(
+        id1,
+        2,
+        this.player.hotbar,
+        this.player.inventory,
+        nearbyChests,
+      );
+    } else {
+      consumeItemAcrossSources(
+        id1,
+        1,
+        this.player.hotbar,
+        this.player.inventory,
+        nearbyChests,
+      );
+      consumeItemAcrossSources(
+        id2,
+        1,
+        this.player.hotbar,
+        this.player.inventory,
+        nearbyChests,
+      );
+    }
+
+    const extraDish = Math.random() < bonuses.extraDishChance ? 1 : 0;
+    const count = 1 + extraDish;
+    this.cookingPot.outputDish = dish;
+    this.cookingPot.outputCount = count;
+
+    this.audio.playCraftChime();
+    this.showToast(
+      `${dish.dishName} ×${count} が完成! 手動で取り出すと調理XP +1`,
+    );
+    this.emitHud(true);
+  }
+
+  public takeCookedDish(): void {
+    const dish = this.cookingPot.outputDish;
+    const count = this.cookingPot.outputCount;
+    if (!dish || count <= 0) return;
+
+    const added = addCookedDishToPlayer(this.player, dish, count);
+    if (!added) {
+      this.showToast('インベントリに空きがありません');
+      return;
+    }
+
+    this.cookingPot.outputDish = null;
+    this.cookingPot.outputCount = 0;
+
+    recordCookingCodex(this.player.cookingCodex, dish);
+    // Exact Section 5.3 rule: Cooking gains +1 XP strictly on manual dish retrieval
+    this.grantSkillXp('cooking', 1);
+    this.audio.playPickup();
+    this.showToast(`${dish.dishName} ×${count} を取り出しました (調理XP +1)`);
+    this.emitHud(true);
+  }
+
+  public getWorldMapData(): {
+    exploredChunks: Array<{ cx: number; cy: number; colors: Uint32Array }>;
+    markers: WorldMapMarker[];
+    playerX: number;
+    playerY: number;
+    bossSummaries: BossStatusSummary[];
+    seed: number;
+    worldConfig: WorldConfig;
+  } {
+    return {
+      exploredChunks: Array.from(this.exploredMapChunks.values()),
+      markers: Array.from(this.mapMarkers.values()),
+      playerX: this.player.x,
+      playerY: this.player.y,
+      bossSummaries: this.buildBossSummaries(),
+      seed: this.worldConfig.seed,
+      worldConfig: this.worldConfig,
+    };
+  }
+
+  private hexToPackedAbgr(hex: string): number {
+    const clean = hex.startsWith('#') ? hex.slice(1) : hex;
+    const n = parseInt(clean, 16);
+    const r = (n >> 16) & 0xff;
+    const g = (n >> 8) & 0xff;
+    const b = n & 0xff;
+    return ((0xff << 24) | (b << 16) | (g << 8) | r) >>> 0;
+  }
+
+  private cellToPackedMapColor(cell: number): number {
+    if (!isCellExplored(cell)) return 0;
+    const ovId = getOverlayId(cell);
+    const wallId = getWallId(cell);
+    const groundId = getGroundId(cell);
+
+    let hex = '#2a241e';
+    if (ovId === OverlayId.CorePedestal) hex = '#38bdf8';
+    else if (ovId === OverlayId.Torch) hex = '#fbbf24';
+    else if (ovId === OverlayId.WoodenChest) hex = '#d97706';
+    else if (ovId === OverlayId.CookingPot) hex = '#fb923c';
+    else if (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar) hex = '#34d399';
+    else if (ovId === OverlayId.WoodBridge) hex = '#a17244';
+    else if (wallId !== WallId.None) {
+      const w = getWallDef(wallId);
+      hex = w ? w.baseHex : '#6b7280';
+    } else {
+      const g = getGroundDef(groundId);
+      hex = g.accentHex;
+    }
+    return this.hexToPackedAbgr(hex);
+  }
+
+  private syncMarkerAt(tx: number, ty: number, ovId: OverlayId): void {
+    const key = `${tx},${ty}`;
+    if (ovId === OverlayId.WoodenChest) {
+      const chest = this.chests.get(`chest_${tx}_${ty}`);
+      this.mapMarkers.set(key, {
+        kind: 'chest',
+        tx,
+        ty,
+        label: chest?.label ?? 'チェスト',
+      });
+    } else if (ovId === OverlayId.CookingPot) {
+      this.mapMarkers.set(key, {
+        kind: 'cooking_pot',
+        tx,
+        ty,
+        label: '調理鍋',
+      });
+    } else if (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar) {
+      const def = getOverlayDef(ovId);
+      this.mapMarkers.set(key, {
+        kind: 'station',
+        tx,
+        ty,
+        label: def?.name ?? '作業台',
+      });
+    } else {
+      this.mapMarkers.delete(key);
+    }
+  }
+
+  private syncChunkToWorldMapCache(chunk: ChunkData): void {
+    let entry = this.exploredMapChunks.get(chunk.key);
+    if (!entry) {
+      entry = {
+        cx: chunk.cx,
+        cy: chunk.cy,
+        colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE),
+      };
+      this.exploredMapChunks.set(chunk.key, entry);
+    }
+    const baseTx = chunk.cx * CHUNK_SIZE;
+    const baseTy = chunk.cy * CHUNK_SIZE;
+    for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        const idx = localIndex(lx, ly);
+        const cell = chunk.cells[idx];
+        entry.colors[idx] = this.cellToPackedMapColor(cell);
+        const ovId = getOverlayId(cell);
+        if (
+          ovId === OverlayId.WoodenChest ||
+          ovId === OverlayId.CookingPot ||
+          (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar)
+        ) {
+          this.syncMarkerAt(baseTx + lx, baseTy + ly, ovId);
+        }
+      }
+    }
+  }
+
+  private updateWorldMapTile(tx: number, ty: number, cell: number): void {
+    const cx = worldToChunkCoord(tx);
+    const cy = worldToChunkCoord(ty);
+    const key = chunkKey(cx, cy);
+    let entry = this.exploredMapChunks.get(key);
+    if (!entry) {
+      entry = { cx, cy, colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE) };
+      this.exploredMapChunks.set(key, entry);
+    }
+    const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
+    entry.colors[idx] = this.cellToPackedMapColor(cell);
+    this.syncMarkerAt(tx, ty, getOverlayId(cell));
+  }
+
+  private consumeItemSlot(ref: SlotLocationRef, def: NonNullable<ReturnType<typeof getItemDef>>): void {
+    const slot = this.readSlot(ref);
+    if (!slot) return;
+
+    const bonuses = computeSkillBonuses(this.player.skills);
+    const healMult = 1 + bonuses.foodHealPct;
+
+    if (slot.cookedData) {
+      const dish = slot.cookedData;
+      const permGained = applyPermanentHpSources(
+        this.player.consumedPermanentHpIds,
+        dish.permanentHpSourceIds,
+      );
+      if (permGained > 0) {
+        this.player.permanentMaxHpBonus += permGained;
+      }
+
+      const activeBuff = createActiveFoodBuff(dish);
+      if (activeBuff) {
+        this.player.activeFoodBuff = activeBuff;
+      }
+
+      const hpHeal = Math.round(dish.hpRestore * healMult);
+      this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + dish.hungerRestore);
+      const nextStats = computePlayerStats(this.player);
+      this.player.maxHp = nextStats.maxHp;
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + hpHeal + permGained);
+
+      slot.count -= 1;
+      if (slot.count <= 0) this.writeSlot(ref, null);
+      this.audio.playPickup();
+      const permMsg = permGained > 0 ? ` / 永続最大HP +${permGained}` : '';
+      this.showToast(
+        `${dish.dishName}を食べた (HP +${hpHeal} / 満腹 +${dish.hungerRestore}${permMsg})`,
+      );
+      this.emitHud(true);
+      return;
+    }
+
+    let permGained = 0;
+    if (def.permanentMaxHpOnce && def.permanentMaxHpOnce > 0) {
+      permGained = applyPermanentHpSources(this.player.consumedPermanentHpIds, [def.id]);
+      if (permGained > 0) {
+        this.player.permanentMaxHpBonus += permGained;
+      }
+    }
+
+    const hpHeal = Math.round((def.hpRestore ?? 0) * healMult);
+    const hungerGain = def.hungerRestore ?? 0;
+    this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + hungerGain);
+    const nextStats = computePlayerStats(this.player);
+    this.player.maxHp = nextStats.maxHp;
+    this.player.hp = Math.min(this.player.maxHp, this.player.hp + hpHeal + permGained);
+
+    slot.count -= 1;
+    if (slot.count <= 0) this.writeSlot(ref, null);
+    this.audio.playPickup();
+    const permMsg = permGained > 0 ? ` / 永続最大HP +${permGained}` : '';
+    this.showToast(`${def.name}を使用 (HP +${hpHeal} / 満腹 +${hungerGain}${permMsg})`);
+    this.emitHud(true);
+  }
+
+  public renameChest(chestId: string, label: string): void {
+    const chest = this.chests.get(chestId);
+    if (!chest) return;
+    chest.label = label.trim().slice(0, 20) || '木製チェスト';
+    this.emitHud(true);
+  }
+
+  public depositAllToOpenChest(): void {
+    if (!this.openChestId) return;
+    const chest = this.chests.get(this.openChestId);
+    if (!chest) return;
+    let moved = 0;
+    for (let i = 0; i < this.player.inventory.length; i++) {
+      const slot = this.player.inventory[i];
+      if (!slot) continue;
+      const def = getItemDef(slot.itemId);
+      if (def?.category === 'boss_core') continue;
+      const rem = addItemToSlots(chest.slots, slot.itemId, slot.count);
+      if (rem < slot.count) {
+        moved++;
+        if (rem === 0) this.player.inventory[i] = null;
+        else slot.count = rem;
+      }
+    }
+    if (moved > 0) {
+      this.audio.playPickup();
+      this.showToast(`${moved}枠をチェストへ格納しました`);
+      this.emitHud(true);
+    }
+  }
+
+  private getCraftingOrigin(): { x: number; y: number } {
+    return this.craftStationCoords ?? { x: Math.floor(this.player.x), y: Math.floor(this.player.y) };
+  }
+
+  public getNearbyChestsForCrafting(): ChestEntity[] {
+    const origin = this.getCraftingOrigin();
+    return findNearbyEligibleChests(origin.x, origin.y, Array.from(this.chests.values()));
+  }
+
+  public craftById(recipeId: string): void {
+    const recipe = RECIPE_DEFS.get(recipeId);
+    if (!recipe) return;
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = craftRecipe(recipe, this.player, nearbyChests);
+    if (res.ok) {
+      this.grantSkillXp('crafting', 3);
+      const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
+      this.audio.playCraftChime();
+      this.showToast(`${outName} ×${recipe.outputCount} を製作しました`);
+      this.emitHud(true);
+    } else if (res.reason) {
+      this.showToast(res.reason);
+    }
+  }
+
+  public reinforceByRef(ref: SlotLocationRef): void {
+    const slot = this.readSlot(ref);
+    if (!slot) return;
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = reinforceEquipmentSlot(slot, this.player, nearbyChests);
+    if (res.ok) {
+      this.grantSkillXp('crafting', 5);
+      const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
+      this.audio.playCraftChime();
+      this.showToast(`${name} を補強 (+15%性能 / 耐久200%)`);
+      const stats = computePlayerStats(this.player);
+      this.player.maxHp = stats.maxHp;
+      this.emitHud(true);
+    } else if (res.reason) {
+      this.showToast(res.reason);
+    }
+  }
+
+  public socketBossCore(coreItemId: string): void {
+    if (this.socketedCoreIds.has(coreItemId)) return;
+    // Check player holds the Boss Core in hotbar or inventory
+    let removed = false;
+    for (const arr of [this.player.hotbar, this.player.inventory]) {
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i]?.itemId === coreItemId) {
+          arr[i]!.count -= 1;
+          if (arr[i]!.count <= 0) arr[i] = null;
+          removed = true;
+          break;
+        }
+      }
+      if (removed) break;
+    }
+    if (!removed) {
+      this.showToast('対応するボスの核を所持していません');
+      return;
+    }
+
+    this.socketedCoreIds.add(coreItemId);
+    this.audio.playCoreAwaken();
+    this.renderer.spawnParticles(0.5, 1.15, 0.5, '#38bdf8', 24, 3.8);
+
+    if (this.socketedCoreIds.size >= 3 && !this.greatBarrierUnlocked) {
+      this.greatBarrierUnlocked = true;
+      this.renderer.addCameraTrauma(0.6);
+      this.showToast('アビサル・コア完全覚醒! 封印の大障壁(外周)が解除されました!');
+    } else {
+      const itemName = getItemDef(coreItemId)?.name ?? coreItemId;
+      this.showToast(`${itemName} をコアへ奉納 (${this.socketedCoreIds.size}/3)`);
+    }
+    this.emitHud(true);
+  }
+
+  public grantDevCombatKit(): void {
+    addItemToPlayer(this.player, 'iron_sword', 1);
+    addItemToPlayer(this.player, 'arcane_staff', 1);
+    addItemToPlayer(this.player, 'iron_shield', 1);
+    addItemToPlayer(this.player, 'iron_helm', 1);
+    addItemToPlayer(this.player, 'iron_chest', 1);
+    addItemToPlayer(this.player, 'iron_legs', 1);
+    addItemToPlayer(this.player, 'slime_potion', 10);
+    addItemToPlayer(this.player, 'iron_ingot', 24);
+    addItemToPlayer(this.player, 'gold_ingot', 12);
+    addItemToPlayer(this.player, 'reinforce_bench', 1);
+    addItemToPlayer(this.player, 'workbench_iron', 1);
+    addItemToPlayer(this.player, 'ancient_coin', 250);
+    addItemToPlayer(this.player, 'golden_berry', 5);
+    addItemToPlayer(this.player, 'golden_mushroom', 5);
+    addItemToPlayer(this.player, 'amber_larva', 1);
+    addItemToPlayer(this.player, 'abyssal_heart_fruit', 1);
+    this.grantSkillXp('mining', 120);
+    this.grantSkillXp('cooking', 35);
+    this.grantSkillXp('melee', 100);
+    this.audio.playCraftChime();
+    this.showToast('テスト戦闘装備・食材・古代コイン・スキルXPを付与しました');
+    this.emitHud(true);
+  }
+
+  public rotatePlacementDir(): void {
+    this.placementDir = rotateDirCW(this.placementDir);
+    this.showToast(`設置方向: ${DIR_LABELS[this.placementDir]}`);
+    this.emitHud(true);
+  }
+
+  public setRobotArmFilter(armKey: string, filterItemId: string | null): void {
+    if (this.automation.setArmFilter(armKey, filterItemId)) {
+      const label = filterItemId ? (getItemDef(filterItemId)?.name ?? filterItemId) : '全アイテム許可';
+      this.showToast(`ロボットアームのフィルタを設定: ${label}`);
+      this.emitHud(true);
+    }
+  }
+
+  public grantAutomationKit(): void {
+    addItemToPlayer(this.player, 'generator', 4);
+    addItemToPlayer(this.player, 'wire', 60);
+    addItemToPlayer(this.player, 'drill', 8);
+    addItemToPlayer(this.player, 'conveyor', 24);
+    addItemToPlayer(this.player, 'robot_arm', 8);
+    addItemToPlayer(this.player, 'furnace', 4);
+    addItemToPlayer(this.player, 'wooden_chest', 4);
+    addItemToPlayer(this.player, 'lever', 4);
+    addItemToPlayer(this.player, 'pressure_plate', 4);
+    addItemToPlayer(this.player, 'kinetic_dynamo', 2);
+    addItemToPlayer(this.player, 'logic_circuit', 4);
+    addItemToPlayer(this.player, 'cross_circuit', 4);
+    addItemToPlayer(this.player, 'delay_circuit', 4);
+    addItemToPlayer(this.player, 'electric_lamp', 6);
+    addItemToPlayer(this.player, 'electric_door', 4);
+    addItemToPlayer(this.player, 'fish_trap', 2);
+    this.audio.playCraftChime();
+    this.showToast('Phase 4 自動化・論理回路キット一式を付与しました (Rキーで回転)');
+    this.emitHud(true);
+  }
+
+  public buildDemoFactory(): void {
+    // Build a complete live automated mining -> smelting -> chest factory beside the Sanctuary (x=6..13, y=-5..-2)
+    this.ensureChunksAround(9, -4, true);
+    const clearFloor = (tx: number, ty: number) => {
+      const cell = this.getTile(tx, ty);
+      const flags = (cell >>> 28) & 0x0f;
+      this.automation.removeDevice(tx, ty);
+      this.automation.unregisterFurnace(tx, ty);
+      this.setTile(tx, ty, packCell(GroundId.Sanctuary, WallId.None, OverlayId.None, 0, flags));
+    };
+
+    for (let ty = -5; ty <= -2; ty++) {
+      for (let tx = 5; tx <= 14; tx++) {
+        clearFloor(tx, ty);
+      }
+    }
+
+    const placeOv = (tx: number, ty: number, ovId: OverlayId) => {
+      const cell = this.getTile(tx, ty);
+      const flags = (cell >>> 28) & 0x0f;
+      this.setTile(tx, ty, packCell(GroundId.Sanctuary, WallId.None, ovId, 0, flags));
+    };
+
+    // Row y = -4: Copper Boulder(6,-4) <- Drill(7,-4, W) -> Conveyor(8,-4, E) -> Pickup Gap(9,-4) -> Arm1(10,-4, E) -> Furnace(11,-4) -> Arm2(12,-4, E) -> Chest(13,-4)
+    this.automation.boulders.delete(tileKey(6, -4));
+    placeOv(6, -4, OverlayId.OreBoulderCopper);
+    this.automation.addBoulder(6, -4, 'copper_ore');
+
+    placeOv(7, -4, OverlayId.Drill);
+    this.automation.addDevice(7, -4, 'drill', 3); // faces West toward boulder
+
+    placeOv(8, -4, OverlayId.Conveyor);
+    this.automation.addDevice(8, -4, 'conveyor', 1); // carries East to empty pickup tile (9,-4)
+
+    // (9, -4) intentionally left empty floor to demonstrate strict 1-tile gap before Robot Arm!
+    placeOv(10, -4, OverlayId.RobotArm);
+    this.automation.addDevice(10, -4, 'robot_arm', 1);
+
+    placeOv(11, -4, OverlayId.Furnace);
+    this.automation.registerFurnace(11, -4);
+
+    placeOv(12, -4, OverlayId.RobotArm);
+    this.automation.addDevice(12, -4, 'robot_arm', 1);
+
+    placeOv(13, -4, OverlayId.WoodenChest);
+    const chestId = `chest_13_-4`;
+    const chest = createChestEntity(13, -4);
+    chest.label = '自動精錬出荷チェスト';
+    this.chests.set(chestId, chest);
+
+    // Row y = -5: Power spine (Generator + Wires + Electric Lamp)
+    placeOv(10, -5, OverlayId.Generator);
+    this.automation.addDevice(10, -5, 'generator', 1);
+    for (const wx of [7, 8, 9, 11, 12]) {
+      placeOv(wx, -5, OverlayId.Wire);
+      this.automation.addDevice(wx, -5, 'wire', 1);
+    }
+    placeOv(13, -5, OverlayId.ElectricLamp);
+    this.automation.addDevice(13, -5, 'electric_lamp', 1);
+
+    // Row y = -3: Interactive Lever + Electric Door demo
+    placeOv(8, -3, OverlayId.Lever);
+    this.automation.addDevice(8, -3, 'lever', 1);
+    placeOv(9, -3, OverlayId.ElectricDoor);
+    this.automation.addDevice(9, -3, 'electric_door', 1);
+
+    // Seed 2 starter copper_ore on the conveyor so player watches live belt -> arm -> furnace motion immediately!
+    this.droppedItems.push({
+      id: this.nextDropId++,
+      itemId: 'copper_ore',
+      count: 2,
+      x: 8.25,
+      y: -3.5,
+      vx: 0,
+      vy: 0,
+      age: 0.5,
+    });
+
+    this.automation.evaluatePowerNetwork();
+    this.revealExplorationAround(9.5, -3.5, 10);
+    // Position player right beside the factory for clear viewing
+    this.player.x = 9.5;
+    this.player.y = -1.6;
+    this.player.facingX = 0;
+    this.player.facingY = -1;
+    this.staticLightsDirty = true;
+    this.renderer.lighting.markDirty();
+    this.audio.playCoreAwaken();
+    this.showToast('聖域横に完全自動精錬工場を構築しました!');
+    this.emitHud(true);
+  }
+
+  public simulateAutomationOffline(hours = 1): void {
+    const dtSec = Math.max(60, hours * 3600);
+    this.automation.settleElapsedTime(dtSec, this.getAutomationTickContext());
+    this.playTimeSec += dtSec;
+    this.audio.playCraftChime();
+    this.showToast(`オフライン精算完了 (+${hours}時間分の自動採掘・搬送・精錬を反映)`);
+    this.emitHud(true);
+  }
+
+  public setTimeScale(scale: number): void {
+    this.timeScale = scale;
+    this.showToast(`時間倍率: ${scale}x`);
+  }
+
+  public teleportTo(tx: number, ty: number): void {
+    this.player.x = tx + 0.5;
+    this.player.y = ty + 0.5;
+    this.ensureChunksAround(this.player.x, this.player.y, true);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = Math.floor(tx) + dx;
+        const cy = Math.floor(ty) + dy;
+        const cell = this.getTile(cx, cy);
+        if (getWallId(cell) !== WallId.None && getWallId(cell) !== WallId.Obsidian) {
+          this.setTile(cx, cy, (cell & ~0xff00) >>> 0);
+        } else if (getGroundId(cell) === GroundId.Void) {
+          this.setTile(cx, cy, (cell & ~0xff) | GroundId.Dirt);
+        }
+      }
+    }
+    this.revealExplorationAround(this.player.x, this.player.y, 9);
+    this.ensureNearbyBossesSpawned();
+    const biome = getBiomeAt(tx, ty, this.worldConfig);
+    this.showToast(`${biome.name} (${tx}, ${ty}) へ移動`);
+    this.emitHud(true);
+  }
+
+  public async saveAll(notify = true): Promise<void> {
+    const now = Date.now();
+    const meta: SavedWorldMeta = {
+      version: 3,
+      worldId: WORLD_ID,
+      config: this.worldConfig,
+      savedAt: now,
+      playTimeSec: this.playTimeSec,
+      player: {
+        x: this.player.x,
+        y: this.player.y,
+        hp: this.player.hp,
+        maxHp: this.player.maxHp,
+        hunger: this.player.hunger,
+        maxHunger: this.player.maxHunger,
+        miningLevel: this.player.miningLevel,
+        miningXp: this.player.miningXp,
+        miningXpNext: this.player.miningXpNext,
+        meleeLevel: this.player.meleeLevel,
+        meleeXp: this.player.meleeXp,
+        selectedHotbarIndex: this.player.selectedHotbarIndex,
+        activeLoadoutIndex: this.player.activeLoadoutIndex,
+        loadouts: this.player.loadouts,
+        hotbar: this.player.hotbar,
+        inventory: this.player.inventory,
+        tilesMined: this.player.tilesMined,
+        blocksPlaced: this.player.blocksPlaced,
+        enemiesDefeated: this.player.enemiesDefeated,
+        skills: this.player.skills,
+        permanentMaxHpBonus: this.player.permanentMaxHpBonus,
+        consumedPermanentHpIds: this.player.consumedPermanentHpIds,
+        activeFoodBuff: this.player.activeFoodBuff,
+        cookingCodex: this.player.cookingCodex,
+      },
+      chests: Array.from(this.chests.values()),
+      defeatedBossIds: Array.from(this.defeatedBossIds),
+      socketedCoreIds: Array.from(this.socketedCoreIds),
+      greatBarrierUnlocked: this.greatBarrierUnlocked,
+      automation: this.automation.serialize(),
+    };
+    await this.saveManager.saveWorldMeta(meta);
+
+    for (const chunk of this.chunks.values()) {
+      if (!chunk.dirtySave) continue;
+      chunk.dirtySave = false;
+      const copy = chunk.cells.slice();
+      await this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, copy);
+      this.postWorker(
+        { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: copy.buffer as ArrayBuffer },
+        [copy.buffer as ArrayBuffer],
+      );
+    }
+
+    this.hasExistingSave = true;
+    this.lastSavedAt = now;
+    this.storageUsedKb = await this.saveManager.getStorageUsageKb();
+    if (notify) this.showToast('ワールドを保存しました');
+    this.emitHud(true);
+  }
+
+  public async exportSaveFile(): Promise<void> {
+    await this.saveAll(false);
+    const meta = await this.saveManager.loadWorldMeta(WORLD_ID);
+    if (!meta) return;
+
+    const storedChunks = await this.saveManager.listAllFallbackChunks(WORLD_ID);
+    const map = new Map<string, { cx: number; cy: number; buffer: ArrayBuffer }>();
+    for (const c of storedChunks) {
+      map.set(chunkKey(c.cx, c.cy), c);
+    }
+    for (const c of this.chunks.values()) {
+      map.set(c.key, { cx: c.cx, cy: c.cy, buffer: c.cells.slice().buffer as ArrayBuffer });
+    }
+
+    const blob = await serializeSaveBundleToGzip(meta, Array.from(map.values()));
+    triggerFileDownload(blob, `abyssal-core-${this.worldConfig.seed}.abyssal.gzip`);
+    this.showToast('セーブデータを書き出しました');
+  }
+
+  public async importSaveFile(file: File): Promise<void> {
+    try {
+      const { meta, chunks } = await parseImportedSaveFile(file);
+      await this.saveManager.clearWorld(WORLD_ID);
+      await this.saveManager.saveWorldMeta(meta);
+
+      this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...meta.config };
+      const base = this.createDefaultPlayer();
+      this.player = {
+        ...base,
+        ...meta.player,
+        loadouts: meta.player.loadouts ?? base.loadouts,
+        activeLoadoutIndex: meta.player.activeLoadoutIndex ?? 0,
+        skills: normalizeSkillsState(meta.player.skills),
+        permanentMaxHpBonus: meta.player.permanentMaxHpBonus ?? 0,
+        consumedPermanentHpIds: [...(meta.player.consumedPermanentHpIds ?? [])],
+        activeFoodBuff: meta.player.activeFoodBuff ?? null,
+        cookingCodex: [...(meta.player.cookingCodex ?? [])],
+      };
+      this.chests.clear();
+      for (const c of meta.chests ?? []) this.chests.set(c.id, c);
+      this.defeatedBossIds = new Set(meta.defeatedBossIds ?? []);
+      this.socketedCoreIds = new Set(meta.socketedCoreIds ?? []);
+      this.greatBarrierUnlocked = Boolean(meta.greatBarrierUnlocked);
+      this.automation.deserialize(meta.automation);
+      this.playTimeSec = meta.playTimeSec ?? 0;
+      this.hasExistingSave = true;
+      this.lastSavedAt = meta.savedAt;
+
+      this.chunks.clear();
+      this.exploredMapChunks.clear();
+      this.mapMarkers.clear();
+      this.wallDamage.clear();
+      this.droppedItems = [];
+      this.enemies = [];
+      this.projectiles = [];
+      this.renderer.clearChunks();
+
+      for (const entry of chunks) {
+        const cells = new Uint32Array(entry.buffer);
+        await this.saveManager.saveChunkFallback(WORLD_ID, entry.cx, entry.cy, cells);
+        this.installChunk(entry.cx, entry.cy, cells, false);
+      }
+
+      await this.ensureSurroundingChunksImmediate();
+      this.showToast('セーブデータを復元しました');
+      this.setPhase('playing');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : 'インポートに失敗しました');
+    }
+  }
+
+  private showToast(msg: string): void {
+    this.toastMessage = msg;
+    this.toastUntilSec = this.elapsedRealSec + 2.8;
+    this.emitHud(true);
+  }
+
+  private getChunk(cx: number, cy: number): ChunkData | undefined {
+    return this.chunks.get(chunkKey(cx, cy));
+  }
+
+  public getTile(tx: number, ty: number): number {
+    const cx = worldToChunkCoord(tx);
+    const cy = worldToChunkCoord(ty);
+    const chunk = this.getChunk(cx, cy);
+    if (!chunk) return 0;
+    return chunk.cells[localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty))];
+  }
+
+  private setTile(tx: number, ty: number, cell: number): void {
+    const cx = worldToChunkCoord(tx);
+    const cy = worldToChunkCoord(ty);
+    const chunk = this.getChunk(cx, cy);
+    if (!chunk) return;
+    chunk.cells[localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty))] = cell;
+    chunk.dirtyMesh = true;
+    chunk.dirtySave = true;
+    this.updateWorldMapTile(tx, ty, cell);
+    this.staticLightsDirty = true;
+    this.renderer.lighting.markDirty();
+  }
+
+  private ensureChunksAround(wx: number, wy: number, syncImmediate = false): void {
+    const pcx = worldToChunkCoord(Math.floor(wx));
+    const pcy = worldToChunkCoord(Math.floor(wy));
+    const loadRadius = 1;
+
+    for (let dy = -loadRadius; dy <= loadRadius; dy++) {
+      for (let dx = -loadRadius; dx <= loadRadius; dx++) {
+        const cx = pcx + dx;
+        const cy = pcy + dy;
+        const key = chunkKey(cx, cy);
+        if (this.chunks.has(key) || this.pendingChunks.has(key)) continue;
+
+        if (syncImmediate || !this.worker) {
+          const cells = generateChunkCells(cx, cy, this.worldConfig);
+          this.installChunk(cx, cy, cells, false);
+        } else {
+          this.pendingChunks.add(key);
+          this.postWorker({
+            type: 'LOAD_OR_GENERATE_CHUNK',
+            requestId: ++this.workerRequestId,
+            cx,
+            cy,
+          });
+        }
+      }
+    }
+
+    for (const [key, chunk] of this.chunks.entries()) {
+      if (Math.abs(chunk.cx - pcx) > 2 || Math.abs(chunk.cy - pcy) > 2) {
+        if (chunk.dirtySave) {
+          const copy = chunk.cells.slice();
+          void this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, copy);
+          this.postWorker(
+            { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: copy.buffer as ArrayBuffer },
+            [copy.buffer as ArrayBuffer],
+          );
+        }
+        this.renderer.removeChunk(key);
+        this.chunks.delete(key);
+      }
+    }
+  }
+
+  private revealExplorationAround(wx: number, wy: number, radius: number): void {
+    const baseTx = Math.floor(wx);
+    const baseTy = Math.floor(wy);
+    const r2 = radius * radius;
+    let changed = false;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > r2) continue;
+        const tx = baseTx + dx;
+        const ty = baseTy + dy;
+        const cell = this.getTile(tx, ty);
+        if (!isCellExplored(cell)) {
+          const cx = worldToChunkCoord(tx);
+          const cy = worldToChunkCoord(ty);
+          const chunk = this.getChunk(cx, cy);
+          if (chunk) {
+            const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
+            const nextCell = setCellExplored(cell);
+            chunk.cells[idx] = nextCell;
+            this.updateWorldMapTile(tx, ty, nextCell);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) this.minimapDirty = true;
+  }
+
+  private consumeSelectedHotbar(amount = 1): void {
+    const slot = this.player.hotbar[this.player.selectedHotbarIndex];
+    if (!slot) return;
+    slot.count -= amount;
+    if (slot.count <= 0) {
+      this.player.hotbar[this.player.selectedHotbarIndex] = null;
+    }
+  }
+
+  private spawnEnemy(def: EnemyDef, x: number, y: number): EnemyInstance {
+    const scaled = getScaledEnemyStats(def, Boolean(this.worldConfig.hardMode));
+    const inst: EnemyInstance = {
+      uid: this.nextEnemyUid++,
+      defId: def.id,
+      name: def.name,
+      isBoss: def.isBoss,
+      policy: def.policy,
+      x,
+      y,
+      homeX: x,
+      homeY: y,
+      vx: 0,
+      vy: 0,
+      hp: scaled.maxHp,
+      maxHp: scaled.maxHp,
+      damage: scaled.damage,
+      armor: def.armor,
+      speed: def.speed,
+      radius: def.radius,
+      state: 'idle',
+      stateTimer: 0,
+      cooldownTimer: 0.6,
+      hitFlashTimer: 0,
+      dyingTimer: 0,
+      telegraphX: x,
+      telegraphY: y,
+      telegraphRadius: 0,
+      orbitAngle: Math.random() * Math.PI * 2,
+    };
+    this.enemies.push(inst);
+    return inst;
+  }
+
+  private ensureNearbyBossesSpawned(): void {
+    for (const bossDef of ARC1_BOSSES) {
+      if (!bossDef.spawnAnchor || this.defeatedBossIds.has(bossDef.id)) continue;
+      if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
+      const dist = Math.hypot(
+        this.player.x - bossDef.spawnAnchor.x,
+        this.player.y - bossDef.spawnAnchor.y,
+      );
+      if (dist <= 26) {
+        this.spawnEnemy(bossDef, bossDef.spawnAnchor.x + 0.5, bossDef.spawnAnchor.y + 0.5);
+        this.audio.playBossRoar();
+        this.showToast(`強敵出現: ${bossDef.name}!`);
+      }
+    }
+  }
+
+  private scheduleNextFrame(): void {
+    if (this.destroyed) return;
+    if (this.renderer.isSoftwareGl) {
+      const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (this.destroyed) return;
+        const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+        if (status === gl.UNSIGNALED) {
+          this.frameHandle = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          this.frameHandle = window.setTimeout(() => this.tick(), 65);
+        }
+      };
+      this.frameHandle = window.setTimeout(poll, 5);
+    } else {
+      this.frameHandle = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private tick(): void {
+    if (this.destroyed) return;
+    const now = performance.now();
+    const rawDt = Math.max(0.001, (now - this.lastFrameTime) / 1000);
+    this.lastFrameTime = now;
+    const dt = Math.min(rawDt, 0.05);
+    this.elapsedRealSec += dt;
+
+    const instantFps = 1 / rawDt;
+    this.fpsSmooth = this.fpsSmooth * 0.9 + instantFps * 0.1;
+    this.frameMsSmooth = this.frameMsSmooth * 0.9 + rawDt * 1000 * 0.1;
+
+    if (this.toastMessage && this.elapsedRealSec > this.toastUntilSec) {
+      this.toastMessage = null;
+      this.emitHud(true);
+    }
+
+    if (this.phase === 'playing' && this.activeModal === 'none') {
+      if (this.hitstopSec > 0) {
+        this.hitstopSec = Math.max(0, this.hitstopSec - dt);
+      } else {
+        // Silky native-framerate (60/120/144Hz) player locomotion & smooth timers
+        this.stepPlayerMovement(dt);
+
+        // Fixed 20Hz world/AI simulation with prev-position snapshots for smooth interpolation
+        this.logicAccum += dt * this.timeScale;
+        let steps = 0;
+        while (this.logicAccum >= LOGIC_DT && steps < 6) {
+          this.snapshotEnemyPositions();
+          this.stepSimulation(LOGIC_DT);
+          this.logicAccum -= LOGIC_DT;
+          steps++;
+        }
+      }
+      this.handlePointerAimAndActions(dt);
+    } else {
+      this.player.vx = 0;
+      this.player.vy = 0;
+      this.player.blocking = false;
+      this.renderer.updateHoverCursor(null, null, false, false);
+    }
+
+    for (const chunk of this.chunks.values()) {
+      if (chunk.dirtyMesh) {
+        this.renderer.syncChunk(chunk);
+        this.staticLightsDirty = true;
+        this.renderer.lighting.markDirty();
+      }
+    }
+
+    const focusX = this.phase === 'title' ? 0.5 : this.player.x;
+    const focusY = this.phase === 'title' ? 0.5 : this.player.y;
+    const biome = getBiomeAt(Math.floor(focusX), Math.floor(focusY), this.worldConfig);
+    this.collectVisibleLights(focusX, focusY);
+
+    const interpAlpha = Math.max(0, Math.min(1, this.logicAccum / LOGIC_DT));
+    this.renderer.updateDroppedItems(this.droppedItems, this.elapsedRealSec, interpAlpha);
+    this.renderer.updateEnemies(
+      this.enemies,
+      this.elapsedRealSec,
+      dt,
+      this.enemyPrevPos,
+      interpAlpha,
+    );
+    this.renderer.updateProjectiles(this.projectiles, interpAlpha);
+    this.renderer.updateAutomation(
+      this.automation.devices,
+      this.automation.boulders,
+      this.elapsedRealSec,
+      dt,
+    );
+    this.renderer.updateCoreRelics(
+      Array.from(this.socketedCoreIds),
+      this.greatBarrierUnlocked,
+      this.elapsedRealSec,
+    );
+    this.renderer.updateVisuals(
+      this.phase,
+      this.player,
+      biome.ambientLight,
+      this.lightsCache,
+      (tx, ty) => doesTileBlockLight(this.getTile(tx, ty)) || this.automation.isDoorBlocking(tx, ty),
+      dt,
+      this.elapsedRealSec,
+    );
+
+    if (this.minimapDirty && now - this.lastMinimapRenderMs > 180) {
+      this.renderMinimap();
+      this.minimapDirty = false;
+      this.lastMinimapRenderMs = now;
+    }
+
+    if (now - this.lastHudEmit > 125) {
+      this.emitHud(false);
+      this.lastHudEmit = now;
+    }
+    if (now - this.lastDebugEmit > 250) {
+      this.emitDebug();
+      this.lastDebugEmit = now;
+    }
+
+    this.scheduleNextFrame();
+  }
+
+  private snapshotEnemyPositions(): void {
+    this.enemyPrevPos.clear();
+    for (const e of this.enemies) {
+      this.enemyPrevPos.set(e.uid, { x: e.x, y: e.y });
+    }
+  }
+
+  private stepPlayerMovement(dt: number): void {
+    if (this.actionCooldownSec > 0) this.actionCooldownSec = Math.max(0, this.actionCooldownSec - dt);
+    if (this.player.swingTimer > 0) this.player.swingTimer = Math.max(0, this.player.swingTimer - dt);
+    if (this.player.invulnTimer > 0) this.player.invulnTimer = Math.max(0, this.player.invulnTimer - dt);
+
+    const stats = computePlayerStats(this.player);
+    this.player.maxHp = stats.maxHp;
+    this.player.hp = Math.min(this.player.hp, stats.maxHp);
+
+    // 360-degree Shield Block when holding Space with a shield equipped
+    this.player.blocking = this.input.isBlockHeld() && stats.hasShield;
+
+    // Framerate-independent exponential velocity smoothing (silky 60/120/144Hz response)
+    const move = this.input.getMoveVector();
+    const baseSpeed = PLAYER_SPEED * stats.moveSpeedMultiplier;
+    const moveSpeed = this.player.blocking ? baseSpeed * 0.58 : baseSpeed;
+    const accelAlpha = 1 - Math.exp(-16 * dt);
+    this.player.vx += (move.x * moveSpeed - this.player.vx) * accelAlpha;
+    this.player.vy += (move.y * moveSpeed - this.player.vy) * accelAlpha;
+    if (Math.abs(this.player.vx) < 0.01) this.player.vx = 0;
+    if (Math.abs(this.player.vy) < 0.01) this.player.vy = 0;
+
+    const prevX = this.player.x;
+    const prevY = this.player.y;
+
+    const nextX = this.player.x + this.player.vx * dt;
+    if (this.canEntityOccupy(nextX, this.player.y, PLAYER_RADIUS)) {
+      this.player.x = nextX;
+    } else {
+      this.player.vx = 0;
+    }
+
+    const nextY = this.player.y + this.player.vy * dt;
+    if (this.canEntityOccupy(this.player.x, nextY, PLAYER_RADIUS)) {
+      this.player.y = nextY;
+    } else {
+      this.player.vy = 0;
+    }
+
+    const movedDist = Math.hypot(this.player.x - prevX, this.player.y - prevY);
+    if (movedDist > 0.0005) {
+      if (Math.hypot(move.x, move.y) > 0.1) {
+        this.player.facingX = move.x;
+        this.player.facingY = move.y;
+      }
+      this.footstepAccum += movedDist;
+      if (this.footstepAccum >= 1.1) {
+        this.footstepAccum = 0;
+        this.audio.playFootstep();
+      }
+      // Exact Section 5.3 walking hunger drain (-1 per 20 tiles + Running stride talent)
+      const drain = stepWalkingHungerDrain(this.player.walkDistanceAccum, movedDist, {
+        strideBonus: stats.hungerStrideBonus,
+      });
+      this.player.walkDistanceAccum = drain.nextWalkAccum;
+      if (drain.hungerLost > 0) {
+        this.player.hunger = Math.max(0, this.player.hunger - drain.hungerLost);
+      }
+
+      // Running skill XP (+1 XP per 3 tiles traversed)
+      this.player.runXpDistAccum += movedDist;
+      if (this.player.runXpDistAccum >= 3.0) {
+        const xpTicks = Math.floor(this.player.runXpDistAccum / 3.0);
+        this.player.runXpDistAccum -= xpTicks * 3.0;
+        this.grantSkillXp('running', xpTicks);
+      }
+
+      // Trigger chunk streaming & fog-of-war only when crossing an integer tile boundary
+      const curTileX = Math.floor(this.player.x);
+      const curTileY = Math.floor(this.player.y);
+      if (curTileX !== this.lastPlayerTileX || curTileY !== this.lastPlayerTileY) {
+        this.lastPlayerTileX = curTileX;
+        this.lastPlayerTileY = curTileY;
+        this.ensureChunksAround(this.player.x, this.player.y, false);
+        this.revealExplorationAround(this.player.x, this.player.y, 9);
+        this.minimapDirty = true;
+      }
+    }
+  }
+
+  private stepSimulation(dt: number): void {
+    this.simTimeSec += dt;
+    this.playTimeSec += dt;
+
+    // Tick active cooked food buff timer
+    if (this.player.activeFoodBuff) {
+      this.player.activeFoodBuff.remainingSec -= dt;
+      if (this.player.activeFoodBuff.remainingSec <= 0) {
+        this.player.activeFoodBuff = null;
+        const nextStats = computePlayerStats(this.player);
+        this.player.maxHp = nextStats.maxHp;
+        this.player.hp = Math.min(this.player.hp, nextStats.maxHp);
+        this.emitHud(true);
+      }
+    }
+
+    // Combined HP regeneration (Well-Fed passive + Vitality talent + Food Buff regen)
+    const stats = computePlayerStats(this.player);
+    const wellFedPassive = this.player.hunger >= stats.wellFedThreshold ? 0.35 : 0;
+    const totalRegen = stats.hpRegenPerSec + wellFedPassive;
+    if (totalRegen > 0 && this.player.hp < this.player.maxHp) {
+      this.regenCarry += totalRegen * dt;
+      if (this.regenCarry >= 1) {
+        const whole = Math.floor(this.regenCarry);
+        this.regenCarry -= whole;
+        this.player.hp = Math.min(this.player.maxHp, this.player.hp + whole);
+      }
+    }
+
+    // Armor-ignoring lava hazard check
+    const standingGround = getGroundId(this.getTile(Math.floor(this.player.x), Math.floor(this.player.y)));
+    if (standingGround === GroundId.Lava) {
+      this.envDamageAccum += dt;
+      if (this.envDamageAccum >= 0.8) {
+        this.envDamageAccum = 0;
+        this.applyDamageToPlayer(14, true, false);
+      }
+    } else {
+      this.envDamageAccum = 0;
+    }
+
+    // 2. Wall 5.0-second self-regeneration
+    const healed = tickWallRegeneration(this.wallDamage, this.simTimeSec);
+    for (const pos of healed) {
+      const cell = this.getTile(pos.tx, pos.ty);
+      if (getWallId(cell) !== WallId.None) {
+        this.setTile(pos.tx, pos.ty, setCellDamageStage(cell, 0));
+      }
+    }
+
+    // 3. Mob Spawn Grid (16x16 cells within 208 tiles, 1200s cycle) & Arc 1 Boss check
+    if (this.simTimeSec - this.lastSpawnEvalSec >= 2.5) {
+      this.lastSpawnEvalSec = this.simTimeSec;
+      this.ensureNearbyBossesSpawned();
+      const regularCount = this.enemies.filter((e) => !e.isBoss && e.state !== 'dying').length;
+      const candidates = this.mobSpawner.evaluateSpawns({
+        playerX: this.player.x,
+        playerY: this.player.y,
+        simTimeSec: this.simTimeSec,
+        activeRegularMobCount: regularCount,
+        getBiomeId: (tx, ty) => getBiomeAt(tx, ty, this.worldConfig).id,
+        isWalkable: (tx, ty) => isTileWalkable(this.getTile(tx, ty)),
+      });
+      for (const c of candidates) {
+        const def = getEnemyDef(c.enemyDefId);
+        if (def) this.spawnEnemy(def, c.tx + 0.5, c.ty + 0.5);
+      }
+    }
+
+    // 4. Step Enemies & Projectiles
+    this.stepEnemies(dt);
+    this.stepProjectiles(dt);
+
+    // 4.5 Step Phase 4 Electrical Automation, Drills, Conveyors, Auto-Furnaces & Robot Arms
+    this.automation.tick(dt, this.getAutomationTickContext());
+
+    // Refresh lighting if any electric door or lamp power changed
+    let sig = '';
+    for (const d of this.automation.devices.values()) {
+      if (d.kind === 'electric_door' || d.kind === 'electric_lamp') {
+        sig += `${d.key}:${d.power}|`;
+      }
+    }
+    if (sig !== this.lastDoorLightSignature) {
+      this.lastDoorLightSignature = sig;
+      this.renderer.lighting.markDirty();
+    }
+
+    // 5. Dropped item physics & magnetic pickup (avoid pulling items actively riding conveyors)
+    for (let i = this.droppedItems.length - 1; i >= 0; i--) {
+      const item = this.droppedItems[i];
+      item.age += dt;
+      item.x += item.vx * dt;
+      item.y += item.vy * dt;
+      item.vx *= 0.84;
+      item.vy *= 0.84;
+
+      const onBelt = this.automation.getDevice(Math.floor(item.x), Math.floor(item.y))?.kind === 'conveyor';
+      const dx = this.player.x - item.x;
+      const dy = this.player.y - item.y;
+      const dist = Math.hypot(dx, dy);
+      if (!onBelt && item.age > 0.18 && dist < 2.3) {
+        const pull = (1 - dist / 2.3) * 9.5;
+        item.x += (dx / Math.max(0.05, dist)) * pull * dt;
+        item.y += (dy / Math.max(0.05, dist)) * pull * dt;
+      }
+      const pickupRadius = onBelt ? 0.35 : 0.6;
+      if (item.age > 0.15 && dist < pickupRadius) {
+        if (addItemToPlayer(this.player, item.itemId, item.count)) {
+          this.audio.playPickup();
+          this.droppedItems.splice(i, 1);
+          this.emitHud(true);
+        }
+      }
+    }
+
+    // 6. Periodic auto-save every 20s
+    if (this.simTimeSec - this.lastAutoSaveSec >= 20) {
+      this.lastAutoSaveSec = this.simTimeSec;
+      void this.saveAll(false);
+    }
+  }
+
+  private getAutomationTickContext(): AutomationTickContext {
+    return {
+      droppedItems: this.droppedItems,
+      chests: this.chests,
+      actors: [
+        { x: this.player.x, y: this.player.y },
+        ...this.enemies.filter((e) => e.state !== 'dying').map((e) => ({ x: e.x, y: e.y })),
+      ],
+      spawnDrop: (itemId, count, x, y) => {
+        const existing = this.droppedItems.find(
+          (d) => d.itemId === itemId && Math.floor(d.x) === Math.floor(x) && Math.floor(d.y) === Math.floor(y),
+        );
+        if (existing) {
+          existing.count += count;
+          return;
+        }
+        this.droppedItems.push({
+          id: this.nextDropId++,
+          itemId,
+          count,
+          x,
+          y,
+          vx: 0,
+          vy: 0,
+          age: 0.25,
+        });
+      },
+      insertIntoChest: (chest, itemId, count) => addItemToSlots(chest.slots, itemId, count),
+      extractFromChest: (chest, filterItemId) => {
+        for (let i = 0; i < chest.slots.length; i++) {
+          const s = chest.slots[i];
+          if (!s || s.count <= 0) continue;
+          if (filterItemId && s.itemId !== filterItemId) continue;
+          const id = s.itemId;
+          s.count--;
+          if (s.count <= 0) chest.slots[i] = null;
+          return id;
+        }
+        return null;
+      },
+      getWallAt: (tx, ty) => getWallId(this.getTile(tx, ty)),
+      breakWallAt: (tx, ty) => {
+        const cell = this.getTile(tx, ty);
+        const wId = getWallId(cell);
+        const wallDef = getWallDef(wId);
+        if (!wallDef || wallDef.indestructible) return;
+        const ovId = getOverlayId(cell);
+        const gId = getGroundId(cell);
+        const flags = (cell >>> 28) & 0x0f;
+        this.setTile(tx, ty, packCell(gId, WallId.None, OverlayId.None, 0, flags));
+        if (wallDef.dropItemId) {
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: wallDef.dropItemId,
+            count: 1,
+            x: tx + 0.5,
+            y: ty + 0.5,
+            vx: 0,
+            vy: 0,
+            age: 0.25,
+          });
+        }
+        if (ovId !== OverlayId.None) {
+          const ovDef = getOverlayDef(ovId);
+          if (ovDef?.dropItemId) {
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: ovDef.dropItemId,
+              count: 1,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: 0,
+              vy: 0,
+              age: 0.25,
+            });
+          }
+        }
+        this.renderer.spawnParticles(tx + 0.5, 0.45, ty + 0.5, wallDef.baseHex, 10, 2.8);
+      },
+      onBoulderDepleted: (tx, ty) => {
+        const cell = this.getTile(tx, ty);
+        if (cell !== 0) {
+          const gId = getGroundId(cell);
+          const flags = (cell >>> 28) & 0x0f;
+          this.setTile(tx, ty, packCell(gId, WallId.None, OverlayId.None, 0, flags));
+        }
+        this.showToast('巨大鉱石塊 (1,800) を完全に採掘し尽くしました!');
+      },
+    };
+  }
+
+  private stepEnemies(dt: number): void {
+    let activeAttackTokens = this.enemies.filter(
+      (e) => e.state === 'windup' || e.state === 'attack',
+    ).length;
+
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const e = this.enemies[i];
+      if (e.hitFlashTimer > 0) e.hitFlashTimer = Math.max(0, e.hitFlashTimer - dt);
+      if (e.cooldownTimer > 0) e.cooldownTimer = Math.max(0, e.cooldownTimer - dt);
+
+      if (e.state === 'dying') {
+        e.dyingTimer -= dt;
+        if (e.dyingTimer <= 0) {
+          this.enemies.splice(i, 1);
+        }
+        continue;
+      }
+
+      const def = getEnemyDef(e.defId);
+      if (!def) continue;
+
+      const dx = this.player.x - e.x;
+      const dy = this.player.y - e.y;
+      const dist = Math.hypot(dx, dy);
+
+      // Despawn far-away regular mobs
+      if (!e.isBoss && dist > 68) {
+        this.enemies.splice(i, 1);
+        continue;
+      }
+
+      const nx = dist > 0.01 ? dx / dist : 0;
+      const ny = dist > 0.01 ? dy / dist : 1;
+
+      if (e.state === 'windup') {
+        e.vx *= 0.8;
+        e.vy *= 0.8;
+        e.stateTimer -= dt;
+        if (e.stateTimer <= 0) {
+          e.state = 'attack';
+          this.executeEnemyAttack(e, def, nx, ny);
+        }
+        continue;
+      }
+
+      if (e.state === 'attack') {
+        e.stateTimer -= dt;
+        const nextX = e.x + e.vx * dt;
+        const nextY = e.y + e.vy * dt;
+        if (e.policy === 'boss_worm' || this.canEntityOccupy(nextX, nextY, e.radius * 0.7)) {
+          e.x = nextX;
+          e.y = nextY;
+        }
+        if (dist <= e.radius + PLAYER_RADIUS + 0.35 && this.player.invulnTimer <= 0) {
+          this.applyDamageToPlayer(e.damage, false, e.isBoss);
+        }
+        if (e.stateTimer <= 0) {
+          e.state = 'recover';
+          e.stateTimer = 0.35;
+          e.cooldownTimer = def.attackCooldownSec;
+        }
+        continue;
+      }
+
+      if (e.state === 'recover') {
+        e.vx *= 0.78;
+        e.vy *= 0.78;
+        e.stateTimer -= dt;
+        if (e.stateTimer <= 0) e.state = 'move';
+        continue;
+      }
+
+      // Idle or Move toward/around player
+      if (dist <= def.aggroRange) {
+        e.state = 'move';
+
+        // Trigger telegraphed attack if in range & token available
+        const canAttack =
+          dist <= def.attackRange &&
+          e.cooldownTimer <= 0 &&
+          (e.isBoss || activeAttackTokens < MAX_ATTACK_TOKENS);
+
+        if (canAttack) {
+          e.state = 'windup';
+          e.stateTimer = def.windupSec;
+          e.telegraphX = e.policy === 'boss_slime' ? this.player.x : e.x + nx * Math.min(dist, 2.2);
+          e.telegraphY = e.policy === 'boss_slime' ? this.player.y : e.y + ny * Math.min(dist, 2.2);
+          e.telegraphRadius =
+            e.policy === 'boss_slime' ? 2.8 : e.policy === 'boss_worm' ? 2.1 : e.isBoss ? 2.2 : 1.15;
+          activeAttackTokens++;
+          continue;
+        }
+
+        // Distinct movement policies per archetype
+        let targetVx = nx * e.speed;
+        let targetVy = ny * e.speed;
+
+        if (e.policy === 'kiter' || e.policy === 'boss_mage') {
+          const desiredDist = e.isBoss ? 6.5 : 5.2;
+          if (dist < desiredDist - 1.0) {
+            targetVx = -nx * e.speed * 0.9;
+            targetVy = -ny * e.speed * 0.9;
+          } else {
+            // Orbit strafe
+            targetVx = -ny * e.speed * 0.85;
+            targetVy = nx * e.speed * 0.85;
+          }
+        } else if (e.policy === 'boss_worm') {
+          e.orbitAngle += dt * 1.4;
+          targetVx = (nx * 0.75 + Math.cos(e.orbitAngle) * 0.45) * e.speed;
+          targetVy = (ny * 0.75 + Math.sin(e.orbitAngle) * 0.45) * e.speed;
+        }
+
+        e.vx += (targetVx - e.vx) * 0.25;
+        e.vy += (targetVy - e.vy) * 0.25;
+
+        const mx = e.x + e.vx * dt;
+        const my = e.y + e.vy * dt;
+        if (e.policy === 'boss_worm') {
+          e.x = mx;
+          e.y = my;
+        } else {
+          if (this.canEntityOccupy(mx, e.y, e.radius * 0.65)) e.x = mx;
+          if (this.canEntityOccupy(e.x, my, e.radius * 0.65)) e.y = my;
+        }
+
+        // Contact damage if colliding closely
+        if (dist <= e.radius + PLAYER_RADIUS + 0.12 && this.player.invulnTimer <= 0) {
+          this.applyDamageToPlayer(Math.round(e.damage * 0.75), false, e.isBoss);
+        }
+      } else {
+        e.state = 'idle';
+        e.vx *= 0.8;
+        e.vy *= 0.8;
+      }
+    }
+  }
+
+  private executeEnemyAttack(e: EnemyInstance, def: EnemyDef, nx: number, ny: number): void {
+    if (e.policy === 'kiter') {
+      e.stateTimer = 0.15;
+      this.spawnProjectile(false, e.x, e.y, nx * 8.5, ny * 8.5, e.damage, 0.26, def.primaryHex);
+    } else if (e.policy === 'boss_mage') {
+      e.stateTimer = 0.2;
+      const baseAngle = Math.atan2(ny, nx);
+      for (const offset of [-0.36, 0, 0.36]) {
+        const a = baseAngle + offset;
+        this.spawnProjectile(
+          false,
+          e.x,
+          e.y,
+          Math.cos(a) * 9.0,
+          Math.sin(a) * 9.0,
+          e.damage,
+          0.32,
+          '#c084fc',
+        );
+      }
+    } else if (e.policy === 'boss_slime') {
+      // Leap slam onto telegraph target with AoE shockwave
+      e.x = e.telegraphX;
+      e.y = e.telegraphY;
+      e.vx = 0;
+      e.vy = 0;
+      e.stateTimer = 0.22;
+      this.renderer.spawnParticles(e.x, 0.3, e.y, '#4ade80', 18, 4.2);
+      this.renderer.addCameraTrauma(0.36);
+      const d = Math.hypot(this.player.x - e.x, this.player.y - e.y);
+      if (d <= e.telegraphRadius) {
+        this.applyDamageToPlayer(e.damage, false, true);
+      }
+    } else if (e.policy === 'boss_worm' || e.policy === 'charger') {
+      const burst = e.isBoss ? 11.5 : 8.5;
+      e.vx = nx * burst;
+      e.vy = ny * burst;
+      e.stateTimer = e.isBoss ? 0.45 : 0.28;
+    } else {
+      // Leaper hop lunge
+      e.vx = nx * 7.8;
+      e.vy = ny * 7.8;
+      e.stateTimer = 0.24;
+    }
+  }
+
+  private spawnProjectile(
+    fromPlayer: boolean,
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    damage: number,
+    radius: number,
+    colorHex: string,
+  ): void {
+    this.projectiles.push({
+      uid: this.nextProjectileUid++,
+      fromPlayer,
+      x,
+      y,
+      vx,
+      vy,
+      damage,
+      radius,
+      life: 1.8,
+      colorHex,
+    });
+  }
+
+  private stepProjectiles(dt: number): void {
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const p = this.projectiles[i];
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      if (p.life <= 0) {
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+
+      // Wall impact
+      if (getWallId(this.getTile(Math.floor(p.x), Math.floor(p.y))) !== WallId.None) {
+        this.renderer.spawnParticles(p.x, 0.45, p.y, p.colorHex, 6, 2.0);
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+
+      if (p.fromPlayer) {
+        let hit = false;
+        for (const e of this.enemies) {
+          if (e.state === 'dying') continue;
+          if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
+            this.damageEnemy(e, p.damage, false, p.vx, p.vy);
+            hit = true;
+            break;
+          }
+        }
+        if (hit) this.projectiles.splice(i, 1);
+      } else {
+        if (Math.hypot(this.player.x - p.x, this.player.y - p.y) <= PLAYER_RADIUS + p.radius) {
+          this.applyDamageToPlayer(p.damage, Boolean(p.armorIgnoring), true);
+          this.projectiles.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  private applyDamageToPlayer(rawDamage: number, armorIgnoring: boolean, isBossSource: boolean): void {
+    if (this.player.invulnTimer > 0 && !armorIgnoring) return;
+    const stats = computePlayerStats(this.player);
+    const res = computeIncomingDamage({
+      rawDamage,
+      armor: stats.armor,
+      isBlocking: this.player.blocking,
+      shieldBlockReduction: stats.blockReduction,
+      bossDamageReduction: isBossSource ? 0 : 0,
+      armorIgnoring,
+    });
+
+    this.player.hp = Math.max(0, this.player.hp - res.finalDamage);
+    this.player.invulnTimer = 0.55;
+
+    if (res.blocked) {
+      // Exact Section 5.2 rule: Shield durability consumed ONLY on actual block
+      const shieldSlot = getActiveLoadout(this.player).offhand;
+      consumeSlotDurability(shieldSlot, 1);
+      this.grantSkillXp('vitality', 2);
+      this.audio.playShieldBlock();
+      this.renderer.spawnParticles(this.player.x, 0.65, this.player.y, '#7dd3fc', 10, 2.8);
+      this.showToast(`360° ガード成功! (被ダメ ${res.finalDamage})`);
+    } else {
+      // Armor durability wear on hit
+      const loadout = getActiveLoadout(this.player);
+      consumeSlotDurability(loadout.helmet, 1);
+      consumeSlotDurability(loadout.chest, 1);
+      consumeSlotDurability(loadout.legs, 1);
+      this.grantSkillXp('vitality', 1);
+      this.audio.playPlayerHurt();
+      this.renderer.spawnParticles(this.player.x, 0.55, this.player.y, '#ef4444', 10, 2.6);
+      this.renderer.addCameraTrauma(0.32);
+    }
+
+    if (this.player.hp <= 0) {
+      this.setPhase('gameover');
+    } else {
+      this.emitHud(true);
+    }
+  }
+
+  private damageEnemy(
+    e: EnemyInstance,
+    rawDmg: number,
+    isCrit: boolean,
+    dirX: number,
+    dirY: number,
+  ): void {
+    const mitigation = computeIncomingDamage({ rawDamage: rawDmg, armor: e.armor });
+    e.hp = Math.max(0, e.hp - mitigation.finalDamage);
+    e.hitFlashTimer = 0.14;
+    const len = Math.max(0.01, Math.hypot(dirX, dirY));
+    const kb = e.isBoss ? 1.2 : 3.4;
+    e.vx += (dirX / len) * kb;
+    e.vy += (dirY / len) * kb;
+
+    this.audio.playEnemyHit(isCrit, e.x - this.player.x);
+    this.renderer.spawnParticles(
+      e.x,
+      0.55,
+      e.y,
+      isCrit ? '#fef08a' : '#f87171',
+      isCrit ? 14 : 8,
+      3.2,
+    );
+    this.renderer.addCameraTrauma(isCrit ? 0.25 : 0.12);
+
+    if (e.hp <= 0 && e.state !== 'dying') {
+      e.state = 'dying';
+      e.dyingTimer = 0.35;
+      this.player.enemiesDefeated += 1;
+      this.hitstopSec = e.isBoss ? 0.065 : 0.025;
+
+      const def = getEnemyDef(e.defId);
+      if (def) {
+        if (def.isBoss) {
+          this.defeatedBossIds.add(def.id);
+          this.audio.playCoreAwaken();
+          this.showToast(`${def.name} を撃破! コアを回収しました!`);
+        }
+        const drops = rollEnemyDrops(def, Boolean(this.worldConfig.hardMode));
+        // Ancient Coin & Phase 3 ingredient drops
+        drops.push({
+          itemId: 'ancient_coin',
+          count: def.isBoss ? 120 : 8 + Math.floor(Math.random() * 14),
+        });
+        if (Math.random() < (def.isBoss ? 1.0 : 0.45)) {
+          drops.push({
+            itemId: def.id.includes('slime') ? 'slime_meat' : 'cave_berry',
+            count: def.isBoss ? 3 : 1,
+          });
+        }
+        this.grantSkillXp('vitality', def.isBoss ? 12 : 4);
+        for (const d of drops) {
+          const ang = Math.random() * Math.PI * 2;
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: d.itemId,
+            count: d.count,
+            x: e.x,
+            y: e.y,
+            vx: Math.cos(ang) * 1.8,
+            vy: Math.sin(ang) * 1.8,
+            age: 0,
+          });
+        }
+      }
+      this.emitHud(true);
+    }
+  }
+
+  private canEntityOccupy(wx: number, wy: number, r: number): boolean {
+    const corners: [number, number][] = [
+      [wx - r, wy - r],
+      [wx + r, wy - r],
+      [wx - r, wy + r],
+      [wx + r, wy + r],
+    ];
+    for (const [cx, cy] of corners) {
+      const tx = Math.floor(cx);
+      const ty = Math.floor(cy);
+      const cell = this.getTile(tx, ty);
+      if (!isTileWalkable(cell) || this.automation.isDoorBlocking(tx, ty)) return false;
+    }
+    return true;
+  }
+
+  public setTouchModeActive(active: boolean): void {
+    this.touchModeActive = active;
+  }
+
+  public setTouchMove(x: number, y: number): void {
+    this.input.setTouchMove(x, y);
+  }
+
+  public setTouchPrimary(down: boolean, aimX?: number, aimY?: number): void {
+    this.input.setTouchPrimary(down, aimX, aimY);
+  }
+
+  public triggerTouchSecondary(): void {
+    this.input.triggerTouchSecondary();
+  }
+
+  public setTouchBlock(down: boolean): void {
+    this.input.setTouchBlock(down);
+  }
+
+  public cycleLoadout(): void {
+    this.switchLoadout((this.player.activeLoadoutIndex + 1) % 3);
+  }
+
+  private findNearestInteractableTile(): {
+    tx: number;
+    ty: number;
+    kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm';
+  } | null {
+    const ptx = Math.floor(this.player.x);
+    const pty = Math.floor(this.player.y);
+    let best: {
+      tx: number;
+      ty: number;
+      kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm';
+      dist: number;
+    } | null = null;
+
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const tx = ptx + dx;
+        const ty = pty + dy;
+        const dist = Math.hypot(tx + 0.5 - this.player.x, ty + 0.5 - this.player.y);
+        if (dist > 2.45) continue;
+        const ovId = getOverlayId(this.getTile(tx, ty));
+        if (ovId === OverlayId.None) continue;
+
+        let kind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | null = null;
+        if (ovId === OverlayId.CorePedestal) kind = 'core';
+        else if (ovId === OverlayId.WoodenChest) kind = 'chest';
+        else if (ovId === OverlayId.CookingPot) kind = 'cooking';
+        else if (ovId === OverlayId.Lever) kind = 'lever';
+        else if (ovId === OverlayId.RobotArm) kind = 'arm';
+        else {
+          const ovDef = getOverlayDef(ovId);
+          if (ovDef?.isStation && ovDef.stationKind) kind = 'station';
+        }
+
+        if (kind && (!best || dist < best.dist)) {
+          best = { tx, ty, kind, dist };
+        }
+      }
+    }
+    return best ? { tx: best.tx, ty: best.ty, kind: best.kind } : null;
+  }
+
+  private handlePointerAimAndActions(_dt: number): void {
+    const edges = this.input.consumeEdges();
+
+    const heldSlot = this.player.hotbar[this.player.selectedHotbarIndex];
+    const heldItem = heldSlot ? getItemDef(heldSlot.itemId) : undefined;
+
+    // 1. Direct canvas short tap (Stardew / Core Keeper Touch style)
+    if (edges.worldTouchTap) {
+      const tapPt = this.renderer.screenToWorldTile(edges.worldTouchTap.x, edges.worldTouchTap.y);
+      const tapDist = Math.hypot(tapPt.tx + 0.5 - this.player.x, tapPt.ty + 0.5 - this.player.y);
+      const tapInReach = tapDist <= MINING_CONFIG.baseMiningReachTiles;
+      const tapCell = this.getTile(tapPt.tx, tapPt.ty);
+      const tapOvId = getOverlayId(tapCell);
+      const tapOvDef = getOverlayDef(tapOvId);
+      const isTapInteractive =
+        tapOvId === OverlayId.CorePedestal ||
+        tapOvId === OverlayId.WoodenChest ||
+        tapOvId === OverlayId.CookingPot ||
+        tapOvId === OverlayId.Lever ||
+        tapOvId === OverlayId.RobotArm ||
+        Boolean(tapOvDef?.isStation && tapOvDef.stationKind);
+
+      if (tapInReach && isTapInteractive) {
+        this.performInteractOrPlaceAt(tapPt.tx, tapPt.ty);
+        return;
+      }
+
+      const isTapPlaceable =
+        heldItem &&
+        (heldItem.category === 'block' ||
+          heldItem.category === 'light' ||
+          heldItem.category === 'bridge' ||
+          heldItem.category === 'station' ||
+          heldItem.category === 'chest' ||
+          heldItem.category === 'automation');
+      const isTapEmptyTile = getWallId(tapCell) === WallId.None && tapOvId === OverlayId.None;
+
+      if (tapInReach && isTapPlaceable && isTapEmptyTile) {
+        this.performInteractOrPlaceAt(tapPt.tx, tapPt.ty);
+        return;
+      }
+
+      if (this.actionCooldownSec <= 0) {
+        const attacked = this.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
+        if (!attacked && tapInReach) {
+          this.performMiningAt(tapPt.tx, tapPt.ty);
+        }
+      }
+      return;
+    }
+
+    // 2. Resolve active aim point: Direct canvas touch-hold -> Touch Smart Auto-Aim (facing or aim-stick) -> Mouse -> Smart Auto-Aim
+    let wx: number;
+    let wz: number;
+    let tx: number;
+    let ty: number;
+
+    const isMineableTarget = (mx: number, my: number): boolean => {
+      const wId = getWallId(this.getTile(mx, my));
+      if (wId === WallId.None) return false;
+      if (wId === WallId.Obsidian) return false;
+      if (wId === WallId.GreatBarrier && !this.greatBarrierUnlocked) return false;
+      return true;
+    };
+
+    const resolveSmartAim = (fx: number, fy: number) => {
+      const isWeapon = heldItem?.category === 'weapon';
+      return selectSmartMobileTarget({
+        playerX: this.player.x,
+        playerY: this.player.y,
+        facingX: fx,
+        facingY: fy,
+        aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
+        miningReach: MINING_CONFIG.baseMiningReachTiles,
+        preferCombat: isWeapon,
+        enemies: this.enemies
+          .filter((e) => e.state !== 'dying')
+          .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
+        isMineableWallAt: isMineableTarget,
+      });
+    };
+
+    if (this.input.touchAimActive) {
+      this.player.facingX = this.input.touchAimX;
+      this.player.facingY = this.input.touchAimY;
+      const smart = resolveSmartAim(this.input.touchAimX, this.input.touchAimY);
+      wx = smart.wx;
+      wz = smart.wz;
+      tx = smart.tx;
+      ty = smart.ty;
+    } else if (this.input.worldTouchHolding && this.input.worldTouchActive) {
+      const holdPt = this.renderer.screenToWorldTile(this.input.worldTouchX, this.input.worldTouchY);
+      wx = holdPt.wx;
+      wz = holdPt.wz;
+      tx = holdPt.tx;
+      ty = holdPt.ty;
+    } else if (!this.touchModeActive && this.input.pointerInside) {
+      const worldPt = this.renderer.screenToWorldTile(this.input.pointerX, this.input.pointerY);
+      wx = worldPt.wx;
+      wz = worldPt.wz;
+      tx = worldPt.tx;
+      ty = worldPt.ty;
+    } else {
+      const smart = resolveSmartAim(this.player.facingX, this.player.facingY);
+      wx = smart.wx;
+      wz = smart.wz;
+      tx = smart.tx;
+      ty = smart.ty;
+    }
+
+    this.hoveredTile = { x: tx, y: ty };
+    const dist = Math.hypot(tx + 0.5 - this.player.x, ty + 0.5 - this.player.y);
+    const inReach = dist <= MINING_CONFIG.baseMiningReachTiles;
+    const cell = this.getTile(tx, ty);
+    const hasWall = getWallId(cell) !== WallId.None;
+
+    this.renderer.updateHoverCursor(tx, ty, inReach, hasWall);
+
+    // 3. Primary action: Left-click / hold, Touch Primary button, or Direct canvas hold
+    const wantsPrimary =
+      this.input.leftDown ||
+      edges.left ||
+      this.input.touchPrimaryDown ||
+      edges.touchPrimary ||
+      this.input.worldTouchHolding;
+
+    if (wantsPrimary && this.actionCooldownSec <= 0) {
+      const attacked = this.tryPerformCombatAttack(wx, wz);
+      if (!attacked && inReach) {
+        this.performMiningAt(tx, ty);
+      }
+    }
+
+    // 4. Secondary action: Right-click / E key or Mobile Secondary button
+    if (edges.touchSecondary) {
+      const isHeldPlaceable =
+        heldItem &&
+        (heldItem.category === 'block' ||
+          heldItem.category === 'light' ||
+          heldItem.category === 'bridge' ||
+          heldItem.category === 'station' ||
+          heldItem.category === 'chest' ||
+          heldItem.category === 'automation');
+      const placeTx = Math.floor(this.player.x + this.player.facingX * 1.15);
+      const placeTy = Math.floor(this.player.y + this.player.facingY * 1.15);
+
+      const isOpenPlacementTile = (cx: number, cy: number): boolean => {
+        const c = this.getTile(cx, cy);
+        if (getWallId(c) !== WallId.None || getOverlayId(c) !== OverlayId.None) return false;
+        const g = getGroundId(c);
+        if (heldItem?.category === 'bridge' || heldItem?.placeOverlayId === OverlayId.FishTrap) {
+          return g !== GroundId.Void;
+        }
+        return g !== GroundId.Void && g !== GroundId.Water && g !== GroundId.Lava;
+      };
+
+      if (isHeldPlaceable) {
+        if (isOpenPlacementTile(placeTx, placeTy)) {
+          this.performInteractOrPlaceAt(placeTx, placeTy);
+        } else {
+          // Find nearest open floor tile around the player (favoring front direction) so chests/stations always place cleanly
+          const ptx = Math.floor(this.player.x);
+          const pty = Math.floor(this.player.y);
+          const candidates = [
+            { tx: ptx + 1, ty: pty },
+            { tx: ptx - 1, ty: pty },
+            { tx: ptx, ty: pty + 1 },
+            { tx: ptx, ty: pty - 1 },
+            { tx: ptx + 1, ty: pty + 1 },
+            { tx: ptx - 1, ty: pty + 1 },
+            { tx: ptx + 1, ty: pty - 1 },
+            { tx: ptx - 1, ty: pty - 1 },
+          ];
+          let bestSpot: { tx: number; ty: number; score: number } | null = null;
+          for (const cand of candidates) {
+            if (!isOpenPlacementTile(cand.tx, cand.ty)) continue;
+            const dx = cand.tx + 0.5 - this.player.x;
+            const dy = cand.ty + 0.5 - this.player.y;
+            const d = Math.hypot(dx, dy);
+            const dot = (dx * this.player.facingX + dy * this.player.facingY) / Math.max(0.01, d);
+            const score = d - dot * 0.6;
+            if (!bestSpot || score < bestSpot.score) {
+              bestSpot = { tx: cand.tx, ty: cand.ty, score };
+            }
+          }
+          if (bestSpot) {
+            this.performInteractOrPlaceAt(bestSpot.tx, bestSpot.ty);
+          } else {
+            this.performInteractOrPlaceAt(placeTx, placeTy);
+          }
+        }
+      } else {
+        const nearby = this.findNearestInteractableTile();
+        if (nearby) {
+          this.performInteractOrPlaceAt(nearby.tx, nearby.ty);
+        } else {
+          this.performInteractOrPlaceAt(placeTx, placeTy);
+        }
+      }
+    } else if (edges.right && inReach) {
+      this.performInteractOrPlaceAt(tx, ty);
+    }
+  }
+
+  private tryPerformCombatAttack(aimX: number, aimZ: number): boolean {
+    const slot = this.player.hotbar[this.player.selectedHotbarIndex];
+    const item = slot ? getItemDef(slot.itemId) : undefined;
+    const isWeapon = item?.category === 'weapon';
+
+    const dx = aimX - this.player.x;
+    const dy = aimZ - this.player.y;
+    const len = Math.max(0.01, Math.hypot(dx, dy));
+    const nx = dx / len;
+    const ny = dy / len;
+
+    // Ranged weapon (Arcane Staff) fires projectile even without melee enemy in range
+    if (isWeapon && item?.isRanged) {
+      const cooldownSec = (item.attackCooldownMs ?? 380) / 1000;
+      this.actionCooldownSec = cooldownSec;
+      this.player.facingX = nx;
+      this.player.facingY = ny;
+      this.player.swingDuration = cooldownSec * 0.75;
+      this.player.swingTimer = this.player.swingDuration;
+
+      const stats = computePlayerStats(this.player);
+      const roll = computeOutgoingDamage({
+        baseDamage: stats.weaponDamage,
+        critChance: stats.critChance,
+        reinforced: Boolean(slot?.reinforced),
+      });
+      this.spawnProjectile(
+        true,
+        this.player.x + nx * 0.5,
+        this.player.y + ny * 0.5,
+        nx * 13.5,
+        ny * 13.5,
+        roll.damage,
+        0.26,
+        item.accentHex,
+      );
+      consumeSlotDurability(slot, 1);
+      this.grantSkillXp('magic', 2);
+      this.audio.playSwordSwing(nx);
+      return true;
+    }
+
+    // Check melee cone for enemies
+    const reach = item?.attackRange ?? 2.15;
+    const targets: EnemyInstance[] = [];
+    for (const e of this.enemies) {
+      if (e.state === 'dying') continue;
+      const ex = e.x - this.player.x;
+      const ey = e.y - this.player.y;
+      const d = Math.hypot(ex, ey);
+      if (d <= reach + e.radius) {
+        const dot = (ex * nx + ey * ny) / Math.max(0.01, d);
+        if (dot >= 0.15 || d < 1.3) {
+          targets.push(e);
+        }
+      }
+    }
+
+    if (targets.length === 0 && !isWeapon) return false;
+
+    const cooldownSec = (item?.attackCooldownMs ?? 320) / 1000;
+    this.actionCooldownSec = cooldownSec;
+    this.player.facingX = nx;
+    this.player.facingY = ny;
+    this.player.swingDuration = cooldownSec * 0.8;
+    this.player.swingTimer = this.player.swingDuration;
+
+    const yaw = Math.atan2(nx, ny);
+    this.renderer.spawnSlashArc(
+      this.player.x + nx * 0.55,
+      this.player.y + ny * 0.55,
+      yaw,
+      item?.accentHex ?? '#f59e0b',
+    );
+    this.audio.playSwordSwing(nx);
+
+    if (targets.length > 0) {
+      const stats = computePlayerStats(this.player);
+      for (const e of targets) {
+        const roll = computeOutgoingDamage({
+          baseDamage: stats.weaponDamage,
+          critChance: stats.critChance,
+          reinforced: Boolean(slot?.reinforced),
+        });
+        this.damageEnemy(e, roll.damage, roll.isCrit, e.x - this.player.x, e.y - this.player.y);
+      }
+      consumeSlotDurability(slot, 1);
+      this.grantSkillXp('melee', 2 * targets.length);
+    }
+    return true;
+  }
+
+  private performMiningAt(tx: number, ty: number): void {
+    const slot = this.player.hotbar[this.player.selectedHotbarIndex];
+    const item = slot ? getItemDef(slot.itemId) : undefined;
+    const isTool = item?.category === 'tool' && typeof item.miningDamage === 'number';
+    const isBroken = slot?.durability !== undefined && slot.durability <= 0;
+    const isBareHand = !isTool || isBroken;
+
+    const dx = tx + 0.5 - this.player.x;
+    const dy = ty + 0.5 - this.player.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 0.05) {
+      this.player.facingX = dx / len;
+      this.player.facingY = dy / len;
+    }
+
+    const cooldownSec = (item?.attackCooldownMs ?? 280) / 1000;
+    this.actionCooldownSec = cooldownSec;
+    this.player.swingDuration = cooldownSec * 0.85;
+    this.player.swingTimer = this.player.swingDuration;
+
+    const stats = computePlayerStats(this.player);
+    const reinforceMult = slot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+    const miningDmg = computeMiningDamage({
+      toolDamage: Math.round((item?.miningDamage ?? 0) * reinforceMult),
+      flatBonus: stats.miningFlatBonus,
+      miningLevel: this.player.miningLevel,
+      percentBonuses: [stats.miningPercentBonus],
+      isBareHand,
+    });
+
+    const cell = this.getTile(tx, ty);
+    const wallDef = getWallDef(getWallId(cell));
+    const prevOvId = getOverlayId(cell);
+
+    // Kinetic Dynamo strike emits 1.0s pulse instead of breaking immediately when hit with weapon
+    if (prevOvId === OverlayId.KineticDynamo && item?.category === 'weapon') {
+      if (this.automation.triggerKineticDynamo(tx, ty)) {
+        this.audio.playCraftChime();
+        this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 10, 2.6);
+        this.showToast('キネティック・ダイナモ起動! (1.0秒パルス · 強度15)');
+        return;
+      }
+    }
+
+    const result = applyMiningHit(
+      tx,
+      ty,
+      cell,
+      this.wallDamage,
+      miningDmg,
+      isBareHand,
+      this.simTimeSec,
+      this.greatBarrierUnlocked,
+    );
+
+    if (!result.hit) return;
+
+    this.setTile(tx, ty, result.newCell);
+
+    if (result.resisted) {
+      this.audio.playMineHit(result.soundPitch, true, dx);
+      this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#94a3b8', 4, 2.2);
+      const ovDef = getOverlayDef(prevOvId);
+      if (ovDef?.isBoulder) {
+        this.showToast('巨大鉱石塊はツルハシで破壊できません (自動ドリルを設置し通電してください)');
+      } else {
+        this.showToast(`採掘耐性が高く歯が立ちません (必要採掘力 > ${wallDef?.miningResistance ?? 0})`);
+      }
+      return;
+    }
+
+    if (!isBareHand) consumeSlotDurability(slot, 1);
+
+    if (result.xpGained > 0) {
+      this.grantSkillXp('mining', result.xpGained);
+    }
+    if (result.destroyed && prevOvId === OverlayId.GlowMushroom) {
+      this.grantSkillXp('farming', 2);
+    }
+
+    const chipHex = wallDef?.baseHex ?? '#d97706';
+    if (result.destroyed) {
+      // Remove Phase 4 automation device or auto-furnace registration
+      if (overlayToDeviceKind(prevOvId)) {
+        this.automation.removeDevice(tx, ty);
+      } else if (prevOvId === OverlayId.Furnace) {
+        this.automation.unregisterFurnace(tx, ty);
+      }
+
+      // If breaking a placed Wooden Chest, spill its stored contents safely!
+      if (prevOvId === OverlayId.WoodenChest) {
+        const chestId = `chest_${tx}_${ty}`;
+        const chest = this.chests.get(chestId);
+        if (chest) {
+          for (const cSlot of chest.slots) {
+            if (cSlot) {
+              this.droppedItems.push({
+                id: this.nextDropId++,
+                itemId: cSlot.itemId,
+                count: cSlot.count,
+                x: tx + 0.5,
+                y: ty + 0.5,
+                vx: (Math.random() - 0.5) * 2.0,
+                vy: (Math.random() - 0.5) * 2.0,
+                age: 0,
+              });
+            }
+          }
+          this.chests.delete(chestId);
+        }
+      }
+
+      this.player.tilesMined += 1;
+      this.audio.playWallBreak(result.soundPitch, dx);
+      this.renderer.spawnParticles(tx + 0.5, 0.45, ty + 0.5, chipHex, 16, 3.6);
+      this.renderer.addCameraTrauma(0.32);
+      this.hitstopSec = 0.032;
+
+      for (const drop of result.drops) {
+        const ang = Math.random() * Math.PI * 2;
+        this.droppedItems.push({
+          id: this.nextDropId++,
+          itemId: drop.itemId,
+          count: drop.count,
+          x: tx + 0.5,
+          y: ty + 0.5,
+          vx: Math.cos(ang) * 1.4,
+          vy: Math.sin(ang) * 1.4,
+          age: 0,
+        });
+      }
+      this.renderMinimap();
+      this.emitHud(true);
+    } else {
+      this.audio.playMineHit(result.soundPitch, false, dx);
+      this.renderer.spawnParticles(tx + 0.5, 0.5, ty + 0.5, chipHex, 6, 2.4);
+      this.renderer.addCameraTrauma(0.11);
+      this.emitHud(true);
+    }
+  }
+
+  private performInteractOrPlaceAt(tx: number, ty: number): void {
+    const cell = this.getTile(tx, ty);
+    const ovId = getOverlayId(cell);
+    const ovDef = getOverlayDef(ovId);
+
+    // 1. Interact with Core Pedestal
+    if (ovId === OverlayId.CorePedestal) {
+      this.setActiveModal('core');
+      return;
+    }
+
+    // 2. Interact with placed Chest
+    if (ovId === OverlayId.WoodenChest) {
+      const chestId = `chest_${tx}_${ty}`;
+      if (!this.chests.has(chestId)) {
+        this.chests.set(chestId, createChestEntity(tx, ty));
+      }
+      this.openChest(chestId);
+      return;
+    }
+
+    // 2.5 Interact with Cooking Pot (Phase 3)
+    if (ovId === OverlayId.CookingPot) {
+      this.setActiveModal('cooking');
+      return;
+    }
+
+    // 2.6 Interact with Phase 4 Automation devices (Lever toggle / Kinetic Dynamo pulse / Robot Arm filter)
+    if (ovId === OverlayId.Lever) {
+      const isOn = this.automation.toggleLever(tx, ty);
+      if (isOn !== null) {
+        this.audio.playPlaceBlock(false, tx + 0.5 - this.player.x);
+        this.renderer.lighting.markDirty();
+        this.showToast(`レバー: ${isOn ? 'ON (信号強度 11)' : 'OFF'}`);
+        this.emitHud(true);
+        return;
+      }
+    }
+    if (ovId === OverlayId.KineticDynamo) {
+      if (this.automation.triggerKineticDynamo(tx, ty)) {
+        this.audio.playCraftChime();
+        this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 10, 2.6);
+        this.showToast('キネティック・ダイナモ起動! (1.0秒パルス · 強度15)');
+        this.emitHud(true);
+        return;
+      }
+    }
+    if (ovId === OverlayId.RobotArm) {
+      this.setActiveModal('automation');
+      return;
+    }
+
+    // 3. Interact with placed Station (Workbench Tier 1..8, Furnace, Reinforce Bench)
+    if (ovDef?.isStation && ovDef.stationKind && ovDef.stationKind !== 'cooking') {
+      this.openStationCrafting(ovDef.stationKind, ovDef.workbenchTier ?? 0, { x: tx, y: ty });
+      return;
+    }
+
+    // 4. Otherwise place or consume held hotbar item
+    const slot = this.player.hotbar[this.player.selectedHotbarIndex];
+    if (!slot) return;
+    const item = getItemDef(slot.itemId);
+    if (!item) return;
+
+    const isPlayerOnTile =
+      Math.floor(this.player.x - PLAYER_RADIUS) <= tx &&
+      Math.floor(this.player.x + PLAYER_RADIUS) >= tx &&
+      Math.floor(this.player.y - PLAYER_RADIUS) <= ty &&
+      Math.floor(this.player.y + PLAYER_RADIUS) >= ty;
+
+    const res = tryPlaceItemAt(cell, item.id, isPlayerOnTile);
+    if (res.placed) {
+      this.setTile(tx, ty, res.newCell);
+      if (res.kind === 'chest') {
+        const chest = createChestEntity(tx, ty);
+        this.chests.set(chest.id, chest);
+      } else if (res.kind === 'station' && item.placeOverlayId === OverlayId.Furnace) {
+        this.automation.registerFurnace(tx, ty);
+      } else if (res.kind === 'automation' && item.placeOverlayId) {
+        const devKind = overlayToDeviceKind(item.placeOverlayId);
+        if (devKind) {
+          this.automation.addDevice(tx, ty, devKind, this.placementDir);
+        }
+      }
+      this.consumeSelectedHotbar(1);
+      this.player.blocksPlaced += 1;
+      const dx = tx + 0.5 - this.player.x;
+      this.audio.playPlaceBlock(item.category === 'light' || item.id === 'electric_lamp', dx);
+      this.renderer.spawnParticles(tx + 0.5, 0.28, ty + 0.5, item.accentHex, 8, 1.8);
+      this.renderMinimap();
+      this.emitHud(true);
+      return;
+    }
+
+    // Consume food / cooked meal / healing potion / permanent HP fruit if holding consumable
+    if (
+      slot.cookedData ||
+      item.permanentMaxHpOnce ||
+      (item.hpRestore && this.player.hp < this.player.maxHp) ||
+      (item.hungerRestore && this.player.hunger < this.player.maxHunger)
+    ) {
+      this.consumeItemSlot({ container: 'hotbar', index: this.player.selectedHotbarIndex }, item);
+    } else if (res.reason) {
+      this.showToast(res.reason);
+    }
+  }
+
+  private collectVisibleLights(focusX: number, focusY: number): void {
+    this.lightsCache.length = 0;
+
+    const holdingTorch =
+      this.player.hotbar[this.player.selectedHotbarIndex]?.itemId === 'torch';
+    this.lightsCache.push({
+      x: this.player.x,
+      y: this.player.y,
+      radius: holdingTorch ? 11.2 : 8.4,
+      intensity: holdingTorch ? 1.28 : 1.05,
+      color: holdingTorch ? [1.0, 0.78, 0.44] : [0.98, 0.86, 0.66],
+    });
+
+    // Only rescan the 41x41 tile neighborhood when the focus tile or world cells change
+    const ftx = Math.floor(focusX);
+    const fty = Math.floor(focusY);
+    if (
+      this.staticLightsDirty ||
+      ftx !== this.lastLightScanTileX ||
+      fty !== this.lastLightScanTileY
+    ) {
+      this.staticLightsCache.length = 0;
+      const scanR = 20;
+      const minX = ftx - scanR;
+      const maxX = ftx + scanR;
+      const minY = fty - scanR;
+      const maxY = fty + scanR;
+
+      for (let ty = minY; ty <= maxY; ty++) {
+        for (let tx = minX; tx <= maxX; tx++) {
+          const cell = this.getTile(tx, ty);
+          const ovId = getOverlayId(cell);
+          if (ovId !== OverlayId.None) {
+            const ovDef = getOverlayDef(ovId);
+            if (ovDef && ovDef.lightEmission > 0) {
+              this.staticLightsCache.push({
+                tx,
+                ty,
+                ovId,
+                radius: ovDef.lightEmission,
+                intensity: ovId === OverlayId.CorePedestal ? 1.45 : ovDef.isOre ? 0.42 : 1.15,
+                color: ovDef.lightColor,
+              });
+            }
+          }
+          const gId = getGroundId(cell);
+          if (gId === GroundId.Lava) {
+            const gDef = getGroundDef(gId);
+            if (gDef.lightEmission && gDef.lightColor) {
+              this.staticLightsCache.push({
+                tx,
+                ty,
+                ovId: OverlayId.None,
+                radius: gDef.lightEmission,
+                intensity: 0.9,
+                color: gDef.lightColor,
+              });
+            }
+          }
+        }
+      }
+      this.lastLightScanTileX = ftx;
+      this.lastLightScanTileY = fty;
+      this.staticLightsDirty = false;
+    }
+
+    for (const s of this.staticLightsCache) {
+      const flicker =
+        s.ovId === OverlayId.Torch ||
+        s.ovId === OverlayId.Furnace ||
+        s.ovId === OverlayId.CookingPot
+          ? 0.94 + Math.sin(this.elapsedRealSec * 9.5 + s.tx * 2.1 + s.ty * 3.7) * 0.06
+          : s.ovId === OverlayId.CorePedestal
+            ? 0.96 + Math.sin(this.elapsedRealSec * 2.6) * 0.08
+            : 1.0;
+      this.lightsCache.push({
+        x: s.tx + 0.5,
+        y: s.ty + 0.5,
+        radius: s.radius * flicker,
+        intensity: s.intensity,
+        color: s.color,
+      });
+    }
+
+    // Phase 4 dynamic electric lamp lights (dimming smoothly on weak signal 1..5)
+    for (const dev of this.automation.devices.values()) {
+      if (dev.kind !== 'electric_lamp' || dev.power <= 0) continue;
+      if (Math.abs(dev.tx - focusX) > 22 || Math.abs(dev.ty - focusY) > 22) continue;
+      const factor = getLampLightFactor(dev.power);
+      this.lightsCache.push({
+        x: dev.tx + 0.5,
+        y: dev.ty + 0.5,
+        radius: 10.5 * (0.45 + 0.55 * factor),
+        intensity: 1.38 * factor,
+        color: [1.0, 0.94, 0.68],
+      });
+    }
+  }
+
+  private renderMinimap(): void {
+    const canvas = this.minimapCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const size = canvas.width;
+    const half = Math.floor(size / 2);
+    const scale = 2;
+    const tilesHalf = Math.floor(half / scale);
+    const ptx = Math.floor(this.player.x);
+    const pty = Math.floor(this.player.y);
+
+    ctx.fillStyle = '#090b10';
+    ctx.fillRect(0, 0, size, size);
+
+    for (let dy = -tilesHalf; dy < tilesHalf; dy++) {
+      for (let dx = -tilesHalf; dx < tilesHalf; dx++) {
+        const tx = ptx + dx;
+        const ty = pty + dy;
+        const cell = this.getTile(tx, ty);
+        if (!isCellExplored(cell)) continue;
+
+        const wallId = getWallId(cell);
+        const groundId = getGroundId(cell);
+        const ovId = getOverlayId(cell);
+
+        let col = '#2a241e';
+        if (ovId === OverlayId.CorePedestal) col = '#38bdf8';
+        else if (ovId === OverlayId.Torch) col = '#fbbf24';
+        else if (ovId === OverlayId.WoodenChest) col = '#d97706';
+        else if (ovId === OverlayId.CookingPot) col = '#fb923c';
+        else if (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar) col = '#34d399';
+        else if (ovId === OverlayId.WoodBridge) col = '#a17244';
+        else if (wallId !== WallId.None) {
+          const w = getWallDef(wallId);
+          col = w ? w.baseHex : '#6b7280';
+        } else {
+          const g = getGroundDef(groundId);
+          col = g.accentHex;
+        }
+
+        ctx.fillStyle = col;
+        ctx.fillRect((dx + tilesHalf) * scale, (dy + tilesHalf) * scale, scale, scale);
+      }
+    }
+
+    // Active enemies on minimap
+    for (const e of this.enemies) {
+      if (e.state === 'dying') continue;
+      const ex = (Math.floor(e.x) - ptx + tilesHalf) * scale;
+      const ey = (Math.floor(e.y) - pty + tilesHalf) * scale;
+      if (ex >= 0 && ex < size && ey >= 0 && ey < size) {
+        ctx.fillStyle = e.isBoss ? '#f43f5e' : '#fb7185';
+        const s = e.isBoss ? 5 : 3;
+        ctx.fillRect(ex - 1, ey - 1, s, s);
+      }
+    }
+
+    const coreDx = (0 - ptx + tilesHalf) * scale;
+    const coreDy = (0 - pty + tilesHalf) * scale;
+    if (coreDx >= 0 && coreDx < size && coreDy >= 0 && coreDy < size) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(coreDx - 1, coreDy - 1, 4, 4);
+    }
+
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(half - 2, half - 2, 4, 4);
+  }
+
+  private buildBossSummaries(): BossStatusSummary[] {
+    return ARC1_BOSSES.map((b) => {
+      const ax = b.spawnAnchor?.x ?? 0;
+      const ay = b.spawnAnchor?.y ?? 0;
+      const coreItemId = BOSS_CORE_BY_ID[b.id] ?? 'core_slime';
+      return {
+        id: b.id,
+        name: b.name,
+        biomeName: getBiomeDef(b.biomeId).name,
+        anchorX: ax,
+        anchorY: ay,
+        distance: Math.round(Math.hypot(ax - this.player.x, ay - this.player.y)),
+        defeated: this.defeatedBossIds.has(b.id),
+        coreItemId,
+        coreSocketed: this.socketedCoreIds.has(coreItemId),
+      };
+    });
+  }
+
+  private getActiveBossHud(): ActiveBossHud | null {
+    let nearest: EnemyInstance | null = null;
+    let bestDist = 28;
+    for (const e of this.enemies) {
+      if (!e.isBoss || e.state === 'dying') continue;
+      const d = Math.hypot(e.x - this.player.x, e.y - this.player.y);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = e;
+      }
+    }
+    if (!nearest) return null;
+    return {
+      name: nearest.name,
+      hp: Math.ceil(nearest.hp),
+      maxHp: Math.ceil(nearest.maxHp),
+    };
+  }
+
+  private emitHud(_force: boolean): void {
+    const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
+    const stats = computePlayerStats(this.player);
+    const held = this.player.hotbar[this.player.selectedHotbarIndex];
+    const heldDef = held ? getItemDef(held.itemId) : undefined;
+    const reinforceMult = held?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+    const miningPowerTotal = computeMiningDamage({
+      toolDamage: Math.round((heldDef?.miningDamage ?? 0) * reinforceMult),
+      flatBonus: stats.miningFlatBonus,
+      miningLevel: this.player.miningLevel,
+      percentBonuses: [stats.miningPercentBonus],
+      isBareHand: heldDef?.category !== 'tool',
+    });
+
+    let hoveredName: string | null = null;
+    let hoveredHp: { current: number; max: number } | null = null;
+    if (this.hoveredTile && this.phase === 'playing' && this.activeModal === 'none') {
+      const cell = this.getTile(this.hoveredTile.x, this.hoveredTile.y);
+      const wallId = getWallId(cell);
+      const ovId = getOverlayId(cell);
+      if (wallId !== WallId.None) {
+        const w = getWallDef(wallId);
+        const ov = getOverlayDef(ovId);
+        hoveredName = ov?.isOre ? `${w?.name ?? '壁'} (${ov.name})` : w?.name ?? null;
+        const dmg = this.wallDamage.get(tileDamageKey(this.hoveredTile.x, this.hoveredTile.y));
+        if (w) {
+          hoveredHp = { current: dmg ? dmg.currentHp : w.maxHp, max: w.maxHp };
+        }
+      } else if (ovId !== OverlayId.None) {
+        const ovDef = getOverlayDef(ovId);
+        const autoDev = this.automation.getDevice(this.hoveredTile.x, this.hoveredTile.y);
+        const boulder = this.automation.getBoulder(this.hoveredTile.x, this.hoveredTile.y);
+        if (boulder) {
+          hoveredName = `${ovDef?.name ?? '鉱石塊'} [残量: ${boulder.remaining}/${boulder.maxReserve}]`;
+        } else if (autoDev) {
+          const dirStr = ovDef?.directional ? ` ${DIR_LABELS[autoDev.dir]}` : '';
+          const pwrStr =
+            autoDev.kind === 'conveyor' || autoDev.kind === 'fish_trap'
+              ? ''
+              : ` · 電力:${autoDev.power}`;
+          hoveredName = `${ovDef?.name ?? autoDev.kind}${dirStr}${pwrStr}`;
+        } else {
+          hoveredName = ovDef?.name ?? null;
+        }
+      } else {
+        hoveredName = getGroundDef(getGroundId(cell)).name;
+      }
+    }
+
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const availableCounts = countAvailableMaterials(
+      this.player.hotbar,
+      this.player.inventory,
+      nearbyChests,
+    );
+    const clonedSkills = {} as PlayerState['skills'];
+    for (const key of Object.keys(this.player.skills) as SkillId[]) {
+      const sp = this.player.skills[key];
+      clonedSkills[key] = { ...sp, talents: { ...sp.talents } };
+    }
+
+    this.cb.onHudUpdate({
+      phase: this.phase,
+      activeModal: this.activeModal,
+      openChestId: this.openChestId,
+      craftStationKind: this.craftStationKind,
+      craftStationTier: this.craftStationTier,
+      craftStationCoords: this.craftStationCoords ? { ...this.craftStationCoords } : null,
+      nearbyChestCount: nearbyChests.length,
+      hp: Math.round(this.player.hp),
+      maxHp: Math.round(stats.maxHp),
+      armorTotal: stats.armor,
+      attackTotal: stats.weaponDamage,
+      miningPowerTotal,
+      blockReductionPct: Math.round(stats.blockReduction * 100),
+      blocking: this.player.blocking,
+      hunger: Math.round(this.player.hunger),
+      maxHunger: Math.round(this.player.maxHunger),
+      wellFedThreshold: stats.wellFedThreshold,
+      hungerDamagePct: stats.hungerDamagePct,
+      permanentMaxHpBonus: this.player.permanentMaxHpBonus,
+      ancientCoins: availableCounts.get('ancient_coin') ?? 0,
+      skills: clonedSkills,
+      activeFoodBuff: this.player.activeFoodBuff
+        ? { ...this.player.activeFoodBuff, buffs: { ...this.player.activeFoodBuff.buffs } }
+        : null,
+      cookingPot: {
+        ...this.cookingPot,
+        outputDish: this.cookingPot.outputDish ? { ...this.cookingPot.outputDish } : null,
+      },
+      cookingCodex: this.player.cookingCodex.map((c) => ({ ...c })),
+      miningLevel: this.player.miningLevel,
+      miningXp: this.player.miningXp,
+      miningXpNext: this.player.miningXpNext,
+      playerX: Math.floor(this.player.x),
+      playerY: Math.floor(this.player.y),
+      biomeId: biome.id,
+      biomeName: biome.name,
+      seed: this.worldConfig.seed,
+      hardMode: Boolean(this.worldConfig.hardMode),
+      selectedHotbarIndex: this.player.selectedHotbarIndex,
+      activeLoadoutIndex: this.player.activeLoadoutIndex,
+      loadouts: [
+        { ...this.player.loadouts[0] },
+        { ...this.player.loadouts[1] },
+        { ...this.player.loadouts[2] },
+      ],
+      hotbar: this.player.hotbar.map((s) => (s ? { ...s } : null)),
+      inventory: this.player.inventory.map((s) => (s ? { ...s } : null)),
+      chests: Array.from(this.chests.values()).map((c) => ({
+        ...c,
+        slots: c.slots.map((s) => (s ? { ...s } : null)),
+      })),
+      hoveredTileName: hoveredName,
+      hoveredTileHp: hoveredHp,
+      hoveredTileCoords: this.hoveredTile ? { ...this.hoveredTile } : null,
+      activeBoss: this.getActiveBossHud(),
+      bossSummaries: this.buildBossSummaries(),
+      socketedCores: Array.from(this.socketedCoreIds),
+      greatBarrierUnlocked: this.greatBarrierUnlocked,
+      tilesMined: this.player.tilesMined,
+      blocksPlaced: this.player.blocksPlaced,
+      enemiesDefeated: this.player.enemiesDefeated,
+      muted: this.audio.isMuted(),
+      lastSavedAt: this.lastSavedAt,
+      toastMessage: this.toastMessage,
+      nearbyInteractKind: this.findNearestInteractableTile()?.kind ?? null,
+      placementDir: this.placementDir,
+      automationSummary: this.automation.getHudSummary(),
+    });
+  }
+
+  private emitDebug(): void {
+    const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
+    this.cb.onDebugUpdate({
+      fps: Math.round(this.fpsSmooth),
+      frameMs: Number(this.frameMsSmooth.toFixed(1)),
+      drawCalls: this.renderer.getDrawCalls(),
+      loadedChunks: this.chunks.size,
+      playerX: Number(this.player.x.toFixed(1)),
+      playerY: Number(this.player.y.toFixed(1)),
+      biomeId: biome.id,
+      biomeName: biome.name,
+      storageUsedKb: this.storageUsedKb,
+      workerQueueMs: Number(this.lastWorkerMs.toFixed(1)),
+      timeScale: this.timeScale,
+      isSoftwareGl: this.renderer.isSoftwareGl,
+      activeEnemies: this.enemies.filter((e) => e.state !== 'dying').length,
+    });
+  }
+
+  public dispose(): void {
+    this.destroyed = true;
+    cancelAnimationFrame(this.frameHandle);
+    clearTimeout(this.frameHandle);
+    this.input.dispose();
+    this.audio.dispose();
+    this.renderer.dispose();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+  }
+}

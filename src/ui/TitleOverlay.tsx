@@ -1,0 +1,190 @@
+import React, { useRef, useState } from 'react';
+
+interface TitleOverlayProps {
+  seed: number;
+  hasExistingSave: boolean;
+  isTouchActive?: boolean;
+  onStart: (seed?: number) => void;
+  onNewWorld: (seed: number) => void;
+  onImportSave: (file: File) => void;
+}
+
+export const TitleOverlay: React.FC<TitleOverlayProps> = ({
+  seed,
+  hasExistingSave,
+  isTouchActive = false,
+  onStart,
+  onNewWorld,
+  onImportSave,
+}) => {
+  const [seedInput, setSeedInput] = useState(String(seed));
+  const [showNewWorld, setShowNewWorld] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handlePrimaryStart = () => {
+    if (hasExistingSave) {
+      onStart();
+    } else {
+      const parsed = parseInt(seedInput, 10);
+      onStart(Number.isFinite(parsed) ? parsed : seed);
+    }
+  };
+
+  const handleCreateNew = () => {
+    const parsed = parseInt(seedInput, 10);
+    const nextSeed = Number.isFinite(parsed) && parsed > 0 ? parsed : Math.floor(Math.random() * 89999999 + 10000000);
+    setSeedInput(String(nextSeed));
+    onNewWorld(nextSeed);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-20 flex flex-col justify-between p-5 sm:p-8 md:p-14 overflow-y-auto"
+      style={{
+        paddingTop: 'max(1.25rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom))',
+        background:
+          'linear-gradient(90deg, rgba(8, 10, 15, 0.90) 0%, rgba(8, 10, 15, 0.62) 48%, rgba(8, 10, 15, 0.14) 100%)',
+      }}
+    >
+      <div className="flex-1 flex items-center">
+        <div className="max-w-md w-full space-y-5 sm:space-y-8">
+          {/* Custom Inline SVG Title Lockup & Crest Emblem */}
+          <div className="space-y-4">
+            <svg
+              viewBox="0 0 430 96"
+              className="w-full max-w-[400px] h-auto"
+              role="img"
+              aria-label="Abyssal Core"
+            >
+              {/* Crystalline Core Emblem */}
+              <g transform="translate(6, 12)">
+                <polygon
+                  points="36,2 64,20 64,52 36,70 8,52 8,20"
+                  fill="#151b26"
+                  stroke="#c89a4b"
+                  strokeWidth="2.5"
+                />
+                <polygon
+                  points="36,10 56,24 56,48 36,62 16,48 16,24"
+                  fill="#0e1f2f"
+                  stroke="#38bdf8"
+                  strokeWidth="1.5"
+                />
+                <polygon points="36,18 48,36 36,54 24,36" fill="#38bdf8" />
+                <polygon points="36,18 48,36 36,38" fill="#bae6fd" />
+                <circle cx="36" cy="36" r="3" fill="#ffffff" />
+              </g>
+
+              {/* Title Wordmark */}
+              <text
+                x="86"
+                y="46"
+                fill="#f5ecd7"
+                fontFamily="Oxanium, sans-serif"
+                fontWeight="700"
+                fontSize="36"
+                letterSpacing="2"
+              >
+                ABYSSAL CORE
+              </text>
+              <line x1="86" y1="57" x2="416" y2="57" stroke="#c89a4b" strokeOpacity="0.55" strokeWidth="1.2" />
+              <text
+                x="88"
+                y="78"
+                fill="#d2c6ae"
+                fontFamily="Noto Sans JP, sans-serif"
+                fontWeight="500"
+                fontSize="13.5"
+                letterSpacing="1.8"
+              >
+                アビサル・コア — 深淵採掘サンドボックス
+              </text>
+            </svg>
+          </div>
+
+          {/* Primary Actions (<= 3 actions) */}
+          <div className="space-y-3">
+            <button
+              type="button"
+              data-start="true"
+              onClick={handlePrimaryStart}
+              className="w-full max-w-xs min-h-[48px] py-3.5 px-6 text-base font-bold tracking-wide text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] active:translate-y-px transition-all rounded-md border border-[#f8d794] shadow-lg cursor-pointer whitespace-nowrap"
+            >
+              {hasExistingSave ? '探索を再開する' : '探索を開始する'}
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowNewWorld((v) => !v)}
+                className="min-h-[44px] py-2 px-4 text-sm font-medium text-[#e7e2d5] bg-[#1a1f29] hover:bg-[#242b38] border border-[#c89a4b]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {showNewWorld ? 'シード設定を閉じる' : '新規ワールド生成'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[44px] py-2 px-4 text-sm font-medium text-[#d1cbbd] bg-[#141820] hover:bg-[#1e2430] border border-[#8c7e66]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                セーブ読込 (.gzip)
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".gzip,.gz,.json"
+                className="hidden"
+                aria-label="セーブファイルを選択"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onImportSave(file);
+                  e.target.value = '';
+                }}
+              />
+            </div>
+
+            {showNewWorld && (
+              <div className="abyss-panel rounded-md p-4 max-w-xs space-y-3">
+                <label className="block space-y-1.5">
+                  <span className="text-xs text-[#c2b8a3]">ワールドシード値</span>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      value={seedInput}
+                      onChange={(e) => setSeedInput(e.target.value)}
+                      className="flex-1 px-3 py-1.5 text-sm font-mono-num bg-[#0e1117] text-[#f5ecd7] border border-[#8c7e66]/45 rounded focus:outline-none focus:border-[#e2a94b]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSeedInput(String(Math.floor(Math.random() * 89999999 + 10000000)))
+                      }
+                      className="px-2.5 py-1.5 text-xs text-[#d6ceb9] bg-[#1f2532] hover:bg-[#2a3142] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap"
+                    >
+                      乱数
+                    </button>
+                  </div>
+                </label>
+                <button
+                  type="button"
+                  onClick={handleCreateNew}
+                  className="w-full py-2 px-4 text-sm font-semibold text-[#f5ecd7] bg-[#2a394a] hover:bg-[#35495e] border border-[#38bdf8]/45 rounded cursor-pointer whitespace-nowrap"
+                >
+                  このシードで新規作成
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Single flat borderless control hint in bottom safe margin */}
+      <div className="text-[11px] sm:text-xs text-[#b5ac9a] tracking-wide pt-3">
+        {isTouchActive
+          ? '左スティック 移動 · 右ボタン 長押し採掘/ドラッグ照準 · サブボタン 設置/調べる · 直接タップ操作対応'
+          : 'WASD / 矢印 移動 · 左クリック 採掘 · 右クリック / E 設置 · 1-0 ホットバー · Esc ポーズ'}
+      </div>
+    </div>
+  );
+};
