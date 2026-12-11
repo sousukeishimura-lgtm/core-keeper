@@ -1,4 +1,4 @@
-import { ALL_RECIPES, MINING_CONFIG, SOUL_BOSS_DEFS, getItemDef } from '../data/registry';
+import { ALL_RECIPES, MINING_CONFIG, SOUL_BOSS_DEFS, getItemDef, getSkillDef } from '../data/registry';
 import { PlayerState } from '../types/entity';
 import {
   ChestEntity,
@@ -220,12 +220,30 @@ export function addItemToSlots(
   return remaining;
 }
 
-export function addItemToPlayer(player: PlayerState, itemId: string, count: number): boolean {
-  let rem = addItemToSlots(player.hotbar, itemId, count);
+export function addItemToPlayerDetailed(
+  player: PlayerState,
+  itemId: string,
+  count: number,
+): { added: number; remaining: number } {
+  const safeCount = Math.max(0, Math.floor(count));
+  if (safeCount <= 0) return { added: 0, remaining: 0 };
+  let rem = addItemToSlots(player.hotbar, itemId, safeCount);
   if (rem > 0) {
     rem = addItemToSlots(player.inventory, itemId, rem);
   }
-  return rem < count;
+  return { added: safeCount - rem, remaining: rem };
+}
+
+export function addItemToPlayerRemaining(
+  player: PlayerState,
+  itemId: string,
+  count: number,
+): number {
+  return addItemToPlayerDetailed(player, itemId, count).remaining;
+}
+
+export function addItemToPlayer(player: PlayerState, itemId: string, count: number): boolean {
+  return addItemToPlayerDetailed(player, itemId, count).added > 0;
 }
 
 export function addCookedDishToSlots(
@@ -275,16 +293,34 @@ export function addCookedDishToSlots(
   return remaining;
 }
 
+export function addCookedDishToPlayerDetailed(
+  player: PlayerState,
+  dish: CookedDishData,
+  count: number,
+): { added: number; remaining: number } {
+  const safeCount = Math.max(0, Math.floor(count));
+  if (safeCount <= 0) return { added: 0, remaining: 0 };
+  let rem = addCookedDishToSlots(player.hotbar, dish, safeCount);
+  if (rem > 0) {
+    rem = addCookedDishToSlots(player.inventory, dish, rem);
+  }
+  return { added: safeCount - rem, remaining: rem };
+}
+
+export function addCookedDishToPlayerRemaining(
+  player: PlayerState,
+  dish: CookedDishData,
+  count: number,
+): number {
+  return addCookedDishToPlayerDetailed(player, dish, count).remaining;
+}
+
 export function addCookedDishToPlayer(
   player: PlayerState,
   dish: CookedDishData,
   count: number,
 ): boolean {
-  let rem = addCookedDishToSlots(player.hotbar, dish, count);
-  if (rem > 0) {
-    rem = addCookedDishToSlots(player.inventory, dish, rem);
-  }
-  return rem < count;
+  return addCookedDishToPlayerDetailed(player, dish, count).added > 0;
 }
 
 /**
@@ -618,7 +654,9 @@ export function computePlayerStats(
 
   let armor = skillBonuses.armorFlat + (food?.armorFlat ?? 0) + soulArmorFlat;
   let maxHpBonus = skillBonuses.maxHpFlat + (player.permanentMaxHpBonus ?? 0) + soulMaxHp;
-  let miningFlatBonus = 0;
+  // Include talent-derived miningFlat without double-counting miningLevel (which MiningSystem adds separately)
+  const miningLevelPassive = (player.skills?.mining?.level ?? 0) * getSkillDef('mining').passivePerLevel;
+  let miningFlatBonus = Math.max(0, Math.round(skillBonuses.miningFlat - miningLevelPassive));
   let blockReduction = 0;
   let hasShield = false;
 
@@ -636,23 +674,37 @@ export function computePlayerStats(
     if (def.miningFlatBonus) miningFlatBonus += Math.round(def.miningFlatBonus * mult);
     if (def.blockReduction) {
       hasShield = true;
-      blockReduction = Math.min(0.9, def.blockReduction * mult + skillBonuses.blockBonusPct);
+      blockReduction = Math.max(
+        blockReduction,
+        Math.min(0.9, def.blockReduction * mult + skillBonuses.blockBonusPct),
+      );
     }
   }
 
   armor = Math.round(armor * (1 + skillBonuses.armorPct));
 
-  // Selected hotbar weapon/tool attack power
+  // Selected hotbar weapon/tool attack power (broken weapons degrade to bare hands)
   const held = player.hotbar[player.selectedHotbarIndex];
-  const heldDef = held ? getItemDef(held.itemId) : undefined;
-  const heldMult = held?.reinforced ? reinforceMult : 1;
+  const heldBroken = Boolean(held && held.durability !== undefined && held.durability <= 0);
+  const heldDef = held && !heldBroken ? getItemDef(held.itemId) : undefined;
+  const heldMult = held && !heldBroken && held.reinforced ? reinforceMult : 1;
   const baseWeaponDamage = heldDef?.attackDamage
     ? Math.round(heldDef.attackDamage * heldMult)
     : 6;
 
-  const styleDamagePct = heldDef?.isRanged
-    ? skillBonuses.rangedDamagePct + skillBonuses.magicDamagePct
-    : skillBonuses.meleeDamagePct;
+  const weaponDamageType: 'melee' | 'ranged' | 'magic' =
+    heldDef?.damageType ??
+    (heldDef?.isRanged
+      ? heldDef.id.includes('staff') || heldDef.id.includes('wand') || heldDef.id.includes('arcane')
+        ? 'magic'
+        : 'ranged'
+      : 'melee');
+  const styleDamagePct =
+    weaponDamageType === 'magic'
+      ? skillBonuses.magicDamagePct
+      : weaponDamageType === 'ranged'
+        ? skillBonuses.rangedDamagePct
+        : skillBonuses.meleeDamagePct;
   const totalDamagePct =
     styleDamagePct + skillBonuses.allDamagePct + (food?.damagePct ?? 0) + soulDamagePct;
   const critChance = Math.min(

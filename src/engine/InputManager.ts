@@ -161,12 +161,14 @@ export class InputManager {
 
     if (code === 'F3') {
       e.preventDefault();
+      if (e.repeat) return;
       this.cb.onToggleDebug();
       return;
     }
 
     if (code === 'Escape' || code === 'KeyP') {
       e.preventDefault();
+      if (e.repeat) return;
       this.cb.onTogglePause();
       return;
     }
@@ -174,6 +176,7 @@ export class InputManager {
     if (code === 'KeyI' || code === 'Tab') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleInventory();
         return;
       }
@@ -182,6 +185,7 @@ export class InputManager {
     if (code === 'KeyC') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleCrafting();
         return;
       }
@@ -190,6 +194,7 @@ export class InputManager {
     if (code === 'KeyB') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleCoreModal();
         return;
       }
@@ -198,6 +203,7 @@ export class InputManager {
     if (code === 'KeyK') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleSkills();
         return;
       }
@@ -206,6 +212,7 @@ export class InputManager {
     if (code === 'KeyO') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleCooking();
         return;
       }
@@ -214,6 +221,7 @@ export class InputManager {
     if (code === 'KeyM') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleWorldMap();
         return;
       }
@@ -222,6 +230,7 @@ export class InputManager {
     if (code === 'KeyU') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleAutomation();
         return;
       }
@@ -230,6 +239,7 @@ export class InputManager {
     if (code === 'KeyV') {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleRanch();
         return;
       }
@@ -238,6 +248,7 @@ export class InputManager {
     if (code === 'KeyH' || (code === 'Slash' && e.shiftKey)) {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onToggleGuide();
         return;
       }
@@ -260,12 +271,14 @@ export class InputManager {
     }
 
     if (code === 'KeyN') {
+      if (e.repeat) return;
       this.cb.onToggleMute();
       return;
     }
 
     if ((e.ctrlKey || e.metaKey) && code === 'KeyS') {
       e.preventDefault();
+      if (e.repeat) return;
       this.cb.onQuickSave();
       return;
     }
@@ -273,22 +286,25 @@ export class InputManager {
     if (code === 'Enter' || code === 'Space') {
       if (document.body.dataset.state === 'title') {
         e.preventDefault();
+        if (e.repeat) return;
         this.cb.onTitleStart();
         return;
       }
     }
 
-    // Hotbar keys 1..9, 0 (slot 10)
-    if (code.startsWith('Digit') && code.length === 6) {
-      const digit = Number(code[5]);
-      const idx = digit === 0 ? 9 : digit - 1;
-      this.cb.onSelectHotbar(idx);
-      return;
-    }
+    if (document.body.dataset.state === 'playing') {
+      // Hotbar keys 1..9, 0 (slot 10)
+      if (code.startsWith('Digit') && code.length === 6) {
+        const digit = Number(code[5]);
+        const idx = digit === 0 ? 9 : digit - 1;
+        this.cb.onSelectHotbar(idx);
+        return;
+      }
 
-    // E key acts as quick place / interact right-click equivalent
-    if (code === 'KeyE' && !e.repeat) {
-      this.rightJustPressed = true;
+      // E key acts as quick place / interact right-click equivalent
+      if (code === 'KeyE' && !e.repeat) {
+        this.rightJustPressed = true;
+      }
     }
 
     if (

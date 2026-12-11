@@ -34,6 +34,7 @@ export class CattleRenderer {
   private headGeo = new THREE.BoxGeometry(0.32, 0.28, 0.32);
   private wingGeo = new THREE.BoxGeometry(0.58, 0.06, 0.28);
   private eyeGeo = new THREE.BoxGeometry(0.06, 0.06, 0.05);
+  private eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
   private bombGeo = new THREE.SphereGeometry(0.28, 12, 10);
   private ringGeo = new THREE.RingGeometry(0.88, 1.0, 24);
 
@@ -63,7 +64,6 @@ export class CattleRenderer {
       color: accentColor,
       roughness: 0.65,
     });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
 
     const torso = new THREE.Mesh(this.bodyGeo, bodyMat);
     torso.position.y = 0.28;
@@ -73,11 +73,11 @@ export class CattleRenderer {
     head.position.set(0, 0.36, 0.44);
     body.add(head);
 
-    const eyeL = new THREE.Mesh(this.eyeGeo, eyeMat);
+    const eyeL = new THREE.Mesh(this.eyeGeo, this.eyeMat);
     eyeL.position.set(-0.1, 0.4, 0.6);
     body.add(eyeL);
 
-    const eyeR = new THREE.Mesh(this.eyeGeo, eyeMat);
+    const eyeR = new THREE.Mesh(this.eyeGeo, this.eyeMat);
     eyeR.position.set(0.1, 0.4, 0.6);
     body.add(eyeR);
 
@@ -204,6 +204,7 @@ export class CattleRenderer {
     this.headGeo.dispose();
     this.wingGeo.dispose();
     this.eyeGeo.dispose();
+    this.eyeMat.dispose();
     this.bombGeo.dispose();
     this.ringGeo.dispose();
   }

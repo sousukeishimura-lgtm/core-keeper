@@ -7,10 +7,35 @@ export interface LightGridOutput {
   data: Uint8Array; // RGBA bytes (size * size * 4)
 }
 
+interface LightSolverWorkPool {
+  size: number;
+  opaqueCache: Uint8Array;
+  accumR: Float32Array;
+  accumG: Float32Array;
+  accumB: Float32Array;
+}
+
+let workPool: LightSolverWorkPool | null = null;
+
+function getWorkPool(size: number): LightSolverWorkPool {
+  if (!workPool || workPool.size !== size) {
+    const count = size * size;
+    workPool = {
+      size,
+      opaqueCache: new Uint8Array(count),
+      accumR: new Float32Array(count),
+      accumG: new Float32Array(count),
+      accumB: new Float32Array(count),
+    };
+  }
+  return workPool;
+}
+
 /**
- * Pure 2D grid line-of-sight wall occlusion test using supercover DDA stepping.
- * Returns true if a ray from (x0, y0) to (x1, y1) is blocked by an intermediate wall.
- * The destination tile itself is allowed to be a wall so wall faces facing a light are lit!
+ * Pure 2D grid line-of-sight wall occlusion test using true Amanatides-Woo supercover DDA.
+ * Returns true if a ray from (x0, y0) to (x1, y1) is blocked by an intermediate wall or
+ * passes directly through a sealed diagonal corner formed by two corner-touching walls.
+ * The destination tile itself is allowed to be a wall so wall faces facing a light are lit.
  */
 export function isRayOccluded(
   x0: number,
@@ -19,34 +44,90 @@ export function isRayOccluded(
   y1: number,
   isOpaque: (tx: number, ty: number) => boolean,
 ): boolean {
-  const dx = x1 - x0;
-  const dy = y1 - y0;
-  const dist = Math.hypot(dx, dy);
-  if (dist <= 1.05) return false;
-
-  const steps = Math.ceil(dist * 2.2);
-  const invSteps = 1 / steps;
+  let tx = Math.floor(x0);
+  let ty = Math.floor(y0);
+  const startTx = tx;
+  const startTy = ty;
   const targetTx = Math.floor(x1);
   const targetTy = Math.floor(y1);
-  const startTx = Math.floor(x0);
-  const startTy = Math.floor(y0);
 
-  for (let i = 1; i < steps; i++) {
-    const t = i * invSteps;
-    const sx = Math.floor(x0 + dx * t);
-    const sy = Math.floor(y0 + dy * t);
-    if (sx === startTx && sy === startTy) continue;
-    if (sx === targetTx && sy === targetTy) continue;
-    if (isOpaque(sx, sy)) {
+  if (tx === targetTx && ty === targetTy) {
+    return false;
+  }
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+
+  const tDeltaX = stepX !== 0 ? Math.abs(1 / dx) : Number.POSITIVE_INFINITY;
+  const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Number.POSITIVE_INFINITY;
+
+  let tMaxX =
+    stepX > 0
+      ? (tx + 1 - x0) / dx
+      : stepX < 0
+        ? (tx - x0) / dx
+        : Number.POSITIVE_INFINITY;
+  let tMaxY =
+    stepY > 0
+      ? (ty + 1 - y0) / dy
+      : stepY < 0
+        ? (ty - y0) / dy
+        : Number.POSITIVE_INFINITY;
+
+  const EPS = 1e-9;
+  const maxSteps = Math.abs(targetTx - startTx) + Math.abs(targetTy - startTy) + 2;
+
+  for (let i = 0; i < maxSteps && (tx !== targetTx || ty !== targetTy); i++) {
+    if (Math.abs(tMaxX - tMaxY) <= EPS) {
+      // Exact diagonal corner crossing: check both adjacent corner-sharing cells
+      // so light can never leak diagonally through two corner-touching walls.
+      const flank1X = tx + stepX;
+      const flank1Y = ty;
+      const flank2X = tx;
+      const flank2Y = ty + stepY;
+      const flank1Blocked =
+        !(flank1X === startTx && flank1Y === startTy) &&
+        !(flank1X === targetTx && flank1Y === targetTy) &&
+        isOpaque(flank1X, flank1Y);
+      const flank2Blocked =
+        !(flank2X === startTx && flank2Y === startTy) &&
+        !(flank2X === targetTx && flank2Y === targetTy) &&
+        isOpaque(flank2X, flank2Y);
+      if (flank1Blocked && flank2Blocked) {
+        return true;
+      }
+      tx += stepX;
+      ty += stepY;
+      tMaxX += tDeltaX;
+      tMaxY += tDeltaY;
+    } else if (tMaxX < tMaxY) {
+      tx += stepX;
+      tMaxX += tDeltaX;
+    } else {
+      ty += stepY;
+      tMaxY += tDeltaY;
+    }
+
+    if (tx === targetTx && ty === targetTy) {
+      return false;
+    }
+    if (tx === startTx && ty === startTy) {
+      continue;
+    }
+    if (isOpaque(tx, ty)) {
       return true;
     }
   }
+
   return false;
 }
 
 /**
  * Computes a wall-occluded dynamic lightmap over a (size x size) tile window
  * centered on (centerX, centerY). Written into an RGBA Uint8Array for GPU DataTexture upload.
+ * Reuses internal size-keyed work buffers to avoid per-frame GC churn.
  */
 export function solveDynamicLightMap(
   centerX: number,
@@ -60,11 +141,14 @@ export function solveDynamicLightMap(
   const half = Math.floor(size / 2);
   const originX = Math.floor(centerX) - half;
   const originY = Math.floor(centerY) - half;
-  const byteLen = size * size * 4;
+  const count = size * size;
+  const byteLen = count * 4;
   const data = outBuffer && outBuffer.length === byteLen ? outBuffer : new Uint8Array(byteLen);
 
+  const pool = getWorkPool(size);
+  const { opaqueCache, accumR, accumG, accumB } = pool;
+
   // Pre-build local opacity cache to avoid repeated chunk lookups during raymarch
-  const opaqueCache = new Uint8Array(size * size);
   for (let gy = 0; gy < size; gy++) {
     const ty = originY + gy;
     const rowOff = gy * size;
@@ -79,11 +163,6 @@ export function solveDynamicLightMap(
     if (gx < 0 || gy < 0 || gx >= size || gy >= size) return isOpaque(tx, ty);
     return opaqueCache[gy * size + gx] === 1;
   };
-
-  // Accumulate RGB float buffer
-  const accumR = new Float32Array(size * size);
-  const accumG = new Float32Array(size * size);
-  const accumB = new Float32Array(size * size);
 
   accumR.fill(ambient[0]);
   accumG.fill(ambient[1]);
@@ -125,7 +204,7 @@ export function solveDynamicLightMap(
     }
   }
 
-  for (let i = 0; i < size * size; i++) {
+  for (let i = 0; i < count; i++) {
     // Soft Reinhard-like highlight shoulder so overlapping torches glow warmly without harsh clipping
     const r = accumR[i] / (1 + accumR[i] * 0.28);
     const g = accumG[i] / (1 + accumG[i] * 0.28);

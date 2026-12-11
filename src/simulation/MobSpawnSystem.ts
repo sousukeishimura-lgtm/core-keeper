@@ -32,6 +32,8 @@ export class MobSpawnSystem {
       case 'sunken_sea':
       case 'scorching_desert':
       case 'starlight_frontier':
+      case 'fossil_passage':
+      case 'void_reach':
         return 'ruin_sentinel';
       default:
         return null;
@@ -39,8 +41,16 @@ export class MobSpawnSystem {
   }
 
   /**
-   * Checks nearby 16x16 spawn cells within 208 tiles (default) and returns spawn candidates
-   * for cells whose 20-minute cycle has elapsed.
+   * Returns the number of currently tracked cooldown entries (for diagnostics & tests).
+   */
+  public getTrackedCellCount(): number {
+    return this.cellLastSpawn.size;
+  }
+
+  /**
+   * Checks 16x16 spawn cells in concentric rings out to 208 tiles (default) and returns
+   * spawn candidates for cells whose 20-minute cycle has elapsed.
+   * Evicts expired cooldown entries so memory never grows unboundedly.
    */
   public evaluateSpawns(params: {
     playerX: number;
@@ -52,52 +62,77 @@ export class MobSpawnSystem {
     isWalkable: (tx: number, ty: number) => boolean;
     rng?: () => number;
   }): MobSpawnCandidate[] {
+    const cycleSec = MINING_CONFIG.mobSpawnCycleSec; // 1200s (20 min)
+
+    // Evict expired cooldown entries to keep cellLastSpawn bounded
+    for (const [key, lastTime] of this.cellLastSpawn.entries()) {
+      if (params.simTimeSec - lastTime >= cycleSec) {
+        this.cellLastSpawn.delete(key);
+      }
+    }
+
     const maxMobs = params.maxRegularMobs ?? 12;
     if (params.activeRegularMobCount >= maxMobs) return [];
 
     const rng = params.rng ?? Math.random;
     const radius = MINING_CONFIG.mobSpawnRadiusTiles; // 208 tiles
-    const cycleSec = MINING_CONFIG.mobSpawnCycleSec; // 1200s (20 min)
 
     const pCell = MobSpawnSystem.getMobCellCoords(Math.floor(params.playerX), Math.floor(params.playerY));
-    // Sample local cells inside the 208-tile radius (prioritizing active gameplay zone 14..42 tiles away)
-    const maxCellOffset = Math.min(3, Math.floor(radius / MOB_CELL_SIZE));
+    const maxCellOffset = Math.ceil(radius / MOB_CELL_SIZE);
     const results: MobSpawnCandidate[] = [];
 
-    for (let dy = -maxCellOffset; dy <= maxCellOffset; dy++) {
-      for (let dx = -maxCellOffset; dx <= maxCellOffset; dx++) {
-        if (params.activeRegularMobCount + results.length >= maxMobs) return results;
+    const tryCell = (dx: number, dy: number): boolean => {
+      if (params.activeRegularMobCount + results.length >= maxMobs) return false;
 
-        const mx = pCell.mx + dx;
-        const my = pCell.my + dy;
-        const key = `${mx},${my}`;
+      const mx = pCell.mx + dx;
+      const my = pCell.my + dy;
+      const key = `${mx},${my}`;
 
-        const cellCenterX = mx * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
-        const cellCenterY = my * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
-        const distFromPlayer = Math.hypot(cellCenterX - params.playerX, cellCenterY - params.playerY);
-        const distFromCore = Math.hypot(cellCenterX, cellCenterY);
+      const cellCenterX = mx * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
+      const cellCenterY = my * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
+      const distFromPlayer = Math.hypot(cellCenterX - params.playerX, cellCenterY - params.playerY);
+      const distFromCore = Math.hypot(cellCenterX, cellCenterY);
 
-        if (distFromPlayer > radius || distFromPlayer < 10 || distFromCore < 15) continue;
+      if (distFromPlayer > radius || distFromPlayer < 10 || distFromCore < 15) return true;
 
-        const lastTime = this.cellLastSpawn.get(key);
-        if (lastTime !== undefined && params.simTimeSec - lastTime < cycleSec) {
-          continue;
-        }
+      const lastTime = this.cellLastSpawn.get(key);
+      if (lastTime !== undefined && params.simTimeSec - lastTime < cycleSec) {
+        return true;
+      }
 
-        // Try up to 4 random spots inside this 16x16 cell
-        for (let attempt = 0; attempt < 4; attempt++) {
-          const tx = mx * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
-          const ty = my * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
-          if (Math.hypot(tx - params.playerX, ty - params.playerY) < 11) continue;
-          if (!params.isWalkable(tx, ty)) continue;
+      // Try up to 4 random spots inside this 16x16 cell
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const tx = mx * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
+        const ty = my * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
+        const tileDist = Math.hypot(tx - params.playerX, ty - params.playerY);
+        if (tileDist < 11 || tileDist > radius) continue;
+        if (!params.isWalkable(tx, ty)) continue;
 
-          const enemyDefId = MobSpawnSystem.pickEnemyForBiome(params.getBiomeId(tx, ty));
-          if (!enemyDefId) continue;
+        const enemyDefId = MobSpawnSystem.pickEnemyForBiome(params.getBiomeId(tx, ty));
+        if (!enemyDefId) continue;
 
-          this.cellLastSpawn.set(key, params.simTimeSec);
-          results.push({ cellKey: key, tx, ty, enemyDefId });
-          break;
-        }
+        this.cellLastSpawn.set(key, params.simTimeSec);
+        results.push({ cellKey: key, tx, ty, enemyDefId });
+        break;
+      }
+      return true;
+    };
+
+    // Expand ring-by-ring from the player out to the full 208-tile radius:
+    // prioritizes nearby active gameplay cells while still reaching outer rings up to 208 tiles.
+    for (let ring = 0; ring <= maxCellOffset; ring++) {
+      if (params.activeRegularMobCount + results.length >= maxMobs) return results;
+      if (ring === 0) {
+        if (!tryCell(0, 0)) return results;
+        continue;
+      }
+      for (let dx = -ring; dx <= ring; dx++) {
+        if (!tryCell(dx, -ring)) return results;
+        if (!tryCell(dx, ring)) return results;
+      }
+      for (let dy = -ring + 1; dy <= ring - 1; dy++) {
+        if (!tryCell(-ring, dy)) return results;
+        if (!tryCell(ring, dy)) return results;
       }
     }
 

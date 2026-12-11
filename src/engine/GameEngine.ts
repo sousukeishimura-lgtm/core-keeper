@@ -42,8 +42,10 @@ import {
 import {
   POUCH_KINDS,
   POUCH_LABELS,
-  addCookedDishToPlayer,
+  addCookedDishToPlayerDetailed,
   addItemToPlayer,
+  addItemToPlayerDetailed,
+  addItemToPlayerRemaining,
   addItemToPouches,
   addItemToSlots,
   canMergeSlots,
@@ -92,6 +94,7 @@ import {
   doesTileBlockLight,
   generateChunkCells,
   getBiomeAt,
+  getBossSpawnAnchorForConfig,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
 import { parseImportedSaveFile, serializeSaveBundleToGzip, triggerFileDownload } from '../storage/ExportImport';
@@ -191,7 +194,11 @@ export class GameEngine {
 
   private worker: Worker | null = null;
   private workerRequestId = 0;
-  private pendingChunks = new Set<string>();
+  private pendingChunks = new Map<string, { cx: number; cy: number; requestedAt: number; requestId: number }>();
+  private pendingWorkerRequests = new Map<
+    number,
+    { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void }
+  >();
   private lastWorkerMs = 0;
   private opfsAvailable = false;
 
@@ -276,6 +283,7 @@ export class GameEngine {
   };
   private exploredMapChunks = new Map<string, { cx: number; cy: number; colors: Uint32Array }>();
   private mapMarkers = new Map<string, WorldMapMarker>();
+  private worldMapRevision = 0;
   private regenCarry = 0;
 
   // Phase 4: Electrical Automation, Logic Circuits, Ore Boulders & Logistics
@@ -404,14 +412,79 @@ export class GameEngine {
           this.lastWorkerMs = msg.elapsedMs;
           const cells = new Uint32Array(msg.buffer);
           this.installChunk(msg.cx, msg.cy, cells, false);
+        } else if (msg.type === 'ERROR') {
+          if (msg.requestId !== undefined) {
+            const pendingReq = this.pendingWorkerRequests.get(msg.requestId);
+            if (pendingReq) {
+              this.pendingWorkerRequests.delete(msg.requestId);
+              pendingReq.reject(new Error(msg.message));
+            }
+            let matchedChunk = false;
+            for (const [key, req] of Array.from(this.pendingChunks.entries())) {
+              if (req.requestId === msg.requestId) {
+                this.pendingChunks.delete(key);
+                if (!this.chunks.has(key)) {
+                  this.generateAndInstallChunkWithFallback(req.cx, req.cy);
+                }
+                matchedChunk = true;
+              }
+            }
+            if (!matchedChunk) {
+              this.flushPendingChunksSync();
+            }
+          } else {
+            this.flushPendingChunksSync();
+          }
+          return;
+        }
+
+        if ('requestId' in msg && msg.requestId !== undefined) {
+          const pendingReq = this.pendingWorkerRequests.get(msg.requestId);
+          if (pendingReq) {
+            this.pendingWorkerRequests.delete(msg.requestId);
+            pendingReq.resolve(msg);
+          }
         }
       };
       this.worker.onerror = () => {
         this.worker = null;
+        for (const pendingReq of this.pendingWorkerRequests.values()) {
+          pendingReq.reject(new Error('World worker crashed'));
+        }
+        this.pendingWorkerRequests.clear();
+        this.flushPendingChunksSync();
       };
     } catch {
       this.worker = null;
     }
+  }
+
+  private flushPendingChunksSync(minAgeMs = 0): void {
+    if (this.pendingChunks.size === 0) return;
+    const now = performance.now();
+    for (const [key, req] of Array.from(this.pendingChunks.entries())) {
+      if (minAgeMs > 0 && now - req.requestedAt < minAgeMs) continue;
+      this.pendingChunks.delete(key);
+      if (this.chunks.has(key)) continue;
+      this.generateAndInstallChunkWithFallback(req.cx, req.cy);
+    }
+  }
+
+  private generateAndInstallChunkWithFallback(cx: number, cy: number): void {
+    const key = chunkKey(cx, cy);
+    if (this.chunks.has(key)) return;
+    const cells = generateChunkCells(cx, cy, this.worldConfig);
+    this.installChunk(cx, cy, cells, false);
+    // Asynchronously apply any IndexedDB-persisted edits for this chunk if present
+    void this.saveManager.loadChunkFallback(WORLD_ID, cx, cy).then((savedCells) => {
+      if (!savedCells || this.destroyed) return;
+      const current = this.chunks.get(key);
+      if (current && !current.dirtySave) {
+        current.cells = savedCells;
+        current.dirtyMesh = true;
+        this.syncChunkToWorldMapCache(current);
+      }
+    });
   }
 
   private postWorker(req: WorkerRequest, transfer?: Transferable[]): void {
@@ -421,6 +494,32 @@ export class GameEngine {
     } else {
       this.worker.postMessage(req);
     }
+  }
+
+  private sendWorkerRequest(
+    req: WorkerRequest & { requestId: number },
+    transfer?: Transferable[],
+    timeoutMs = 5000,
+  ): Promise<WorkerResponse | null> {
+    if (!this.worker) return Promise.resolve(null);
+    return new Promise<WorkerResponse | null>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (this.pendingWorkerRequests.delete(req.requestId)) {
+          resolve(null);
+        }
+      }, timeoutMs);
+      this.pendingWorkerRequests.set(req.requestId, {
+        resolve: (res) => {
+          window.clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          window.clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.postWorker(req, transfer);
+    });
   }
 
   private async bootstrapPersistence(autoStart: boolean): Promise<void> {
@@ -508,6 +607,7 @@ export class GameEngine {
     });
 
     await this.ensureSurroundingChunksImmediate();
+    this.ensureChunksAround(this.player.x, this.player.y, false);
     if (!saved?.automation) {
       this.seedStarterOreBoulders();
     }
@@ -773,6 +873,7 @@ export class GameEngine {
     this.chunks.clear();
     this.exploredMapChunks.clear();
     this.mapMarkers.clear();
+    this.worldMapRevision += 1;
     this.pendingChunks.clear();
     this.wallDamage.clear();
     this.chests.clear();
@@ -810,7 +911,7 @@ export class GameEngine {
     }
   }
 
-  public respawnAtCore(): void {
+  public async respawnAtCore(): Promise<void> {
     const stats = this.getPlayerStats();
     this.player.x = 0.5;
     this.player.y = 3.2;
@@ -824,7 +925,8 @@ export class GameEngine {
     this.projectiles = [];
     // Despawn non-boss enemies crowding the sanctuary
     this.enemies = this.enemies.filter((e) => e.isBoss || Math.hypot(e.x, e.y) > 14);
-    this.ensureChunksAround(this.player.x, this.player.y, true);
+    await this.ensureSurroundingChunksImmediate();
+    this.ensureChunksAround(this.player.x, this.player.y, false);
     this.setPhase('playing');
     this.showToast('コア聖域へ帰還しました (満腹度 70)');
   }
@@ -1190,24 +1292,33 @@ export class GameEngine {
     const count = this.cookingPot.outputCount;
     if (!dish || count <= 0) return;
 
-    const added = addCookedDishToPlayer(this.player, dish, count);
-    if (!added) {
+    const { added, remaining } = addCookedDishToPlayerDetailed(this.player, dish, count);
+    if (added <= 0) {
       this.showToast('インベントリに空きがありません');
       return;
     }
 
-    this.cookingPot.outputDish = null;
-    this.cookingPot.outputCount = 0;
+    if (remaining > 0) {
+      this.cookingPot.outputCount = remaining;
+    } else {
+      this.cookingPot.outputDish = null;
+      this.cookingPot.outputCount = 0;
+    }
 
     recordCookingCodex(this.player.cookingCodex, dish);
     // Exact Section 5.3 rule: Cooking gains +1 XP strictly on manual dish retrieval
     this.grantSkillXp('cooking', 1);
     this.audio.playPickup();
-    this.showToast(`${dish.dishName} ×${count} を取り出しました (調理XP +1)`);
+    this.showToast(
+      remaining > 0
+        ? `${dish.dishName} ×${added} を取り出しました (残 ${remaining}個 / 調理XP +1)`
+        : `${dish.dishName} ×${added} を取り出しました (調理XP +1)`,
+    );
     this.emitHud(true);
   }
 
   public getWorldMapData(): {
+    revision: number;
     exploredChunks: Array<{ cx: number; cy: number; colors: Uint32Array }>;
     markers: WorldMapMarker[];
     playerX: number;
@@ -1217,6 +1328,7 @@ export class GameEngine {
     worldConfig: WorldConfig;
   } {
     return {
+      revision: this.worldMapRevision,
       exploredChunks: Array.from(this.exploredMapChunks.values()),
       markers: Array.from(this.mapMarkers.values()),
       playerX: this.player.x,
@@ -1316,6 +1428,7 @@ export class GameEngine {
         }
       }
     }
+    this.worldMapRevision += 1;
   }
 
   private updateWorldMapTile(tx: number, ty: number, cell: number): void {
@@ -1330,6 +1443,7 @@ export class GameEngine {
     const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
     entry.colors[idx] = this.cellToPackedMapColor(cell);
     this.syncMarkerAt(tx, ty, getOverlayId(cell));
+    this.worldMapRevision += 1;
   }
 
   private consumeItemSlot(ref: SlotLocationRef, def: NonNullable<ReturnType<typeof getItemDef>>): void {
@@ -1900,12 +2014,29 @@ export class GameEngine {
     this.playTimeSec += dtSec;
 
     let totalItems = 0;
+    let overflowDropped = 0;
     for (const prod of res.produced) {
       totalItems += prod.count;
       const remPouch = addItemToPouches(this.pouches, prod.itemId, prod.count);
       if (remPouch > 0) {
-        addItemToPlayer(this.player, prod.itemId, remPouch);
+        const invRes = addItemToPlayerDetailed(this.player, prod.itemId, remPouch);
+        if (invRes.remaining > 0) {
+          overflowDropped += invRes.remaining;
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: prod.itemId,
+            count: invRes.remaining,
+            x: this.player.x,
+            y: this.player.y,
+            vx: (Math.random() - 0.5) * 1.4,
+            vy: (Math.random() - 0.5) * 1.4,
+            age: 0.25,
+          });
+        }
       }
+    }
+    if (overflowDropped > 0) {
+      this.showToast(`持ち物満杯のため ${overflowDropped}個を足元にドロップしました`);
     }
     for (const sapKey of res.consumedSapKeys) {
       const [sx, sy] = sapKey.split(',').map(Number);
@@ -1930,16 +2061,19 @@ export class GameEngine {
     this.showToast(`時間倍率: ${scale}x`);
   }
 
-  public teleportTo(tx: number, ty: number): void {
+  public async teleportTo(tx: number, ty: number): Promise<void> {
     this.player.x = tx + 0.5;
     this.player.y = ty + 0.5;
-    this.ensureChunksAround(this.player.x, this.player.y, true);
+    await this.ensureSurroundingChunksImmediate();
+    this.ensureChunksAround(this.player.x, this.player.y, false);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         const cx = Math.floor(tx) + dx;
         const cy = Math.floor(ty) + dy;
         const cell = this.getTile(cx, cy);
-        if (getWallId(cell) !== WallId.None && getWallId(cell) !== WallId.Obsidian) {
+        const wId = getWallId(cell);
+        const isBarrierSealed = wId === WallId.GreatBarrier && !this.greatBarrierUnlocked;
+        if (wId !== WallId.None && wId !== WallId.Obsidian && !isBarrierSealed) {
           this.setTile(cx, cy, (cell & ~0xff00) >>> 0);
         } else if (getGroundId(cell) === GroundId.Void) {
           this.setTile(cx, cy, (cell & ~0xff) | GroundId.Dirt);
@@ -2002,23 +2136,35 @@ export class GameEngine {
         saps: this.cattleData.saps.map((s) => ({ ...s })),
       },
     };
-    await this.saveManager.saveWorldMeta(meta);
+    const metaSaved = await this.saveManager.saveWorldMeta(meta);
+    let chunkSaveFailures = 0;
 
     for (const chunk of this.chunks.values()) {
       if (!chunk.dirtySave) continue;
-      chunk.dirtySave = false;
-      const copy = chunk.cells.slice();
-      await this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, copy);
+      const idbCopy = chunk.cells.slice();
+      const workerCopy = chunk.cells.slice();
+      const chunkSaved = await this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, idbCopy);
+      if (chunkSaved) {
+        chunk.dirtySave = false;
+      } else {
+        chunkSaveFailures++;
+      }
       this.postWorker(
-        { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: copy.buffer as ArrayBuffer },
-        [copy.buffer as ArrayBuffer],
+        { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: workerCopy.buffer as ArrayBuffer },
+        [workerCopy.buffer as ArrayBuffer],
       );
     }
 
-    this.hasExistingSave = true;
-    this.lastSavedAt = now;
+    if (metaSaved) {
+      this.hasExistingSave = true;
+      this.lastSavedAt = now;
+    }
     this.storageUsedKb = await this.saveManager.getStorageUsageKb();
-    if (notify) this.showToast('ワールドを保存しました');
+    if (!metaSaved || chunkSaveFailures > 0) {
+      this.showToast('一部データの保存に失敗しました（ストレージ容量を確認してください）');
+    } else if (notify) {
+      this.showToast('ワールドを保存しました');
+    }
     this.emitHud(true);
   }
 
@@ -2111,6 +2257,7 @@ export class GameEngine {
       this.chunks.clear();
       this.exploredMapChunks.clear();
       this.mapMarkers.clear();
+      this.worldMapRevision += 1;
       this.pendingChunks.clear();
       this.wallDamage.clear();
       this.droppedItems = [];
@@ -2118,10 +2265,30 @@ export class GameEngine {
       this.projectiles = [];
       this.renderer.clearChunks();
 
+      const workerImportChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
+      const workerTransfers: Transferable[] = [];
       for (const entry of chunks) {
         const cells = new Uint32Array(entry.buffer);
-        await this.saveManager.saveChunkFallback(WORLD_ID, entry.cx, entry.cy, cells);
+        await this.saveManager.saveChunkFallback(WORLD_ID, entry.cx, entry.cy, cells.slice());
+        const workerBuf = cells.slice().buffer as ArrayBuffer;
+        workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
+        workerTransfers.push(workerBuf);
         this.installChunk(entry.cx, entry.cy, cells, false);
+      }
+
+      if (this.worker && workerImportChunks.length > 0) {
+        try {
+          await this.sendWorkerRequest(
+            {
+              type: 'IMPORT_CHUNKS',
+              requestId: ++this.workerRequestId,
+              chunks: workerImportChunks,
+            },
+            workerTransfers,
+          );
+        } catch {
+          // IndexedDB fallback already persisted every imported chunk
+        }
       }
 
       await this.ensureSurroundingChunksImmediate();
@@ -2146,16 +2313,29 @@ export class GameEngine {
   public getTile(tx: number, ty: number): number {
     const cx = worldToChunkCoord(tx);
     const cy = worldToChunkCoord(ty);
-    const chunk = this.getChunk(cx, cy);
-    if (!chunk) return 0;
+    let chunk = this.getChunk(cx, cy);
+    if (!chunk) {
+      // On-demand chunk hydration for active play area so blocks never stop generating
+      if (Math.abs(tx - this.player.x) <= 140 && Math.abs(ty - this.player.y) <= 140) {
+        this.pendingChunks.delete(chunkKey(cx, cy));
+        this.generateAndInstallChunkWithFallback(cx, cy);
+        chunk = this.getChunk(cx, cy);
+      }
+      if (!chunk) return 0;
+    }
     return chunk.cells[localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty))];
   }
 
   private setTile(tx: number, ty: number, cell: number): void {
     const cx = worldToChunkCoord(tx);
     const cy = worldToChunkCoord(ty);
-    const chunk = this.getChunk(cx, cy);
-    if (!chunk) return;
+    let chunk = this.getChunk(cx, cy);
+    if (!chunk) {
+      this.pendingChunks.delete(chunkKey(cx, cy));
+      this.generateAndInstallChunkWithFallback(cx, cy);
+      chunk = this.getChunk(cx, cy);
+      if (!chunk) return;
+    }
     chunk.cells[localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty))] = cell;
     chunk.dirtyMesh = true;
     chunk.dirtySave = true;
@@ -2167,23 +2347,28 @@ export class GameEngine {
   private ensureChunksAround(wx: number, wy: number, syncImmediate = false): void {
     const pcx = worldToChunkCoord(Math.floor(wx));
     const pcy = worldToChunkCoord(Math.floor(wy));
-    const loadRadius = 1;
+    const loadRadius = 2; // Expanded 5x5 chunk streaming window (320x320 tiles)
+
+    // Watchdog: flush any worker-requested chunks stuck > 600ms straight to main-thread generation
+    this.flushPendingChunksSync(600);
 
     for (let dy = -loadRadius; dy <= loadRadius; dy++) {
       for (let dx = -loadRadius; dx <= loadRadius; dx++) {
         const cx = pcx + dx;
         const cy = pcy + dy;
         const key = chunkKey(cx, cy);
-        if (this.chunks.has(key) || this.pendingChunks.has(key)) continue;
+        if (this.chunks.has(key)) continue;
 
-        if (syncImmediate || !this.worker) {
-          const cells = generateChunkCells(cx, cy, this.worldConfig);
-          this.installChunk(cx, cy, cells, false);
-        } else {
-          this.pendingChunks.add(key);
+        const isImmediateRing = Math.abs(dx) <= 1 && Math.abs(dy) <= 1;
+        if (syncImmediate || isImmediateRing || !this.worker) {
+          this.pendingChunks.delete(key);
+          this.generateAndInstallChunkWithFallback(cx, cy);
+        } else if (!this.pendingChunks.has(key)) {
+          const requestId = ++this.workerRequestId;
+          this.pendingChunks.set(key, { cx, cy, requestedAt: performance.now(), requestId });
           this.postWorker({
             type: 'LOAD_OR_GENERATE_CHUNK',
-            requestId: ++this.workerRequestId,
+            requestId,
             cx,
             cy,
           });
@@ -2192,13 +2377,14 @@ export class GameEngine {
     }
 
     for (const [key, chunk] of this.chunks.entries()) {
-      if (Math.abs(chunk.cx - pcx) > 2 || Math.abs(chunk.cy - pcy) > 2) {
+      if (Math.abs(chunk.cx - pcx) > 3 || Math.abs(chunk.cy - pcy) > 3) {
         if (chunk.dirtySave) {
-          const copy = chunk.cells.slice();
-          void this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, copy);
+          const idbCopy = chunk.cells.slice();
+          const workerCopy = chunk.cells.slice();
+          void this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, idbCopy);
           this.postWorker(
-            { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: copy.buffer as ArrayBuffer },
-            [copy.buffer as ArrayBuffer],
+            { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: workerCopy.buffer as ArrayBuffer },
+            [workerCopy.buffer as ArrayBuffer],
           );
         }
         this.renderer.removeChunk(key);
@@ -2226,6 +2412,7 @@ export class GameEngine {
             const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
             const nextCell = setCellExplored(cell);
             chunk.cells[idx] = nextCell;
+            chunk.dirtySave = true;
             this.updateWorldMapTile(tx, ty, nextCell);
             changed = true;
           }
@@ -2280,14 +2467,13 @@ export class GameEngine {
 
   private ensureNearbyBossesSpawned(): void {
     for (const bossDef of ALL_BOSSES) {
-      if (!bossDef.spawnAnchor || this.defeatedBossIds.has(bossDef.id)) continue;
+      if (this.defeatedBossIds.has(bossDef.id)) continue;
       if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
-      const dist = Math.hypot(
-        this.player.x - bossDef.spawnAnchor.x,
-        this.player.y - bossDef.spawnAnchor.y,
-      );
+      const anchor = getBossSpawnAnchorForConfig(bossDef.id, this.worldConfig) ?? bossDef.spawnAnchor;
+      if (!anchor) continue;
+      const dist = Math.hypot(this.player.x - anchor.x, this.player.y - anchor.y);
       if (dist <= 28) {
-        this.spawnEnemy(bossDef, bossDef.spawnAnchor.x + 0.5, bossDef.spawnAnchor.y + 0.5);
+        this.spawnEnemy(bossDef, anchor.x + 0.5, anchor.y + 0.5);
         this.audio.playBossRoar();
         this.showToast(`強敵出現: ${bossDef.name}!`);
       }
@@ -2565,6 +2751,7 @@ export class GameEngine {
     // 3. Mob Spawn Grid (16x16 cells within 208 tiles, 1200s cycle) & Arc 1 Boss check
     if (this.simTimeSec - this.lastSpawnEvalSec >= 2.5) {
       this.lastSpawnEvalSec = this.simTimeSec;
+      this.flushPendingChunksSync(600);
       this.ensureNearbyBossesSpawned();
       const regularCount = this.enemies.filter((e) => !e.isBoss && e.state !== 'dying').length;
       const candidates = this.mobSpawner.evaluateSpawns({
@@ -2605,6 +2792,7 @@ export class GameEngine {
           }
           return null;
         },
+        isWalkable: (tx, ty) => isTileWalkable(this.getTile(tx, ty)),
       });
       for (const prod of ranchRes.produced) {
         this.droppedItems.push({
@@ -2665,13 +2853,50 @@ export class GameEngine {
       }
       const pickupRadius = onBelt ? 0.35 : 0.6;
       if (item.age > 0.15 && dist < pickupRadius) {
-        // Route pouch-compatible items cleanly to pouches if main bag is full
-        const picked =
-          addItemToPlayer(this.player, item.itemId, item.count) ||
-          addItemToPouches(this.pouches, item.itemId, item.count) < item.count;
-        if (picked) {
+        let remaining = item.count;
+        const hasMetadata = Boolean(
+          item.cookedData ||
+            item.durability !== undefined ||
+            item.maxDurability !== undefined ||
+            item.reinforced,
+        );
+        if (hasMetadata) {
+          const metaSlot: InventorySlot = {
+            itemId: item.itemId,
+            count: item.count,
+            ...(item.durability !== undefined ? { durability: item.durability } : {}),
+            ...(item.maxDurability !== undefined ? { maxDurability: item.maxDurability } : {}),
+            ...(item.reinforced ? { reinforced: true } : {}),
+            ...(item.cookedData
+              ? {
+                  cookedData: {
+                    ...item.cookedData,
+                    ingredientIds: [...item.cookedData.ingredientIds] as [string, string],
+                    permanentHpSourceIds: [...item.cookedData.permanentHpSourceIds],
+                    buffs: { ...item.cookedData.buffs },
+                  },
+                }
+              : {}),
+          };
+          remaining = transferSlotToSlots(this.player.hotbar, metaSlot);
+          if (remaining > 0) {
+            metaSlot.count = remaining;
+            remaining = transferSlotToSlots(this.player.inventory, metaSlot);
+          }
+        } else {
+          // Route overflow cleanly to pouches, preserving any leftover count on the ground
+          remaining = addItemToPlayerRemaining(this.player, item.itemId, item.count);
+          if (remaining > 0) {
+            remaining = addItemToPouches(this.pouches, item.itemId, remaining);
+          }
+        }
+        if (remaining < item.count) {
           this.audio.playPickup();
-          this.droppedItems.splice(i, 1);
+          if (remaining <= 0) {
+            this.droppedItems.splice(i, 1);
+          } else {
+            item.count = remaining;
+          }
           this.emitHud(true);
         }
       }
@@ -2755,6 +2980,11 @@ export class GameEngine {
       }
     }
 
+    const playerDist = Math.hypot(this.player.x - bomb.x, this.player.y - bomb.y);
+    if (playerDist <= bomb.radius + PLAYER_RADIUS) {
+      this.applyDamageToPlayer(Math.max(1, Math.round(bomb.entityDamage * 0.5)), false, false);
+    }
+
     const expXp = Math.max(3, brokenWalls * 2 + hitEnemies * 6);
     this.grantSkillXp('explosives', expXp);
     this.audio.playWallBreak(0.65, bomb.x - this.player.x);
@@ -2805,11 +3035,14 @@ export class GameEngine {
         return null;
       },
       getWallAt: (tx, ty) => getWallId(this.getTile(tx, ty)),
+      greatBarrierUnlocked: this.greatBarrierUnlocked,
       breakWallAt: (tx, ty) => {
         const cell = this.getTile(tx, ty);
         const wId = getWallId(cell);
         const wallDef = getWallDef(wId);
-        if (!wallDef || wallDef.indestructible) return;
+        if (!wallDef || wallDef.indestructible || (wId === WallId.GreatBarrier && !this.greatBarrierUnlocked)) {
+          return;
+        }
         const ovId = getOverlayId(cell);
         const gId = getGroundId(cell);
         const flags = (cell >>> 28) & 0x0f;
@@ -3032,9 +3265,29 @@ export class GameEngine {
         );
       }
     } else if (e.policy === 'boss_slime') {
-      // Leap slam onto telegraph target with AoE shockwave
-      e.x = e.telegraphX;
-      e.y = e.telegraphY;
+      // Leap slam onto telegraph target, clamped to last walkable position so boss never clips into walls/chasm
+      const occR = e.radius * 0.65;
+      let landX = e.x;
+      let landY = e.y;
+      if (this.canEntityOccupy(e.telegraphX, e.telegraphY, occR)) {
+        landX = e.telegraphX;
+        landY = e.telegraphY;
+      } else {
+        const steps = 8;
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          const cx = e.x + (e.telegraphX - e.x) * t;
+          const cy = e.y + (e.telegraphY - e.y) * t;
+          if (this.canEntityOccupy(cx, cy, occR)) {
+            landX = cx;
+            landY = cy;
+          } else {
+            break;
+          }
+        }
+      }
+      e.x = landX;
+      e.y = landY;
       e.vx = 0;
       e.vy = 0;
       e.stateTimer = 0.22;
@@ -3069,6 +3322,7 @@ export class GameEngine {
     damage: number,
     radius: number,
     colorHex: string,
+    isCrit = false,
   ): void {
     this.projectiles.push({
       uid: this.nextProjectileUid++,
@@ -3081,6 +3335,7 @@ export class GameEngine {
       radius,
       life: 1.8,
       colorHex,
+      isCrit,
     });
   }
 
@@ -3108,7 +3363,7 @@ export class GameEngine {
         for (const e of this.enemies) {
           if (e.state === 'dying') continue;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
-            this.damageEnemy(e, p.damage, false, p.vx, p.vy);
+            this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy);
             hit = true;
             break;
           }
@@ -3123,7 +3378,7 @@ export class GameEngine {
     }
   }
 
-  private applyDamageToPlayer(rawDamage: number, armorIgnoring: boolean, isBossSource: boolean): void {
+  private applyDamageToPlayer(rawDamage: number, armorIgnoring: boolean, _isBossSource: boolean): void {
     if (this.player.invulnTimer > 0 && !armorIgnoring) return;
     const stats = this.getPlayerStats();
     const res = computeIncomingDamage({
@@ -3131,12 +3386,14 @@ export class GameEngine {
       armor: stats.armor,
       isBlocking: this.player.blocking,
       shieldBlockReduction: stats.blockReduction,
-      bossDamageReduction: isBossSource ? 0 : 0,
+      bossDamageReduction: 0,
       armorIgnoring,
     });
 
     this.player.hp = Math.max(0, this.player.hp - res.finalDamage);
-    this.player.invulnTimer = 0.55;
+    if (!armorIgnoring) {
+      this.player.invulnTimer = 0.55;
+    }
 
     if (res.blocked) {
       // Exact Section 5.2 rule: Shield durability consumed ONLY on actual block
@@ -3520,11 +3777,14 @@ export class GameEngine {
       const isOpenPlacementTile = (cx: number, cy: number): boolean => {
         const c = this.getTile(cx, cy);
         if (getWallId(c) !== WallId.None || getOverlayId(c) !== OverlayId.None) return false;
-        const g = getGroundId(c);
-        if (heldItem?.category === 'bridge' || heldItem?.placeOverlayId === OverlayId.FishTrap) {
-          return g !== GroundId.Void;
+        const gDef = getGroundDef(getGroundId(c));
+        if (heldItem?.category === 'bridge') {
+          return Boolean(gDef.isChasm || gDef.isWater);
         }
-        return g !== GroundId.Void && g !== GroundId.Water && g !== GroundId.Lava;
+        if (heldItem?.placeOverlayId === OverlayId.FishTrap) {
+          return Boolean(gDef.walkable || gDef.isWater);
+        }
+        return Boolean(gDef.walkable);
       };
 
       if (isHeldPlaceable) {
@@ -3580,14 +3840,33 @@ export class GameEngine {
     const item = slot ? getItemDef(slot.itemId) : undefined;
     const isWeapon = item?.category === 'weapon';
 
-    // Phase 5 Bomb deployment on primary click/button
+    // Phase 5 Bomb deployment on primary click/button (prevent placement inside solid walls)
     if (item?.category === 'bomb' && item.bombRadius) {
       const dxB = aimX - this.player.x;
       const dyB = aimZ - this.player.y;
       const distB = Math.hypot(dxB, dyB);
       const throwDist = Math.min(3.5, Math.max(0.8, distB));
-      const bx = this.player.x + (dxB / Math.max(0.05, distB)) * throwDist;
-      const by = this.player.y + (dyB / Math.max(0.05, distB)) * throwDist;
+      const dirX = dxB / Math.max(0.05, distB);
+      const dirY = dyB / Math.max(0.05, distB);
+      let bx = this.player.x + dirX * throwDist;
+      let by = this.player.y + dirY * throwDist;
+      if (getWallId(this.getTile(Math.floor(bx), Math.floor(by))) !== WallId.None) {
+        let validFound = false;
+        for (let step = 7; step >= 0; step--) {
+          const candX = this.player.x + dirX * (throwDist * (step / 8));
+          const candY = this.player.y + dirY * (throwDist * (step / 8));
+          if (getWallId(this.getTile(Math.floor(candX), Math.floor(candY))) === WallId.None) {
+            bx = candX;
+            by = candY;
+            validFound = true;
+            break;
+          }
+        }
+        if (!validFound) {
+          this.showToast('壁の中には爆弾を設置できません');
+          return true;
+        }
+      }
       this.activeBombs.push({
         uid: this.nextBombUid++,
         itemId: item.id,
@@ -3627,7 +3906,6 @@ export class GameEngine {
       const roll = computeOutgoingDamage({
         baseDamage: stats.weaponDamage,
         critChance: stats.critChance,
-        reinforced: Boolean(slot?.reinforced),
       });
       this.spawnProjectile(
         true,
@@ -3638,6 +3916,7 @@ export class GameEngine {
         roll.damage,
         0.26,
         item.accentHex,
+        roll.isCrit,
       );
       consumeSlotDurability(slot, 1);
       this.grantSkillXp('magic', 2);
@@ -3685,7 +3964,6 @@ export class GameEngine {
         const roll = computeOutgoingDamage({
           baseDamage: stats.weaponDamage,
           critChance: stats.critChance,
-          reinforced: Boolean(slot?.reinforced),
         });
         this.damageEnemy(e, roll.damage, roll.isCrit, e.x - this.player.x, e.y - this.player.y);
       }
@@ -3777,18 +4055,75 @@ export class GameEngine {
 
     const chipHex = wallDef?.baseHex ?? '#d97706';
     if (result.destroyed) {
-      // Remove Phase 4 automation device, auto-furnace, or Phase 5 ranch furniture
+      // Remove Phase 4 automation device, auto-furnace, or Phase 5 ranch furniture — spilling stored items safely
       if (overlayToDeviceKind(prevOvId)) {
+        const dev = this.automation.getDevice(tx, ty);
+        if (dev?.kind === 'fish_trap' && dev.trapStorage) {
+          for (const [storedItemId, qty] of Object.entries(dev.trapStorage)) {
+            if (qty > 0) {
+              this.droppedItems.push({
+                id: this.nextDropId++,
+                itemId: storedItemId,
+                count: qty,
+                x: tx + 0.5,
+                y: ty + 0.5,
+                vx: (Math.random() - 0.5) * 1.8,
+                vy: (Math.random() - 0.5) * 1.8,
+                age: 0,
+              });
+            }
+          }
+        }
         this.automation.removeDevice(tx, ty);
       } else if (prevOvId === OverlayId.Furnace) {
+        const furnace = this.automation.furnaces.get(tileKey(tx, ty));
+        if (furnace) {
+          if (furnace.inputOreId && furnace.inputCount > 0) {
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: furnace.inputOreId,
+              count: furnace.inputCount,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: (Math.random() - 0.5) * 1.8,
+              vy: (Math.random() - 0.5) * 1.8,
+              age: 0,
+            });
+          }
+          if (furnace.outputIngotId && furnace.outputCount > 0) {
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: furnace.outputIngotId,
+              count: furnace.outputCount,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: (Math.random() - 0.5) * 1.8,
+              vy: (Math.random() - 0.5) * 1.8,
+              age: 0,
+            });
+          }
+        }
         this.automation.unregisterFurnace(tx, ty);
       } else if (prevOvId === OverlayId.FeedingTrough) {
+        const brokenTrough = this.cattleData.troughs.find((t) => t.tx === tx && t.ty === ty);
+        if (brokenTrough && brokenTrough.feedItemId && brokenTrough.count > 0) {
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: brokenTrough.feedItemId,
+            count: brokenTrough.count,
+            x: tx + 0.5,
+            y: ty + 0.5,
+            vx: (Math.random() - 0.5) * 1.8,
+            vy: (Math.random() - 0.5) * 1.8,
+            age: 0,
+          });
+        }
         this.cattleData.troughs = this.cattleData.troughs.filter((t) => !(t.tx === tx && t.ty === ty));
       } else if (prevOvId === OverlayId.HardenedSap) {
         this.cattleData.saps = this.cattleData.saps.filter((s) => !(s.tx === tx && s.ty === ty));
       }
 
-      // If breaking a placed Wooden Chest, spill its stored contents safely!
+      // If breaking a placed Wooden Chest, spill its stored contents with full metadata intact!
       if (prevOvId === OverlayId.WoodenChest) {
         const chestId = `chest_${tx}_${ty}`;
         const chest = this.chests.get(chestId);
@@ -3804,6 +4139,19 @@ export class GameEngine {
                 vx: (Math.random() - 0.5) * 2.0,
                 vy: (Math.random() - 0.5) * 2.0,
                 age: 0,
+                ...(cSlot.durability !== undefined ? { durability: cSlot.durability } : {}),
+                ...(cSlot.maxDurability !== undefined ? { maxDurability: cSlot.maxDurability } : {}),
+                ...(cSlot.reinforced ? { reinforced: true } : {}),
+                ...(cSlot.cookedData
+                  ? {
+                      cookedData: {
+                        ...cSlot.cookedData,
+                        ingredientIds: [...cSlot.cookedData.ingredientIds] as [string, string],
+                        permanentHpSourceIds: [...cSlot.cookedData.permanentHpSourceIds],
+                        buffs: { ...cSlot.cookedData.buffs },
+                      },
+                    }
+                  : {}),
               });
             }
           }
@@ -3911,8 +4259,12 @@ export class GameEngine {
     const item = getItemDef(slot.itemId);
     if (!item) return;
 
-    // Bomb deployment via right-click / secondary button as well
+    // Bomb deployment via right-click / secondary button as well (blocked inside solid walls)
     if (item.category === 'bomb' && item.bombRadius) {
+      if (getWallId(cell) !== WallId.None) {
+        this.showToast('壁の中には爆弾を設置できません');
+        return;
+      }
       this.activeBombs.push({
         uid: this.nextBombUid++,
         itemId: item.id,
@@ -4162,8 +4514,9 @@ export class GameEngine {
 
   private buildBossSummaries(): BossStatusSummary[] {
     return ALL_BOSSES.map((b) => {
-      const ax = b.spawnAnchor?.x ?? 0;
-      const ay = b.spawnAnchor?.y ?? 0;
+      const anchor = getBossSpawnAnchorForConfig(b.id, this.worldConfig) ?? b.spawnAnchor;
+      const ax = anchor?.x ?? 0;
+      const ay = anchor?.y ?? 0;
       const coreItemId = BOSS_CORE_BY_ID[b.id] ?? '';
       return {
         id: b.id,
@@ -4210,8 +4563,9 @@ export class GameEngine {
     const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
     const stats = this.getPlayerStats();
     const held = this.player.hotbar[this.player.selectedHotbarIndex];
-    const heldDef = held ? getItemDef(held.itemId) : undefined;
-    const reinforceMult = held?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+    const heldBroken = Boolean(held && held.durability !== undefined && held.durability <= 0);
+    const heldDef = held && !heldBroken ? getItemDef(held.itemId) : undefined;
+    const reinforceMult = held && !heldBroken && held.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
     const miningPowerTotal = computeMiningDamage({
       toolDamage: Math.round((heldDef?.miningDamage ?? 0) * reinforceMult),
       flatBonus: stats.miningFlatBonus,

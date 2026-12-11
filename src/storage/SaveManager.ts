@@ -29,6 +29,7 @@ function openDb(): Promise<IDBDatabase> {
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
+    req.onblocked = () => reject(new Error('IndexedDB open blocked by another tab'));
   });
 }
 
@@ -37,7 +38,10 @@ export class SaveManager {
 
   private getDb(): Promise<IDBDatabase> {
     if (!this.dbPromise) {
-      this.dbPromise = openDb();
+      this.dbPromise = openDb().catch((err) => {
+        this.dbPromise = null;
+        throw err;
+      });
     }
     return this.dbPromise;
   }
@@ -95,17 +99,19 @@ export class SaveManager {
     }
   }
 
-  public async saveWorldMeta(meta: SavedWorldMeta): Promise<void> {
+  public async saveWorldMeta(meta: SavedWorldMeta): Promise<boolean> {
     try {
       const db = await this.getDb();
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_META, 'readwrite');
         tx.objectStore(STORE_META).put(meta);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to save world metadata'));
       });
-    } catch {
-      // Fallback gracefully
+      return true;
+    } catch (err) {
+      console.warn('[SaveManager] saveWorldMeta failed:', err);
+      return false;
     }
   }
 
@@ -123,7 +129,7 @@ export class SaveManager {
     }
   }
 
-  public async saveChunkFallback(worldId: string, cx: number, cy: number, cells: Uint32Array): Promise<void> {
+  public async saveChunkFallback(worldId: string, cx: number, cy: number, cells: Uint32Array): Promise<boolean> {
     try {
       const db = await this.getDb();
       const key = `${worldId}:${cx},${cy}`;
@@ -132,10 +138,12 @@ export class SaveManager {
         const tx = db.transaction(STORE_CHUNKS, 'readwrite');
         tx.objectStore(STORE_CHUNKS).put(copy, key);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to save chunk fallback'));
       });
-    } catch {
-      // Ignore fallback write error
+      return true;
+    } catch (err) {
+      console.warn('[SaveManager] saveChunkFallback failed:', err);
+      return false;
     }
   }
 

@@ -182,6 +182,7 @@ export interface ProjectileInstance {
   life: number;
   colorHex: string;
   armorIgnoring?: boolean;
+  isCrit?: boolean;
 }
 
 export interface PlayerState {
@@ -230,6 +231,10 @@ export interface DroppedItem {
   vx: number;
   vy: number;
   age: number;
+  cookedData?: CookedDishData;
+  durability?: number;
+  maxDurability?: number;
+  reinforced?: boolean;
 }
 
 export type CattleFeedType = 'crop' | 'bug' | 'kelp';

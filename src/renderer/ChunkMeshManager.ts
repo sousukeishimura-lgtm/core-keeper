@@ -30,6 +30,7 @@ interface ChunkVisual {
   group: THREE.Group;
   sectors: SectorVisual[];
   propMeshes: THREE.Object3D[];
+  flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }>;
 }
 
 const WALL_HEIGHT = 0.86;
@@ -487,6 +488,7 @@ export class ChunkMeshManager {
     sx: number,
     sy: number,
     propMeshes: THREE.Object3D[],
+    flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }>,
     chunkGroup: THREE.Group,
   ): SectorVisual {
     const startX = chunk.cx * CHUNK_SIZE + sx * SECTOR_SIZE;
@@ -507,7 +509,7 @@ export class ChunkMeshManager {
     const sectorGroup = new THREE.Group();
     const boundingSphere = new THREE.Sphere(
       new THREE.Vector3(startX + SECTOR_SIZE * 0.5, 0.4, startY + SECTOR_SIZE * 0.5),
-      SECTOR_SIZE * 0.85,
+      SECTOR_SIZE * 1.15,
     );
 
     // 1. Ground InstancedMesh (16x16 = 256 instances, tight frustum sphere!)
@@ -606,6 +608,8 @@ export class ChunkMeshManager {
           const torch = this.createCompositeTorch(wx, wz);
           chunkGroup.add(torch);
           propMeshes.push(torch);
+          const flame = torch.getObjectByName('torch_flame');
+          if (flame) flameMeshes.push({ mesh: flame, x: torch.position.x, z: torch.position.z });
         } else if (overlayId === OverlayId.GlowMushroom) {
           const mush = this.createCompositeMushroom(wx, wz);
           chunkGroup.add(mush);
@@ -618,6 +622,8 @@ export class ChunkMeshManager {
           const furn = this.createCompositeFurnace(wx, wz);
           chunkGroup.add(furn);
           propMeshes.push(furn);
+          const flame = furn.getObjectByName('torch_flame');
+          if (flame) flameMeshes.push({ mesh: flame, x: furn.position.x, z: furn.position.z });
         } else if (overlayId === OverlayId.ReinforceBench) {
           const rb = this.createCompositeReinforceBench(wx, wz);
           chunkGroup.add(rb);
@@ -634,6 +640,8 @@ export class ChunkMeshManager {
           const pot = this.createCompositeCookingPot(wx, wz);
           chunkGroup.add(pot);
           propMeshes.push(pot);
+          const flame = pot.getObjectByName('torch_flame');
+          if (flame) flameMeshes.push({ mesh: flame, x: pot.position.x, z: pot.position.z });
         }
       }
     }
@@ -669,27 +677,29 @@ export class ChunkMeshManager {
     const group = new THREE.Group();
     const sectors: SectorVisual[] = [];
     const propMeshes: THREE.Object3D[] = [];
+    const flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }> = [];
 
     for (let sy = 0; sy < SECTORS_PER_AXIS; sy++) {
       for (let sx = 0; sx < SECTORS_PER_AXIS; sx++) {
-        sectors.push(this.buildSector(chunk, sx, sy, propMeshes, group));
+        sectors.push(this.buildSector(chunk, sx, sy, propMeshes, flameMeshes, group));
       }
     }
 
     this.root.add(group);
-    this.visuals.set(chunk.key, { group, sectors, propMeshes });
+    this.visuals.set(chunk.key, { group, sectors, propMeshes, flameMeshes });
     chunk.dirtyMesh = false;
   }
 
   public animateProps(elapsedSec: number): void {
     for (const visual of this.visuals.values()) {
-      for (const obj of visual.propMeshes) {
-        const flame = obj.getObjectByName('torch_flame');
-        if (flame) {
-          const flicker = 0.88 + Math.sin(elapsedSec * 14 + obj.position.x * 3.1) * 0.14;
-          flame.scale.set(flicker, 0.92 + Math.cos(elapsedSec * 19 + obj.position.z) * 0.18, flicker);
-          flame.rotation.y = elapsedSec * 2.2;
-        }
+      for (const entry of visual.flameMeshes) {
+        const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
+        entry.mesh.scale.set(
+          flicker,
+          0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
+          flicker,
+        );
+        entry.mesh.rotation.y = elapsedSec * 2.2;
       }
     }
   }
@@ -700,8 +710,15 @@ export class ChunkMeshManager {
     this.root.remove(existing.group);
     for (const s of existing.sectors) {
       s.groundMesh.geometry.dispose();
-      s.wallMesh?.geometry.dispose();
-      s.overlayMesh?.geometry.dispose();
+      s.groundMesh.dispose();
+      if (s.wallMesh) {
+        s.wallMesh.geometry.dispose();
+        s.wallMesh.dispose();
+      }
+      if (s.overlayMesh) {
+        s.overlayMesh.geometry.dispose();
+        s.overlayMesh.dispose();
+      }
     }
     this.visuals.delete(key);
   }

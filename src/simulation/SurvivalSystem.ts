@@ -461,7 +461,7 @@ export function recordCookingCodex(
   }
   codex.push({
     pairKey: dish.pairKey,
-    ingredientIds: dish.ingredientIds,
+    ingredientIds: [...dish.ingredientIds] as [string, string],
     dishName: dish.dishName,
     bestQuality: dish.quality,
     timesCooked: 1,

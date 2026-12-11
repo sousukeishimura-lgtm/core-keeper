@@ -36,18 +36,15 @@ export async function serializeSaveBundleToGzip(
   const jsonBytes = new TextEncoder().encode(JSON.stringify(bundle));
 
   if (typeof CompressionStream !== 'undefined') {
-    const cs = new CompressionStream('gzip');
-    const writer = cs.writable.getWriter();
-    await writer.write(jsonBytes);
-    await writer.close();
-    const compressed = await new Response(cs.readable).arrayBuffer();
+    const stream = new Blob([jsonBytes]).stream().pipeThrough(new CompressionStream('gzip'));
+    const compressed = await new Response(stream).arrayBuffer();
     return new Blob([compressed], { type: 'application/gzip' });
   }
 
   return new Blob([jsonBytes], { type: 'application/json' });
 }
 
-export async function parseImportedSaveFile(file: File): Promise<{
+export async function parseImportedSaveFile(file: Blob): Promise<{
   meta: SavedWorldMeta;
   chunks: { cx: number; cy: number; buffer: ArrayBuffer }[];
 }> {
@@ -57,12 +54,12 @@ export async function parseImportedSaveFile(file: File): Promise<{
 
   // Detect gzip magic header (0x1f, 0x8b)
   const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
-  if (isGzip && typeof DecompressionStream !== 'undefined') {
-    const ds = new DecompressionStream('gzip');
-    const writer = ds.writable.getWriter();
-    await writer.write(bytes);
-    await writer.close();
-    const decompressed = await new Response(ds.readable).arrayBuffer();
+  if (isGzip) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('このブラウザは圧縮セーブデータ（gzip）の読み込みに対応していません');
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const decompressed = await new Response(stream).arrayBuffer();
     text = new TextDecoder().decode(decompressed);
   } else {
     text = new TextDecoder().decode(bytes);

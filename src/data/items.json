@@ -159,6 +159,7 @@
       "attackDamage": 38,
       "attackRange": 9.5,
       "isRanged": true,
+      "damageType": "magic",
       "attackCooldownMs": 380,
       "critChance": 0.18,
       "maxDurability": 160,

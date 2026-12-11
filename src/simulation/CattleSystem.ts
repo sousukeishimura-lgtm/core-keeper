@@ -21,6 +21,7 @@ export interface CattleTickCallbacks {
     acceptedIds: string[],
     radius: number,
   ) => string | null;
+  isWalkable?: (tx: number, ty: number) => boolean;
 }
 
 const RARE_GENES: CattleColorGene[] = ['golden', 'prism', 'abyssal'];
@@ -143,7 +144,6 @@ export function stepCattleSimulation(
       }
       sap.bugTimerSec += step;
       while (sap.bugTimerSec >= CATTLE_CONFIG.sapBugIntervalSec && sap.charges > 0) {
-        sap.bugTimerSec -= CATTLE_CONFIG.sapBugIntervalSec;
         const target = state.cattle.find((c) => {
           const sp = getCattleSpeciesDef(c.speciesId);
           if (!sp || sp.feedType !== 'bug') return false;
@@ -151,9 +151,11 @@ export function stepCattleSimulation(
           return Math.hypot(c.x - (sap.tx + 0.5), c.y - (sap.ty + 0.5)) <= CATTLE_CONFIG.sapBugRadiusTiles;
         });
         if (target) {
+          sap.bugTimerSec -= CATTLE_CONFIG.sapBugIntervalSec;
           feedCattle(target, 'live_bug', 1);
           sap.charges -= 1;
         } else {
+          sap.bugTimerSec = Math.min(sap.bugTimerSec, CATTLE_CONFIG.sapBugIntervalSec);
           break;
         }
       }
@@ -223,9 +225,12 @@ export function stepCattleSimulation(
         const walkSpeed = c.isBaby ? 0.55 : 0.42;
         const nx = c.x + Math.cos(c.wanderAngle) * walkSpeed * step;
         const ny = c.y + Math.sin(c.wanderAngle) * walkSpeed * step;
-        if (Math.hypot(nx - c.homeX, ny - c.homeY) <= 3.0) {
+        const walkable = !callbacks.isWalkable || callbacks.isWalkable(Math.floor(nx), Math.floor(ny));
+        if (walkable && Math.hypot(nx - c.homeX, ny - c.homeY) <= 3.0) {
           c.x = nx;
           c.y = ny;
+        } else if (!walkable) {
+          c.wanderAngle = (c.wanderAngle + Math.PI) % (Math.PI * 2);
         }
       }
 
@@ -279,12 +284,14 @@ export function stepCattleSimulation(
       );
       const bredIds = new Set<string>();
       for (let i = 0; i < adults.length; i++) {
+        if (state.cattle.length >= 40) break;
         const a = adults[i];
         if (bredIds.has(a.id)) continue;
         const sp = getCattleSpeciesDef(a.speciesId);
         if (!sp) continue;
 
         for (let j = i + 1; j < adults.length; j++) {
+          if (state.cattle.length >= 40) break;
           const b = adults[j];
           if (bredIds.has(b.id) || b.speciesId !== a.speciesId) continue;
           const dist = Math.hypot(a.x - b.x, a.y - b.y);

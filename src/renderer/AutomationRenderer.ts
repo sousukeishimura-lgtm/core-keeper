@@ -87,6 +87,9 @@ export class AutomationRenderer {
   private wireHubCoreGeo = new THREE.BoxGeometry(0.14, 0.075, 0.14);
   private genBaseGeo = new THREE.BoxGeometry(0.78, 0.34, 0.78);
   private genRotorGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.46, 8);
+  private genCapGeo = new THREE.TorusGeometry(0.32, 0.045, 6, 16);
+  private leverStickGeo = new THREE.BoxGeometry(0.08, 0.46, 0.08);
+  private leverKnobGeo = new THREE.SphereGeometry(0.11, 8, 8);
   private pcbBaseGeo = new THREE.BoxGeometry(0.76, 0.1, 0.76);
   private pcbCoreGeo = new THREE.BoxGeometry(0.32, 0.14, 0.32);
   private arrowTipGeo = new THREE.ConeGeometry(0.14, 0.26, 4);
@@ -94,16 +97,19 @@ export class AutomationRenderer {
   private lampBulbGeo = new THREE.SphereGeometry(0.2, 10, 8);
   private doorFrameGeo = new THREE.BoxGeometry(0.12, 0.96, 0.26);
   private doorLeafGeo = new THREE.BoxGeometry(0.42, 0.88, 0.16);
+  private doorStripGeo = new THREE.BoxGeometry(0.96, 0.08, 0.28);
   private conveyorBedGeo = new THREE.BoxGeometry(0.92, 0.08, 0.96);
   private conveyorRailGeo = new THREE.BoxGeometry(0.08, 0.14, 0.96);
   private conveyorCleatGeo = new THREE.BoxGeometry(0.56, 0.03, 0.11);
   private drillBodyGeo = new THREE.BoxGeometry(0.62, 0.48, 0.56);
+  private drillIndicatorGeo = new THREE.BoxGeometry(0.24, 0.08, 0.24);
   private drillBitGeo = new THREE.ConeGeometry(0.22, 0.46, 8);
   private armBaseGeo = new THREE.CylinderGeometry(0.24, 0.32, 0.22, 8);
   private armPostGeo = new THREE.CylinderGeometry(0.1, 0.12, 0.4, 8);
   private armBarGeo = new THREE.BoxGeometry(0.14, 0.12, 0.68);
   private armGripGeo = new THREE.BoxGeometry(0.24, 0.16, 0.16);
   private trapCageGeo = new THREE.BoxGeometry(0.72, 0.32, 0.72);
+  private trapBuoyGeo = new THREE.SphereGeometry(0.14, 8, 8);
   private boulderRockGeo = new THREE.DodecahedronGeometry(0.46, 0);
   private boulderCrystalGeo = new THREE.OctahedronGeometry(0.19, 0);
 
@@ -164,7 +170,7 @@ export class AutomationRenderer {
       base.position.y = 0.18;
       const rotor = new THREE.Mesh(this.genRotorGeo, primaryMat);
       rotor.position.y = 0.54;
-      const cap = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 6, 16), this.brassMat);
+      const cap = new THREE.Mesh(this.genCapGeo, this.brassMat);
       cap.rotation.x = Math.PI / 2;
       cap.position.y = 0.48;
       root.add(base, rotor, cap);
@@ -180,9 +186,9 @@ export class AutomationRenderer {
       base.position.y = 0.06;
       leverHandle = new THREE.Group();
       leverHandle.position.set(0, 0.12, 0);
-      const stick = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.46, 0.08), this.woodMat);
+      const stick = new THREE.Mesh(this.leverStickGeo, this.woodMat);
       stick.position.y = 0.22;
-      const knob = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), primaryMat);
+      const knob = new THREE.Mesh(this.leverKnobGeo, primaryMat);
       knob.position.y = 0.46;
       leverHandle.add(stick, knob);
       root.add(base, leverHandle);
@@ -273,7 +279,7 @@ export class AutomationRenderer {
       doorLeft.position.set(-0.21, 0.45, 0);
       doorRight = new THREE.Mesh(this.doorLeafGeo, this.steelLightMat);
       doorRight.position.set(0.21, 0.45, 0);
-      const strip = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.08, 0.28), primaryMat);
+      const strip = new THREE.Mesh(this.doorStripGeo, primaryMat);
       strip.position.y = 0.96;
       root.add(frameL, frameR, doorLeft, doorRight, strip);
     } else if (dev.kind === 'conveyor') {
@@ -299,7 +305,7 @@ export class AutomationRenderer {
       });
       const body = new THREE.Mesh(this.drillBodyGeo, this.brassMat);
       body.position.set(0, 0.28, -0.1);
-      const indicator = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.08, 0.24), primaryMat);
+      const indicator = new THREE.Mesh(this.drillIndicatorGeo, primaryMat);
       indicator.position.set(0, 0.55, -0.1);
       const bit = new THREE.Mesh(this.drillBitGeo, this.steelLightMat);
       bit.rotation.x = Math.PI / 2;
@@ -333,7 +339,7 @@ export class AutomationRenderer {
       });
       const cage = new THREE.Mesh(this.trapCageGeo, this.woodMat);
       cage.position.y = 0.18;
-      const buoy = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), primaryMat);
+      const buoy = new THREE.Mesh(this.trapBuoyGeo, primaryMat);
       buoy.position.y = 0.42;
       root.add(cage, buoy);
       accentMesh = buoy;
@@ -505,6 +511,12 @@ export class AutomationRenderer {
     for (const b of boulders.values()) {
       activeBoulderKeys.add(b.key);
       let vis = this.boulderVisuals.get(b.key);
+      if (vis && vis.oreItemId !== b.oreItemId) {
+        this.root.remove(vis.root);
+        vis.oreMat.dispose();
+        this.boulderVisuals.delete(b.key);
+        vis = undefined;
+      }
       if (!vis) {
         vis = this.buildBoulderVisual(b);
         this.boulderVisuals.set(b.key, vis);
@@ -557,6 +569,9 @@ export class AutomationRenderer {
     this.wireHubCoreGeo.dispose();
     this.genBaseGeo.dispose();
     this.genRotorGeo.dispose();
+    this.genCapGeo.dispose();
+    this.leverStickGeo.dispose();
+    this.leverKnobGeo.dispose();
     this.pcbBaseGeo.dispose();
     this.pcbCoreGeo.dispose();
     this.arrowTipGeo.dispose();
@@ -564,16 +579,19 @@ export class AutomationRenderer {
     this.lampBulbGeo.dispose();
     this.doorFrameGeo.dispose();
     this.doorLeafGeo.dispose();
+    this.doorStripGeo.dispose();
     this.conveyorBedGeo.dispose();
     this.conveyorRailGeo.dispose();
     this.conveyorCleatGeo.dispose();
     this.drillBodyGeo.dispose();
+    this.drillIndicatorGeo.dispose();
     this.drillBitGeo.dispose();
     this.armBaseGeo.dispose();
     this.armPostGeo.dispose();
     this.armBarGeo.dispose();
     this.armGripGeo.dispose();
     this.trapCageGeo.dispose();
+    this.trapBuoyGeo.dispose();
     this.boulderRockGeo.dispose();
     this.boulderCrystalGeo.dispose();
   }

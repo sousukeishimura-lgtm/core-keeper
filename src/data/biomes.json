@@ -1,5 +1,5 @@
 {
-  "worldRadiusLimit": 1500,
+  "worldRadiusLimit": 10000,
   "spawnSafeRadius": 9,
   "boundaryWaveAmplitude": 18,
   "biomes": [
@@ -158,13 +158,13 @@
       "name": "境界の彼方・虚無領域",
       "englishName": "Void Reach",
       "minRadius": 1320,
-      "maxRadius": 1500,
+      "maxRadius": 10000,
       "groundId": 10,
-      "wallId": 10,
+      "wallId": 8,
       "primaryOreId": 18,
       "secondaryOreId": 18,
-      "oreChance": 0.08,
-      "ambientLight": [0.10, 0.07, 0.16],
+      "oreChance": 0.1,
+      "ambientLight": [0.14, 0.11, 0.22],
       "mapColor": "#32224a",
       "wallDensity": 0.52
     }

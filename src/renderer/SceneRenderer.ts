@@ -129,6 +129,11 @@ export class SceneRenderer {
   // Dropped item pickups
   private dropMeshes = new Map<number, THREE.Group>();
   private dropGeo: THREE.OctahedronGeometry;
+  private dropShadowGeo: THREE.CircleGeometry;
+  private dropShadowMat: THREE.MeshBasicMaterial;
+  private readonly onContextLost = (e: Event): void => {
+    e.preventDefault();
+  };
 
   // Phase 2 Enemies, Projectiles & Slash Bursts
   private enemyVisuals = new Map<number, EnemyVisual>();
@@ -168,7 +173,9 @@ export class SceneRenderer {
 
     // Studio environment map for PBR metallics (Explorer helmet, pickaxe, Core brass)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    const envScene = new RoomEnvironment();
+    this.scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+    envScene.dispose();
     pmrem.dispose();
 
     // Narrow-FOV tilted 2.5D top-down camera (~60 deg pitch)
@@ -217,7 +224,9 @@ export class SceneRenderer {
 
     // Tile hover cursor frame + crisp top-face targeting reticle
     this.hoverCursor = new THREE.Group();
-    const boxEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.04, 0.9, 1.04));
+    const tmpBox = new THREE.BoxGeometry(1.04, 0.9, 1.04);
+    const boxEdges = new THREE.EdgesGeometry(tmpBox);
+    tmpBox.dispose();
     this.hoverMat = new THREE.LineBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.95 });
     this.hoverWire = new THREE.LineSegments(boxEdges, this.hoverMat);
     this.hoverCursor.add(this.hoverWire);
@@ -268,14 +277,19 @@ export class SceneRenderer {
     this.particleMesh.instanceMatrix.needsUpdate = true;
 
     this.dropGeo = new THREE.OctahedronGeometry(0.17, 0);
+    this.dropShadowGeo = new THREE.CircleGeometry(0.18, 10);
+    this.dropShadowMat = new THREE.MeshBasicMaterial({
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+    });
     this.projectileGeo = new THREE.SphereGeometry(0.2, 8, 8);
     this.slashGeo = new THREE.RingGeometry(0.45, 1.18, 12, 1, -Math.PI * 0.42, Math.PI * 0.84);
     this.slashGeo.rotateX(-Math.PI / 2);
 
     // WebGL context loss safety
-    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-    });
+    this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
 
     // ResizeObserver for crisp responsive viewport + exact mouse raycasting
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -587,10 +601,7 @@ export class SceneRenderer {
           }),
         );
         mesh.add(gem);
-        const shadow = new THREE.Mesh(
-          new THREE.CircleGeometry(0.18, 10),
-          new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.4, depthWrite: false }),
-        );
+        const shadow = new THREE.Mesh(this.dropShadowGeo, this.dropShadowMat);
         shadow.rotation.x = -Math.PI / 2;
         shadow.position.y = -0.18;
         mesh.add(shadow);
@@ -607,6 +618,10 @@ export class SceneRenderer {
     for (const [id, mesh] of this.dropMeshes.entries()) {
       if (!activeIds.has(id)) {
         this.scene.remove(mesh);
+        const gem = mesh.children[0] as THREE.Mesh | undefined;
+        if (gem && gem.material && !Array.isArray(gem.material)) {
+          gem.material.dispose();
+        }
         this.dropMeshes.delete(id);
       }
     }
@@ -931,8 +946,8 @@ export class SceneRenderer {
       if (!activeUids.has(uid)) {
         this.scene.remove(vis.root);
         this.scene.remove(vis.telegraphGroup);
-        vis.bodyMat.dispose();
-        vis.telegraphMat.dispose();
+        this.disposeObjectTree(vis.root);
+        this.disposeObjectTree(vis.telegraphGroup);
         this.enemyVisuals.delete(uid);
       }
     }
@@ -1183,35 +1198,94 @@ export class SceneRenderer {
     return this.renderer.info.render.calls;
   }
 
+  private disposeObjectTree(
+    root: THREE.Object3D,
+    skip?: Set<THREE.BufferGeometry | THREE.Material>,
+  ): void {
+    const geos = new Set<THREE.BufferGeometry>();
+    const mats = new Set<THREE.Material>();
+    root.traverse((obj) => {
+      const candidate = obj as {
+        geometry?: THREE.BufferGeometry;
+        material?: THREE.Material | THREE.Material[];
+      };
+      if (candidate.geometry && !skip?.has(candidate.geometry)) {
+        geos.add(candidate.geometry);
+      }
+      if (candidate.material) {
+        if (Array.isArray(candidate.material)) {
+          for (const m of candidate.material) {
+            if (!skip?.has(m)) mats.add(m);
+          }
+        } else if (!skip?.has(candidate.material)) {
+          mats.add(candidate.material);
+        }
+      }
+    });
+    for (const g of geos) g.dispose();
+    for (const m of mats) m.dispose();
+  }
+
   public dispose(): void {
     this.resizeObserver.disconnect();
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.chunkMeshes.dispose();
     this.automationRenderer.dispose();
     this.cattleRenderer.dispose();
     this.lighting.dispose();
     this.atlas.dispose();
+
+    const sharedDropSkip = new Set<THREE.BufferGeometry | THREE.Material>([
+      this.dropGeo,
+      this.dropShadowGeo,
+      this.dropShadowMat,
+    ]);
+    for (const mesh of this.dropMeshes.values()) {
+      this.scene.remove(mesh);
+      this.disposeObjectTree(mesh, sharedDropSkip);
+    }
+    this.dropMeshes.clear();
+
     this.dropGeo.dispose();
+    this.dropShadowGeo.dispose();
+    this.dropShadowMat.dispose();
     this.projectileGeo.dispose();
     this.slashGeo.dispose();
+
     for (const vis of this.enemyVisuals.values()) {
-      vis.bodyMat.dispose();
-      vis.telegraphMat.dispose();
+      this.scene.remove(vis.root);
+      this.scene.remove(vis.telegraphGroup);
+      this.disposeObjectTree(vis.root);
+      this.disposeObjectTree(vis.telegraphGroup);
     }
     this.enemyVisuals.clear();
+
     for (const mesh of this.projectileMeshes.values()) {
+      this.scene.remove(mesh);
       (mesh.material as THREE.Material).dispose();
     }
     this.projectileMeshes.clear();
+
     for (const sb of this.slashBursts) {
+      this.scene.remove(sb.mesh);
       sb.mat.dispose();
     }
     this.slashBursts = [];
+
+    this.scene.remove(this.explorerGroup);
+    this.disposeObjectTree(this.explorerGroup);
+    this.scene.remove(this.coreMonument);
+    this.disposeObjectTree(this.coreMonument);
+
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
+    this.particleMesh.dispose();
     this.hoverWire.geometry.dispose();
     this.hoverMat.dispose();
     this.hoverTopRim.geometry.dispose();
     this.hoverTopMat.dispose();
+    this.scene.environment?.dispose();
+    this.scene.environment = null;
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

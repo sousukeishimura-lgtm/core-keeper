@@ -6,6 +6,8 @@ export class AudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private ambientGain: GainNode | null = null;
+  private droneOsc: OscillatorNode | null = null;
+  private droneFilter: BiquadFilterNode | null = null;
   private muted = false;
   private tabHidden = false;
   private unlocked = false;
@@ -49,6 +51,8 @@ export class AudioEngine {
     const osc = this.ctx.createOscillator();
     const filter = this.ctx.createBiquadFilter();
     this.ambientGain = this.ctx.createGain();
+    this.droneOsc = osc;
+    this.droneFilter = filter;
 
     osc.type = 'triangle';
     osc.frequency.value = 54;
@@ -88,6 +92,19 @@ export class AudioEngine {
     return this.masterGain;
   }
 
+  private bindAutoDisconnect(source: AudioScheduledSourceNode, nodes: AudioNode[]): void {
+    source.onended = () => {
+      for (const node of nodes) {
+        if (node === this.masterGain) continue;
+        try {
+          node.disconnect();
+        } catch {
+          // ignore already-disconnected nodes
+        }
+      }
+    };
+  }
+
   public playMineHit(pitch: number, resisted: boolean, relX = 0): void {
     if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
     const now = this.ctx.currentTime;
@@ -105,6 +122,7 @@ export class AudioEngine {
 
     osc.connect(gain);
     gain.connect(dest);
+    this.bindAutoDisconnect(osc, [osc, gain, dest]);
     osc.start(now);
     osc.stop(now + 0.11);
   }
@@ -137,6 +155,7 @@ export class AudioEngine {
     noise.connect(filter);
     filter.connect(gain);
     gain.connect(dest);
+    this.bindAutoDisconnect(noise, [noise, filter, gain, dest]);
     noise.start(now);
   }
 
@@ -155,6 +174,7 @@ export class AudioEngine {
 
     osc.connect(gain);
     gain.connect(dest);
+    this.bindAutoDisconnect(osc, [osc, gain, dest]);
     osc.start(now);
     osc.stop(now + 0.1);
   }
@@ -171,6 +191,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
     osc.connect(gain);
     gain.connect(this.masterGain);
+    this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.17);
   }
@@ -187,6 +208,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
     osc.connect(gain);
     gain.connect(this.masterGain);
+    this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.05);
   }
@@ -204,6 +226,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
     osc.connect(gain);
     gain.connect(dest);
+    this.bindAutoDisconnect(osc, [osc, gain, dest]);
     osc.start(now);
     osc.stop(now + 0.11);
   }
@@ -221,6 +244,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
     osc.connect(gain);
     gain.connect(dest);
+    this.bindAutoDisconnect(osc, [osc, gain, dest]);
     osc.start(now);
     osc.stop(now + 0.13);
   }
@@ -237,6 +261,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
     osc.connect(gain);
     gain.connect(this.masterGain);
+    this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.17);
   }
@@ -253,6 +278,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
     osc.connect(gain);
     gain.connect(this.masterGain);
+    this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.21);
   }
@@ -269,6 +295,7 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
     osc.connect(gain);
     gain.connect(this.masterGain);
+    this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.46);
   }
@@ -287,6 +314,7 @@ export class AudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.055 + 0.16);
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.bindAutoDisconnect(osc, [osc, gain]);
       osc.start(now + i * 0.055);
       osc.stop(now + i * 0.055 + 0.17);
     });
@@ -306,6 +334,7 @@ export class AudioEngine {
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.09 + 0.45);
       osc.connect(gain);
       gain.connect(this.masterGain);
+      this.bindAutoDisconnect(osc, [osc, gain]);
       osc.start(now + i * 0.09);
       osc.stop(now + i * 0.09 + 0.46);
     });
@@ -315,9 +344,43 @@ export class AudioEngine {
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibility);
     }
+    if (this.droneOsc) {
+      try {
+        this.droneOsc.stop();
+        this.droneOsc.disconnect();
+      } catch {
+        // ignore
+      }
+      this.droneOsc = null;
+    }
+    if (this.droneFilter) {
+      try {
+        this.droneFilter.disconnect();
+      } catch {
+        // ignore
+      }
+      this.droneFilter = null;
+    }
+    if (this.ambientGain) {
+      try {
+        this.ambientGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.ambientGain = null;
+    }
+    if (this.masterGain) {
+      try {
+        this.masterGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.masterGain = null;
+    }
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;
     }
+    this.unlocked = false;
   }
 }

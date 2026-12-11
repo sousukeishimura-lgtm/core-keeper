@@ -127,6 +127,7 @@ export function applyMiningHit(
       };
     }
 
+    const isBarrierSealed = wallId === WallId.GreatBarrier && !greatBarrierUnlocked;
     const effectiveResistance =
       wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 0 : wallDef.miningResistance;
     const effectiveMaxHp =
@@ -134,7 +135,7 @@ export function applyMiningHit(
 
     const eff = computeEffectiveDamage(miningDamage, effectiveResistance, {
       isBareHand,
-      indestructible: wallDef.indestructible,
+      indestructible: Boolean(wallDef.indestructible) || isBarrierSealed,
     });
 
     if (eff <= 0) {

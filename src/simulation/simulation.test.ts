@@ -70,6 +70,37 @@ test('WorldGenerator resolves concentric biome rings across world radii', () => 
   assert.equal(getBiomeIdAt(1400, 0, calmConfig), 'void_reach');
 });
 
+test('WorldGenerator generates continuous terrain in chunk (0,2) and expanded outer regions beyond 1500', () => {
+  // Chunk (0, 2) covers x=0..63, y=128..191 (spanning Primordial Dirt, Inner Chasm, and Red Clay / Ancient Stone)
+  const chunk02 = generateChunkCells(0, 2, DEFAULT_WORLD_CONFIG);
+  let mineableWalls02 = 0;
+  let walkableFloors02 = 0;
+  for (let i = 0; i < chunk02.length; i++) {
+    const w = getWallId(chunk02[i]);
+    const g = getGroundId(chunk02[i]);
+    if (w !== WallId.None && w !== WallId.Obsidian) mineableWalls02++;
+    if (w === WallId.None && g !== GroundId.Void) walkableFloors02++;
+  }
+  assert.ok(mineableWalls02 > 1000, `Chunk (0,2) should have rich mineable walls (got ${mineableWalls02})`);
+  assert.ok(walkableFloors02 > 400, `Chunk (0,2) should have walkable terrain & chasm crossings (got ${walkableFloors02})`);
+
+  // Far outer chunk (35, 0) covers x=2240..2303 (well beyond old 1500 cutoff, inside expanded 10,000 radius)
+  const farChunk = generateChunkCells(35, 0, DEFAULT_WORLD_CONFIG);
+  let farMineableWalls = 0;
+  let farWalkable = 0;
+  let farObsidian = 0;
+  for (let i = 0; i < farChunk.length; i++) {
+    const w = getWallId(farChunk[i]);
+    const g = getGroundId(farChunk[i]);
+    if (w === WallId.Obsidian) farObsidian++;
+    else if (w !== WallId.None) farMineableWalls++;
+    else if (g !== GroundId.Void) farWalkable++;
+  }
+  assert.equal(farObsidian, 0, 'Expanded world at x=2240 should not hit Obsidian wall cutoff');
+  assert.ok(farMineableWalls > 500, 'Expanded Void Reach should generate mineable crystal/void walls');
+  assert.ok(farWalkable > 500, 'Expanded Void Reach should generate explorable caverns');
+});
+
 test('MiningSystem enforces exact Section 5.1 damage, resistance, bare-hand, and one-shot math', () => {
   // D_mine = (42 + 8 + 10) * (1 + 0.25) = 75
   const dmg = computeMiningDamage({

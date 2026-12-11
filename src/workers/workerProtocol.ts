@@ -66,5 +66,6 @@ export type WorkerResponse =
     }
   | {
       type: 'ERROR';
+      requestId?: number;
       message: string;
     };

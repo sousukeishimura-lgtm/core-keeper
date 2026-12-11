@@ -5,6 +5,7 @@ import { BossStatusSummary, WorldMapMarker } from '../types/entity';
 import { CHUNK_SIZE, WorldConfig } from '../types/world';
 
 export interface WorldMapData {
+  revision: number;
   exploredChunks: Array<{ cx: number; cy: number; colors: Uint32Array }>;
   markers: WorldMapMarker[];
   playerX: number;
@@ -64,23 +65,39 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ initialDist: number; initialZoom: number } | null>(null);
 
-  // Build crisp 64x64 offscreen chunk bitmaps from explored Uint32Array buffers
+  const lastBuiltKeyRef = useRef<string>('');
+
+  // Build or refresh 64x64 offscreen chunk bitmaps ONLY when map revision or seed changes
   useEffect(() => {
-    const cache = new Map<string, HTMLCanvasElement>();
+    const buildKey = `${data.seed}:${data.revision}`;
+    if (lastBuiltKeyRef.current === buildKey) return;
+    lastBuiltKeyRef.current = buildKey;
+
+    const existing = chunkBitmapCacheRef.current;
+    const activeKeys = new Set<string>();
     for (const chunk of data.exploredChunks) {
-      const off = document.createElement('canvas');
-      off.width = CHUNK_SIZE;
-      off.height = CHUNK_SIZE;
+      const key = `${chunk.cx},${chunk.cy}`;
+      activeKeys.add(key);
+      let off = existing.get(key);
+      if (!off) {
+        off = document.createElement('canvas');
+        off.width = CHUNK_SIZE;
+        off.height = CHUNK_SIZE;
+        existing.set(key, off);
+      }
       const octx = off.getContext('2d');
       if (!octx) continue;
       const imgData = octx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
       const view32 = new Uint32Array(imgData.data.buffer);
       view32.set(chunk.colors);
       octx.putImageData(imgData, 0, 0);
-      cache.set(`${chunk.cx},${chunk.cy}`, off);
     }
-    chunkBitmapCacheRef.current = cache;
-  }, [data]);
+    for (const key of Array.from(existing.keys())) {
+      if (!activeKeys.has(key)) {
+        existing.delete(key);
+      }
+    }
+  }, [data.revision, data.seed, data.exploredChunks]);
 
   const drawMap = useCallback(() => {
     const canvas = canvasRef.current;

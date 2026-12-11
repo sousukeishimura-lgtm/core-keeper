@@ -69,7 +69,7 @@ export function computeIncomingDamage(params: IncomingDamageParams): IncomingDam
 
   if (params.armorIgnoring) {
     return {
-      finalDamage: Math.round(dIn),
+      finalDamage: Math.max(1, Math.round(dIn)),
       armorMitigated: 0,
       shieldMitigated: 0,
       blocked: false,
@@ -87,8 +87,10 @@ export function computeIncomingDamage(params: IncomingDamageParams): IncomingDam
   let shieldMitigated = 0;
   let blocked = false;
   if (params.isBlocking && params.shieldBlockReduction && params.shieldBlockReduction > 0) {
-    shieldMitigated = remaining * params.shieldBlockReduction;
-    remaining = Math.max(1, remaining - shieldMitigated);
+    const clampedReduction = Math.min(0.9, Math.max(0, params.shieldBlockReduction));
+    const beforeShield = remaining;
+    remaining = Math.max(1, remaining * (1 - clampedReduction));
+    shieldMitigated = Math.max(0, beforeShield - remaining);
     blocked = true;
   }
 
@@ -129,7 +131,8 @@ export function rollEnemyDrops(
       results.push({ itemId: entry.itemId, count: entry.min });
       continue;
     }
-    if (rng() <= entry.chance) {
+    if (entry.chance <= 0) continue;
+    if (entry.chance >= 1 || rng() < entry.chance) {
       const baseCount = entry.min + Math.floor(rng() * (entry.max - entry.min + 1));
       const finalCount = Math.max(1, Math.round(baseCount * bossMult));
       results.push({ itemId: entry.itemId, count: finalCount });

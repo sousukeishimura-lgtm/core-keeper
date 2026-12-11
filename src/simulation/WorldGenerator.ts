@@ -118,23 +118,49 @@ export function voronoi2D(
   return { f1, edgeDist: f2 - f1, cellHash: nearestHash };
 }
 
+interface SeedBiomeConstants {
+  phase1: number;
+  phase2: number;
+  phase3: number;
+  seedRotation: number;
+}
+
+const seedConstantsCache = new Map<number, SeedBiomeConstants>();
+
+function getSeedConstants(seed: number): SeedBiomeConstants {
+  let cached = seedConstantsCache.get(seed);
+  if (!cached) {
+    if (seedConstantsCache.size >= 64) {
+      const oldest = seedConstantsCache.keys().next().value;
+      if (oldest !== undefined) seedConstantsCache.delete(oldest);
+    }
+    cached = {
+      phase1: hash2D(11, 23, seed) * Math.PI * 2,
+      phase2: hash2D(37, 41, seed) * Math.PI * 2,
+      phase3: hash2D(59, 73, seed) * Math.PI * 2,
+      seedRotation: hash2D(7, 13, seed) * 360,
+    };
+    seedConstantsCache.set(seed, cached);
+  }
+  return cached;
+}
+
+const BOUNDARY_KERNEL = [0.1, 0.2, 0.4, 0.2, 0.1] as const;
+
 /**
  * Deterministic angular convolution smoothing for organic biome boundaries.
  */
-function boundaryConvolutionOffset(angle: number, seed: number, chaos: number): number {
-  const phase1 = hash2D(11, 23, seed) * Math.PI * 2;
-  const phase2 = hash2D(37, 41, seed) * Math.PI * 2;
-  const phase3 = hash2D(59, 73, seed) * Math.PI * 2;
+function boundaryConvolutionOffset(angle: number, constants: SeedBiomeConstants, chaos: number): number {
+  const { phase1, phase2, phase3 } = constants;
   // 5-tap angular kernel convolution over harmonic waves
   let sum = 0;
-  const kernel = [0.1, 0.2, 0.4, 0.2, 0.1];
   for (let k = -2; k <= 2; k++) {
     const a = angle + k * 0.08;
     const wave =
       Math.sin(a * 3 + phase1) * 0.55 +
       Math.sin(a * 7 + phase2) * 0.3 +
       Math.cos(a * 11 + phase3) * 0.15;
-    sum += wave * kernel[k + 2];
+    sum += wave * BOUNDARY_KERNEL[k + 2];
   }
   return sum * BOUNDARY_WAVE_AMPLITUDE * chaos;
 }
@@ -143,13 +169,13 @@ function boundaryConvolutionOffset(angle: number, seed: number, chaos: number): 
  * Resolves the concentric biome at tile coordinates (tx, ty) matching Section 4.3.
  */
 export function getBiomeIdAt(tx: number, ty: number, config: WorldConfig): BiomeId {
+  const constants = getSeedConstants(config.seed);
   const dist = Math.hypot(tx, ty);
   const angle = Math.atan2(ty, tx); // -PI..PI
   const normalizedAngle = ((angle * 180) / Math.PI + 360) % 360;
-  const seedRotation = hash2D(7, 13, config.seed) * 360;
-  const rotatedAngle = (normalizedAngle + seedRotation) % 360;
+  const rotatedAngle = (normalizedAngle + constants.seedRotation) % 360;
 
-  const wave = boundaryConvolutionOffset(angle, config.seed, config.biomeChaos);
+  const wave = boundaryConvolutionOffset(angle, constants, config.biomeChaos);
   const warpedDist = Math.max(0, dist + wave * (dist > 30 ? 1 : dist / 30));
 
   if (warpedDist < 140) return 'primordial_dirt';
@@ -204,42 +230,146 @@ export function doesTileBlockLight(cell: number): boolean {
   return wallDef ? wallDef.blocksLight : false;
 }
 
-export const VOID_REACH_CHAMBERS: { x: number; y: number; radius: number; ground: GroundId }[] = [
+export interface BossArenaPlacement {
+  bossId?: string;
+  biomeId: BiomeId;
+  x: number;
+  y: number;
+  radius: number;
+  ground: GroundId;
+}
+
+export const VOID_REACH_CHAMBERS: { x: number; y: number; radius: number; ground: GroundId; bossId?: string }[] = [
   // Void Reach Central Chamber + 6 surrounding Sub-Chambers (Section 4.3)
-  { x: 1410, y: 120, radius: 16, ground: GroundId.VoidRift },
-  { x: 1380, y: 0, radius: 11, ground: GroundId.VoidRift },
+  { bossId: 'boss_abyssal_eclipse', x: 1410, y: 120, radius: 16, ground: GroundId.VoidRift },
+  { bossId: 'boss_void_sentinel', x: 1380, y: 0, radius: 11, ground: GroundId.VoidRift },
   { x: 1445, y: 80, radius: 9, ground: GroundId.VoidRift },
   { x: 1445, y: 160, radius: 9, ground: GroundId.VoidRift },
   { x: 1370, y: 165, radius: 9, ground: GroundId.VoidRift },
   { x: 1370, y: 75, radius: 9, ground: GroundId.VoidRift },
-  { x: 0, y: -1390, radius: 13, ground: GroundId.VoidRift },
+  { bossId: 'boss_omega_automaton', x: 0, y: -1390, radius: 13, ground: GroundId.VoidRift },
 ];
 
-const BOSS_ARENAS: { x: number; y: number; radius: number; ground: GroundId }[] = [
+interface BossArenaSpec {
+  bossId: string;
+  biomeId: BiomeId;
+  baseDist: number;
+  rotatedDeg: number;
+  radius: number;
+  ground: GroundId;
+  postBarrier?: boolean;
+}
+
+/**
+ * Polar boss arena specifications in the biome-rotated coordinate frame.
+ * Every sector-biome boss is placed cleanly inside its biome sector for any world seed,
+ * and every post-barrier boss is kept safely beyond Great Barrier + wave margin.
+ */
+const BOSS_ARENA_SPECS: readonly BossArenaSpec[] = [
   // Arc 1
-  { x: 0, y: -64, radius: 11, ground: GroundId.Dirt },
-  { x: 165, y: 12, radius: 12, ground: GroundId.Clay },
-  { x: -250, y: -20, radius: 12, ground: GroundId.Stone },
-  // Arc 2
-  { x: 420, y: -220, radius: 13, ground: GroundId.Forest },
-  { x: -180, y: 540, radius: 13, ground: GroundId.SunkenSand },
-  { x: -520, y: -380, radius: 13, ground: GroundId.DesertSand },
+  { bossId: 'boss_glurch_slime', biomeId: 'primordial_dirt', baseDist: 64, rotatedDeg: 270, radius: 11, ground: GroundId.Dirt },
+  { bossId: 'boss_ghorm_worm', biomeId: 'red_clay', baseDist: 230, rotatedDeg: 90, radius: 12, ground: GroundId.Clay },
+  { bossId: 'boss_malugaz_mage', biomeId: 'ancient_stone', baseDist: 265, rotatedDeg: 270, radius: 12, ground: GroundId.Stone },
+  // Arc 2 (outside Great Barrier: 470 + wave + radius + margin)
+  { bossId: 'boss_jade_titan', biomeId: 'jade_forest', baseDist: 555, rotatedDeg: 60, radius: 13, ground: GroundId.Forest, postBarrier: true },
+  { bossId: 'boss_sunken_titan', biomeId: 'sunken_sea', baseDist: 570, rotatedDeg: 180, radius: 13, ground: GroundId.SunkenSand, postBarrier: true },
+  { bossId: 'boss_desert_titan', biomeId: 'scorching_desert', baseDist: 585, rotatedDeg: 300, radius: 13, ground: GroundId.DesertSand, postBarrier: true },
   // Arc 3
-  { x: 660, y: -140, radius: 14, ground: GroundId.Forest },
-  { x: -120, y: 760, radius: 14, ground: GroundId.SunkenSand },
-  { x: -780, y: -460, radius: 14, ground: GroundId.Crystal },
+  { bossId: 'boss_hydra_wood', biomeId: 'jade_forest', baseDist: 760, rotatedDeg: 84, radius: 14, ground: GroundId.Forest, postBarrier: true },
+  { bossId: 'boss_hydra_frost', biomeId: 'sunken_sea', baseDist: 810, rotatedDeg: 180, radius: 14, ground: GroundId.SunkenSand, postBarrier: true },
+  { bossId: 'boss_hydra_flame', biomeId: 'starlight_frontier', baseDist: 1095, rotatedDeg: 215, radius: 14, ground: GroundId.Crystal, postBarrier: true },
   // Arc 4
-  { x: 880, y: 460, radius: 15, ground: GroundId.Crystal },
+  { bossId: 'boss_core_commander', biomeId: 'starlight_frontier', baseDist: 1100, rotatedDeg: 35, radius: 15, ground: GroundId.Crystal, postBarrier: true },
   // Arc 5
-  { x: 195, y: -110, radius: 11, ground: GroundId.Clay },
-  { x: 460, y: 240, radius: 12, ground: GroundId.Forest },
-  { x: -340, y: 480, radius: 12, ground: GroundId.SunkenSand },
-  { x: -620, y: -210, radius: 12, ground: GroundId.DesertSand },
-  { x: 140, y: 640, radius: 13, ground: GroundId.SunkenSand },
-  { x: 960, y: -320, radius: 13, ground: GroundId.Crystal },
-  { x: -1150, y: 420, radius: 14, ground: GroundId.Fossil },
-  ...VOID_REACH_CHAMBERS,
+  { bossId: 'boss_hive_mother', biomeId: 'red_clay', baseDist: 305, rotatedDeg: 45, radius: 11, ground: GroundId.Clay },
+  { bossId: 'boss_ivy_slime', biomeId: 'jade_forest', baseDist: 640, rotatedDeg: 34, radius: 12, ground: GroundId.Forest, postBarrier: true },
+  { bossId: 'boss_morpha_slime', biomeId: 'sunken_sea', baseDist: 645, rotatedDeg: 150, radius: 12, ground: GroundId.SunkenSand, postBarrier: true },
+  { bossId: 'boss_igneous_slime', biomeId: 'scorching_desert', baseDist: 690, rotatedDeg: 274, radius: 12, ground: GroundId.DesertSand, postBarrier: true },
+  { bossId: 'boss_atlantean_worm', biomeId: 'sunken_sea', baseDist: 715, rotatedDeg: 210, radius: 13, ground: GroundId.SunkenSand, postBarrier: true },
+  { bossId: 'boss_crystal_warden', biomeId: 'starlight_frontier', baseDist: 1095, rotatedDeg: 330, radius: 13, ground: GroundId.Crystal, postBarrier: true },
+  { bossId: 'boss_fossil_behemoth', biomeId: 'fossil_passage', baseDist: 1260, rotatedDeg: 160, radius: 14, ground: GroundId.Fossil, postBarrier: true },
 ];
+
+const bossArenasCache = new Map<string, BossArenaPlacement[]>();
+
+/**
+ * Computes deterministic, seed-aligned boss arena placements for a given WorldConfig.
+ */
+export function getBossArenasForConfig(config: WorldConfig): BossArenaPlacement[] {
+  const cacheKey = `${config.seed}:${config.biomeChaos}`;
+  const cached = bossArenasCache.get(cacheKey);
+  if (cached) return cached;
+
+  if (bossArenasCache.size >= 32) {
+    const oldest = bossArenasCache.keys().next().value;
+    if (oldest !== undefined) bossArenasCache.delete(oldest);
+  }
+
+  const constants = getSeedConstants(config.seed);
+  const maxWave = BOUNDARY_WAVE_AMPLITUDE * Math.max(0, config.biomeChaos);
+  const outerSafetyFloor = Math.ceil(470 + maxWave + 22);
+
+  const arenas: BossArenaPlacement[] = BOSS_ARENA_SPECS.map((spec) => {
+    let dist = spec.baseDist;
+    if (spec.postBarrier) {
+      dist = Math.max(dist, outerSafetyFloor + spec.radius);
+    }
+    const worldDeg = (((spec.rotatedDeg - constants.seedRotation) % 360) + 360) % 360;
+    const rad = (worldDeg * Math.PI) / 180;
+    return {
+      bossId: spec.bossId,
+      biomeId: spec.biomeId,
+      x: Math.round(Math.cos(rad) * dist),
+      y: Math.round(Math.sin(rad) * dist),
+      radius: spec.radius,
+      ground: spec.ground,
+    };
+  });
+
+  for (const ch of VOID_REACH_CHAMBERS) {
+    arenas.push({
+      bossId: ch.bossId,
+      biomeId: 'void_reach',
+      x: ch.x,
+      y: ch.y,
+      radius: ch.radius,
+      ground: ch.ground,
+    });
+  }
+
+  bossArenasCache.set(cacheKey, arenas);
+  return arenas;
+}
+
+/**
+ * Returns the deterministic seed-aligned spawn coordinates for a boss ID.
+ */
+export function getBossSpawnAnchorForConfig(
+  bossId: string,
+  config: WorldConfig,
+): { x: number; y: number } | null {
+  const arenas = getBossArenasForConfig(config);
+  const match = arenas.find((a) => a.bossId === bossId);
+  return match ? { x: match.x, y: match.y } : null;
+}
+
+/**
+ * Resolves a boss definition's spawn anchor tuple [x, y] deterministically for a WorldConfig.
+ */
+export function resolveBossAnchor(
+  bossDef: { id: string; spawnAnchor?: { x: number; y: number } | [number, number] },
+  config: WorldConfig,
+): [number, number] {
+  const resolved = getBossSpawnAnchorForConfig(bossDef.id, config);
+  if (resolved) return [resolved.x, resolved.y];
+  if (Array.isArray(bossDef.spawnAnchor)) {
+    return [bossDef.spawnAnchor[0], bossDef.spawnAnchor[1]];
+  }
+  if (bossDef.spawnAnchor) {
+    return [bossDef.spawnAnchor.x, bossDef.spawnAnchor.y];
+  }
+  return [0, 0];
+}
 
 /**
  * Generates a single 64x64 chunk deterministically.
@@ -248,6 +378,23 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
   const cells = new Uint32Array(CHUNK_TILE_COUNT);
   const startX = cx * CHUNK_SIZE;
   const startY = cy * CHUNK_SIZE;
+  const endX = startX + CHUNK_SIZE - 1;
+  const endY = startY + CHUNK_SIZE - 1;
+
+  // Pre-filter arenas intersecting this chunk's AABB so the inner 4,096-tile loop skips irrelevant arenas
+  const allArenas = getBossArenasForConfig(config);
+  const chunkArenas: BossArenaPlacement[] = [];
+  for (let i = 0; i < allArenas.length; i++) {
+    const a = allArenas[i];
+    if (
+      a.x + a.radius >= startX &&
+      a.x - a.radius <= endX &&
+      a.y + a.radius >= startY &&
+      a.y - a.radius <= endY
+    ) {
+      chunkArenas.push(a);
+    }
+  }
 
   for (let ly = 0; ly < CHUNK_SIZE; ly++) {
     const ty = startY + ly;
@@ -262,27 +409,32 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
         continue;
       }
 
-      // Stamp open circular arenas for all 20 bosses & Void Reach chambers with perimeter torches
-      let stampedArena = false;
-      for (const arena of BOSS_ARENAS) {
-        const adx = tx - arena.x;
-        const ady = ty - arena.y;
-        const adist = Math.hypot(adx, ady);
-        if (adist <= arena.radius) {
-          const torchRing = Math.max(5, Math.min(8, Math.floor(arena.radius * 0.65)));
-          const isTorch =
-            (Math.abs(adx) === torchRing && ady === 0) ||
-            (Math.abs(ady) === torchRing && adx === 0);
-          cells[idx] = packCell(
-            arena.ground,
-            WallId.None,
-            isTorch ? OverlayId.Torch : OverlayId.None,
-          );
-          stampedArena = true;
-          break;
+      // Stamp open circular arenas for bosses & Void Reach chambers (never punching through Great Barrier)
+      if (chunkArenas.length > 0) {
+        let stampedArena = false;
+        for (let i = 0; i < chunkArenas.length; i++) {
+          const arena = chunkArenas[i];
+          const adx = tx - arena.x;
+          const ady = ty - arena.y;
+          if (adx * adx + ady * ady <= arena.radius * arena.radius) {
+            if (getBiomeIdAt(tx, ty, config) === 'great_barrier') {
+              break;
+            }
+            const torchRing = Math.max(5, Math.min(8, Math.floor(arena.radius * 0.65)));
+            const isTorch =
+              (Math.abs(adx) === torchRing && ady === 0) ||
+              (Math.abs(ady) === torchRing && adx === 0);
+            cells[idx] = packCell(
+              arena.ground,
+              WallId.None,
+              isTorch ? OverlayId.Torch : OverlayId.None,
+            );
+            stampedArena = true;
+            break;
+          }
         }
+        if (stampedArena) continue;
       }
-      if (stampedArena) continue;
 
       // Guaranteed illuminated Abyssal Core sanctuary chamber at (0, 0)
       if (dist <= SPAWN_SAFE_RADIUS + 2) {
@@ -335,14 +487,25 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
 
       const biome = getBiomeAt(tx, ty, config);
 
-      // Inner chasm ring (140..150): bridgeable chasm with small rocky islands
+      // Inner chasm ring (140..150): dramatic canyon with rocky stepping-stone islands & cardinal crossings
       if (biome.id === 'inner_chasm') {
-        const bridgeHint = Math.abs(tx) <= 1 && ty < 0 && dist < 143;
-        cells[idx] = packCell(
-          bridgeHint ? GroundId.Dirt : GroundId.Void,
-          WallId.None,
-          OverlayId.None,
-        );
+        const islandNoise = fbm2D(tx * 0.16, ty * 0.16, config.seed + 2207, 2);
+        const onCardinalCrossing =
+          (Math.abs(tx) <= 1 || Math.abs(ty) <= 1) && (dist < 143.5 || dist > 146.5);
+        const isRockyIsland = islandNoise > 0.54;
+        if (onCardinalCrossing) {
+          cells[idx] = packCell(GroundId.Stone, WallId.None, OverlayId.None);
+        } else if (isRockyIsland) {
+          const isPillar = islandNoise > 0.72;
+          const isOrePillar = isPillar && hash2D(tx, ty, config.seed + 2251) < 0.28;
+          cells[idx] = packCell(
+            GroundId.Dirt,
+            isPillar ? WallId.Dirt : WallId.None,
+            isOrePillar ? OverlayId.OreCopper : OverlayId.None,
+          );
+        } else {
+          cells[idx] = packCell(GroundId.Void, WallId.None, OverlayId.None);
+        }
         continue;
       }
 

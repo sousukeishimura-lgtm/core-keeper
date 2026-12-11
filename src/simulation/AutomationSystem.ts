@@ -160,6 +160,7 @@ export interface AutomationTickContext {
   extractFromChest?: (chest: ChestEntity, filterItemId: string | null) => string | null;
   getWallAt?: (tx: number, ty: number) => WallId;
   breakWallAt?: (tx: number, ty: number) => void;
+  greatBarrierUnlocked?: boolean;
   onBoulderDepleted?: (tx: number, ty: number) => void;
 }
 
@@ -612,10 +613,10 @@ export class AutomationSystem {
       this.evaluatePowerNetwork();
     }
 
-    // 3. Map drills to adjacent ore boulders (max 8 drills per boulder)
+    // 3. Map powered drills to adjacent ore boulders (max 8 powered drills per boulder)
     const boulderDrills = new Map<string, AutomationDevice[]>();
     for (const dev of this.devices.values()) {
-      if (dev.kind !== 'drill') continue;
+      if (dev.kind !== 'drill' || dev.power <= 0) continue;
       const fx = dev.tx + DIR_DX[dev.dir];
       const fy = dev.ty + DIR_DY[dev.dir];
       const bKey = tileKey(fx, fy);
@@ -666,17 +667,22 @@ export class AutomationSystem {
         continue;
       }
 
-      // Wall mining (ignores mining resistance except indestructible Obsidian)
+      // Wall mining (ignores mining resistance except indestructible Obsidian & sealed Great Barrier)
       if (ctx.getWallAt && ctx.breakWallAt) {
         const wallId = ctx.getWallAt(fx, fy);
         if (wallId !== WallId.None) {
           const wallDef = getWallDef(wallId);
-          if (wallDef && !wallDef.indestructible && wallDef.miningResistance < 9999999) {
+          const isBarrierSealed = wallId === WallId.GreatBarrier && !ctx.greatBarrierUnlocked;
+          if (wallDef && !wallDef.indestructible && !isBarrierSealed && wallDef.miningResistance < 9999999) {
+            const effectiveMaxHp =
+              wallId === WallId.GreatBarrier && ctx.greatBarrierUnlocked ? 60 : wallDef.maxHp;
             dev.wallProgress = (dev.wallProgress ?? 0) + AUTOMATION_CONFIG.boulder.drillWallDamagePerSec * dtSec;
-            if (dev.wallProgress >= wallDef.maxHp) {
+            if (dev.wallProgress >= effectiveMaxHp) {
               dev.wallProgress = 0;
               ctx.breakWallAt(fx, fy);
             }
+          } else {
+            dev.wallProgress = 0;
           }
         } else {
           dev.wallProgress = 0;
@@ -718,7 +724,7 @@ export class AutomationSystem {
     }
 
     // 6. Conveyor Belts (power-free item movement)
-    this.stepConveyors(dtSec, ctx.droppedItems, isMacroStep);
+    this.stepConveyors(dtSec, ctx.droppedItems, isMacroStep, ctx.getWallAt);
 
     // 7. Auto-Smelting Furnaces
     const smeltSec = AUTOMATION_CONFIG.logistics.autoFurnaceSmeltSec;
@@ -768,7 +774,12 @@ export class AutomationSystem {
     }
   }
 
-  private stepConveyors(dtSec: number, droppedItems: DroppedItem[], isMacroStep: boolean): void {
+  private stepConveyors(
+    dtSec: number,
+    droppedItems: DroppedItem[],
+    isMacroStep: boolean,
+    getWallAt?: (tx: number, ty: number) => WallId,
+  ): void {
     const speed = AUTOMATION_CONFIG.logistics.conveyorSpeedTilesPerSec;
     const maxTravel = speed * dtSec;
 
@@ -778,15 +789,20 @@ export class AutomationSystem {
       const belt = this.devices.get(tileKey(curTx, curTy));
       if (!belt || belt.kind !== 'conveyor') continue;
 
-      if (isMacroStep) {
-        // Trace tile-by-tile along conveyor chain without overshooting the first non-conveyor tile
+      if (isMacroStep || maxTravel >= 0.5) {
+        // Trace tile-by-tile along conveyor chain without overshooting walls, cycles, or first non-conveyor tile
         let remainingTravel = maxTravel;
         let steps = 0;
+        const visited = new Set<string>([tileKey(curTx, curTy)]);
         while (remainingTravel >= 0.5 && steps < 64) {
           const curBelt = this.devices.get(tileKey(curTx, curTy));
           if (!curBelt || curBelt.kind !== 'conveyor') break;
           const nx = curTx + DIR_DX[curBelt.dir];
           const ny = curTy + DIR_DY[curBelt.dir];
+          if (getWallAt && getWallAt(nx, ny) !== WallId.None) break;
+          const nextKey = tileKey(nx, ny);
+          if (visited.has(nextKey)) break;
+          visited.add(nextKey);
           curTx = nx;
           curTy = ny;
           drop.x = curTx + 0.5;
@@ -798,15 +814,35 @@ export class AutomationSystem {
         const dx = DIR_DX[belt.dir];
         const dy = DIR_DY[belt.dir];
         // Smoothly pull item to center line of the conveyor + advance along belt direction
+        let nextX = drop.x;
+        let nextY = drop.y;
         if (dx !== 0) {
           const targetY = curTy + 0.5;
-          drop.y += (targetY - drop.y) * Math.min(1, dtSec * 10);
-          drop.x += dx * maxTravel;
+          nextY = drop.y + (targetY - drop.y) * Math.min(1, dtSec * 10);
+          nextX = drop.x + dx * maxTravel;
         } else {
           const targetX = curTx + 0.5;
-          drop.x += (targetX - drop.x) * Math.min(1, dtSec * 10);
-          drop.y += dy * maxTravel;
+          nextX = drop.x + (targetX - drop.x) * Math.min(1, dtSec * 10);
+          nextY = drop.y + dy * maxTravel;
         }
+
+        const nextTx = Math.floor(nextX);
+        const nextTy = Math.floor(nextY);
+        const blockedByWall =
+          Boolean(getWallAt) &&
+          (nextTx !== curTx || nextTy !== curTy) &&
+          getWallAt!(nextTx, nextTy) !== WallId.None;
+
+        if (blockedByWall) {
+          // Stop cleanly near the leading edge of the belt tile instead of entering a solid wall
+          if (dx > 0) nextX = Math.min(drop.x, curTx + 0.82);
+          else if (dx < 0) nextX = Math.max(drop.x, curTx + 0.18);
+          if (dy > 0) nextY = Math.min(drop.y, curTy + 0.82);
+          else if (dy < 0) nextY = Math.max(drop.y, curTy + 0.18);
+        }
+
+        drop.x = nextX;
+        drop.y = nextY;
         // Damp any residual throw velocity while on belt
         drop.vx = 0;
         drop.vy = 0;
@@ -844,7 +880,16 @@ export class AutomationSystem {
       if (targetChest) {
         const def = getItemDef(itemId);
         const maxStack = def?.maxStack ?? 999;
-        return targetChest.slots.some((s) => !s || (s.itemId === itemId && s.count < maxStack));
+        return targetChest.slots.some(
+          (s) =>
+            !s ||
+            (s.itemId === itemId &&
+              maxStack > 1 &&
+              !s.cookedData &&
+              s.durability === undefined &&
+              !s.reinforced &&
+              s.count < maxStack),
+        );
       }
       return true;
     };
@@ -928,14 +973,18 @@ export class AutomationSystem {
     if (srcChest && srcChest !== targetChest && ctx.extractFromChest) {
       for (const slot of srcChest.slots) {
         if (!slot || slot.count <= 0) continue;
+        if (slot.cookedData || slot.durability !== undefined || slot.reinforced) continue;
         if (filter && slot.itemId !== filter) continue;
         if (!canAcceptAtDest(slot.itemId)) continue;
         const extracted = ctx.extractFromChest(srcChest, slot.itemId);
         if (extracted) {
-          deliverToDest(extracted);
-          arm.swingAnim = 1.0;
-          arm.holdingItemId = extracted;
-          return true;
+          if (deliverToDest(extracted)) {
+            arm.swingAnim = 1.0;
+            arm.holdingItemId = extracted;
+            return true;
+          }
+          // Rollback if destination unexpectedly rejected the item so nothing disappears
+          ctx.insertIntoChest(srcChest, extracted, 1);
         }
       }
     }
@@ -982,11 +1031,10 @@ export class AutomationSystem {
     const maxDrills = AUTOMATION_CONFIG.boulder.maxDrillsPerBoulder;
     for (const b of this.boulders.values()) {
       const stat = drillsByBoulder.get(b.key) ?? { attached: 0, powered: 0 };
-      const effectiveAttached = Math.min(stat.attached, maxDrills);
       const effectivePowered = Math.min(stat.powered, maxDrills);
       const ratePerHour =
         effectivePowered > 0
-          ? Math.round(getDrillHourlyRate(effectiveAttached) * effectivePowered * 10) / 10
+          ? Math.round(getDrillHourlyRate(effectivePowered) * effectivePowered * 10) / 10
           : 0;
       totalOrePerHour += ratePerHour;
       boulders.push({
