@@ -66,6 +66,7 @@ export class InputManager {
 
   private canvasEl: HTMLElement;
   private cb: InputCallbacks;
+  private modalOpen = false;
 
   constructor(canvasEl: HTMLElement, callbacks: InputCallbacks) {
     this.canvasEl = canvasEl;
@@ -83,6 +84,13 @@ export class InputManager {
     this.canvasEl.addEventListener('pointerleave', this.onPointerLeave);
     this.canvasEl.addEventListener('contextmenu', this.onContextMenu);
     this.canvasEl.addEventListener('wheel', this.onWheel, { passive: true });
+  }
+
+  public setModalOpen(open: boolean): void {
+    if (this.modalOpen !== open) {
+      this.modalOpen = open;
+      this.clearHeld();
+    }
   }
 
   public clearHeld = (): void => {
@@ -254,6 +262,24 @@ export class InputManager {
       }
     }
 
+    if (code === 'KeyN') {
+      if (e.repeat) return;
+      this.cb.onToggleMute();
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && code === 'KeyS') {
+      e.preventDefault();
+      if (e.repeat) return;
+      this.cb.onQuickSave();
+      return;
+    }
+
+    // While a modal dialog is open, suppress gameplay hotkeys (1..0, E, Q, R, Space, movement)
+    if (this.modalOpen) {
+      return;
+    }
+
     if (code === 'KeyR' && !e.repeat) {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
@@ -268,19 +294,6 @@ export class InputManager {
         this.cb.onCycleLoadout();
         return;
       }
-    }
-
-    if (code === 'KeyN') {
-      if (e.repeat) return;
-      this.cb.onToggleMute();
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && code === 'KeyS') {
-      e.preventDefault();
-      if (e.repeat) return;
-      this.cb.onQuickSave();
-      return;
     }
 
     if (code === 'Enter' || code === 'Space') {
@@ -419,6 +432,7 @@ export class InputManager {
   };
 
   private onWheel = (e: WheelEvent): void => {
+    if (this.modalOpen) return;
     if (Math.abs(e.deltaY) > 4) {
       this.cb.onWheelHotbar(e.deltaY > 0 ? 1 : -1);
     }

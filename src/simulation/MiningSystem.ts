@@ -91,6 +91,12 @@ export function computeDamageStage(currentHp: number, maxHp: number): number {
   return Math.min(4, Math.max(1, Math.ceil(ratio * 4)));
 }
 
+export function getEffectiveWallMaxHp(wallId: WallId, greatBarrierUnlocked = false): number {
+  const wallDef = getWallDef(wallId);
+  if (!wallDef) return 0;
+  return wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 60 : wallDef.maxHp;
+}
+
 /**
  * Applies a mining strike to a tile (Wall or breakable Overlay prop/bridge).
  */
@@ -130,8 +136,7 @@ export function applyMiningHit(
     const isBarrierSealed = wallId === WallId.GreatBarrier && !greatBarrierUnlocked;
     const effectiveResistance =
       wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 0 : wallDef.miningResistance;
-    const effectiveMaxHp =
-      wallId === WallId.GreatBarrier && greatBarrierUnlocked ? 60 : wallDef.maxHp;
+    const effectiveMaxHp = getEffectiveWallMaxHp(wallId, greatBarrierUnlocked);
 
     const eff = computeEffectiveDamage(miningDamage, effectiveResistance, {
       isBareHand,

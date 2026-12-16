@@ -28,6 +28,9 @@ export interface ComputedSkillBonuses {
   extraHarvestChance: number;
   rareHarvestChance: number;
   extraOreChance: number;
+  rareFishChance: number;
+  summonBonusPct: number;
+  explosiveDamagePct: number;
   foodDurationPct: number;
   foodHealPct: number;
   hungerStrideBonus: number;
@@ -221,12 +224,15 @@ export function computeSkillBonuses(skills: SkillsState): ComputedSkillBonuses {
     extraHarvestChance: 0,
     rareHarvestChance: 0,
     extraOreChance: 0,
+    rareFishChance: 0,
+    summonBonusPct: 0,
+    explosiveDamagePct: 0,
     foodDurationPct: 0,
     foodHealPct: 0,
     hungerStrideBonus: 0,
   };
 
-  // Level-based passive bonuses (Section 5.3)
+  // Level-based passive bonuses (all 12 skills, Section 5.3)
   bonuses.miningFlat += skills.mining.level * getSkillDef('mining').passivePerLevel;
   bonuses.moveSpeedPct += skills.running.level * getSkillDef('running').passivePerLevel;
   bonuses.meleeDamagePct += skills.melee.level * getSkillDef('melee').passivePerLevel;
@@ -234,8 +240,11 @@ export function computeSkillBonuses(skills: SkillsState): ComputedSkillBonuses {
   bonuses.armorPct += skills.crafting.level * getSkillDef('crafting').passivePerLevel;
   bonuses.rangedDamagePct += skills.ranged.level * getSkillDef('ranged').passivePerLevel;
   bonuses.extraHarvestChance += skills.farming.level * getSkillDef('farming').passivePerLevel;
+  bonuses.rareFishChance += skills.fishing.level * getSkillDef('fishing').passivePerLevel;
   bonuses.extraDishChance += skills.cooking.level * getSkillDef('cooking').passivePerLevel;
   bonuses.magicDamagePct += skills.magic.level * getSkillDef('magic').passivePerLevel;
+  bonuses.summonBonusPct += skills.summoning.level * getSkillDef('summoning').passivePerLevel;
+  bonuses.explosiveDamagePct += skills.explosives.level * getSkillDef('explosives').passivePerLevel;
 
   // Talent-based bonuses
   for (const def of ALL_SKILLS) {
@@ -253,6 +262,71 @@ export function computeSkillBonuses(skills: SkillsState): ComputedSkillBonuses {
   }
 
   return bonuses;
+}
+
+/**
+ * Rolls extra ore drops when mining an ore wall using `extraOreChance` (mining talent).
+ */
+export function rollExtraOreDrops(
+  drops: { itemId: string; count: number }[],
+  extraOreChance: number,
+  rng: () => number = Math.random,
+): { itemId: string; count: number }[] {
+  if (extraOreChance <= 0) return [];
+  const bonus: { itemId: string; count: number }[] = [];
+  const guaranteed = Math.floor(extraOreChance);
+  const fractional = extraOreChance - guaranteed;
+
+  for (const d of drops) {
+    const def = getItemDef(d.itemId);
+    if (def?.category !== 'ore') continue;
+    const extraCount = guaranteed + (fractional > 0 && rng() < fractional ? 1 : 0);
+    if (extraCount > 0) {
+      bonus.push({ itemId: d.itemId, count: extraCount });
+    }
+  }
+  return bonus;
+}
+
+/**
+ * Rolls extra harvest and rare/golden harvest drops when harvesting crops/mushrooms
+ * using `extraHarvestChance` and `rareHarvestChance` (farming level passive & talents).
+ */
+export function rollHarvestBonusDrops(
+  baseItemId: string,
+  extraHarvestChance: number,
+  rareHarvestChance: number,
+  rng: () => number = Math.random,
+): { itemId: string; count: number }[] {
+  const bonus: { itemId: string; count: number }[] = [];
+  if (extraHarvestChance > 0) {
+    const guaranteed = Math.floor(extraHarvestChance);
+    const fractional = extraHarvestChance - guaranteed;
+    const extraCount = guaranteed + (fractional > 0 && rng() < fractional ? 1 : 0);
+    if (extraCount > 0) {
+      bonus.push({ itemId: baseItemId, count: extraCount });
+    }
+  }
+  if (rareHarvestChance > 0 && rng() < rareHarvestChance) {
+    const rareItemId =
+      baseItemId === 'cave_berry' ? 'golden_berry' : 'golden_mushroom';
+    bonus.push({ itemId: rareItemId, count: 1 });
+  }
+  return bonus;
+}
+
+/**
+ * Rolls a bonus rare fish (`abyssal_fish`) when harvesting a fish trap using `rareFishChance`.
+ */
+export function rollRareFishBonus(
+  rareFishChance: number,
+  rng: () => number = Math.random,
+): { itemId: string; count: number } | null {
+  if (rareFishChance <= 0) return null;
+  if (rng() < rareFishChance) {
+    return { itemId: 'abyssal_fish', count: 1 };
+  }
+  return null;
 }
 
 /**

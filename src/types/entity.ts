@@ -82,6 +82,7 @@ export interface CookingPotState {
   input2: string | null;
   outputDish: CookedDishData | null;
   outputCount: number;
+  xpAwarded?: boolean;
 }
 
 export interface CookingCodexEntry {
@@ -530,6 +531,7 @@ export interface HudSnapshot {
   enemiesDefeated: number;
   muted: boolean;
   lastSavedAt: number | null;
+  hasExistingSave: boolean;
   toastMessage: string | null;
   nearbyInteractKind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough' | null;
   placementDir: Direction;

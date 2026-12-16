@@ -254,16 +254,30 @@ export const CoreModal: React.FC<CoreModalProps> = ({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onTeleportBoss(boss.anchorX, boss.anchorY + 8);
-                      onClose();
-                    }}
-                    className="px-2.5 py-1.5 text-xs font-semibold rounded bg-[#1d2535] hover:bg-[#283347] border border-[#c89a4b]/40 text-[#f5e7c9] cursor-pointer"
-                  >
-                    アリーナへ移動
-                  </button>
+                  {(() => {
+                    const barrierLocked =
+                      !hud.greatBarrierUnlocked &&
+                      (boss.arc >= 2 || Math.hypot(boss.anchorX, boss.anchorY) >= 450);
+                    return (
+                      <button
+                        type="button"
+                        disabled={barrierLocked}
+                        data-testid={`boss-teleport-${boss.id}`}
+                        onClick={() => {
+                          if (barrierLocked) return;
+                          onTeleportBoss(boss.anchorX, boss.anchorY + 8);
+                          onClose();
+                        }}
+                        className={`px-2.5 py-1.5 text-xs font-semibold rounded border transition-colors ${
+                          barrierLocked
+                            ? 'bg-[#161a24] border-[#8c7e66]/20 text-[#756e60] cursor-not-allowed'
+                            : 'bg-[#1d2535] hover:bg-[#283347] border-[#c89a4b]/40 text-[#f5e7c9] cursor-pointer'
+                        }`}
+                      >
+                        {barrierLocked ? '大障壁 封印中' : 'アリーナへ移動'}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             );

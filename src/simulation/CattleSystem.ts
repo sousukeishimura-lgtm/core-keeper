@@ -94,6 +94,32 @@ export function feedCattle(cattle: CattleEntity, itemId: string, meals = 1): boo
   return true;
 }
 
+/**
+ * Safely stocks a feeding trough with `itemId`.
+ * Rejects stocking a different feed type while the trough still holds another feed item
+ * so existing stock is never overwritten/transmuted.
+ */
+export function tryStockTrough(
+  trough: FeedingTroughEntity,
+  itemId: string,
+  addCount: number,
+): { ok: boolean; added: number; reason?: string } {
+  const safeAdd = Math.max(0, Math.floor(addCount));
+  if (safeAdd <= 0) {
+    return { ok: false, added: 0, reason: '補充数が不足しています' };
+  }
+  if (trough.feedItemId && trough.count > 0 && trough.feedItemId !== itemId) {
+    return {
+      ok: false,
+      added: 0,
+      reason: '別種の餌が入っているため補充できません（空にしてから補充してください）',
+    };
+  }
+  trough.feedItemId = itemId;
+  trough.count += safeAdd;
+  return { ok: true, added: safeAdd };
+}
+
 export function resolveOffspringColorGene(
   parentA: CattleColorGene,
   parentB: CattleColorGene,

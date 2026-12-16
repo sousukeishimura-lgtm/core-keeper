@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getItemDef } from '../data/registry';
 import { SlotLocationRef } from '../engine/GameEngine';
 import {
@@ -70,6 +70,31 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     ? hud.chests.find((c) => c.id === hud.openChestId) ?? null
     : null;
 
+  const [draftLabel, setDraftLabel] = useState<string>(openChest?.label ?? '');
+  const renameDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setDraftLabel(openChest?.label ?? '');
+  }, [openChest?.id, openChest?.label]);
+
+  useEffect(() => {
+    return () => {
+      if (renameDebounceRef.current !== null) {
+        window.clearTimeout(renameDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const commitChestRename = (chestId: string, nextLabel: string) => {
+    if (renameDebounceRef.current !== null) {
+      window.clearTimeout(renameDebounceRef.current);
+      renameDebounceRef.current = null;
+    }
+    if (openChest && openChest.id === chestId && nextLabel !== openChest.label) {
+      onRenameChest(chestId, nextLabel);
+    }
+  };
+
   const handleSlotClick = (ref: SlotLocationRef) => {
     if (!selectedRef) {
       setSelectedRef(ref);
@@ -117,7 +142,13 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         className={`relative w-12 h-12 sm:w-12 sm:h-12 rounded-sm flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
           isSelected ? 'abyss-slot-active' : 'abyss-slot hover:border-[#c89a4b]/70'
         }`}
-        title={def ? `${def.name} (${def.roleHint})` : cornerLabel ?? '空きスロット'}
+        title={
+          slot?.cookedData
+            ? `${slot.cookedData.dishName} (満腹+${slot.cookedData.hungerRestore} · HP+${slot.cookedData.hpRestore})`
+            : def
+              ? `${def.name} (${def.roleHint})`
+              : cornerLabel ?? '空きスロット'
+        }
       >
         {cornerLabel && (
           <span className="absolute top-0.5 left-1 text-[9px] font-mono-num text-[#968c7a] leading-none">
@@ -132,7 +163,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         {icon && (
           <img
             src={icon}
-            alt={def?.name ?? ''}
+            alt={slot?.cookedData ? slot.cookedData.dishName : def?.name ?? ''}
             className="w-8 h-8 pixelated pointer-events-none"
             draggable={false}
           />
@@ -344,8 +375,26 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                 </label>
                 <input
                   type="text"
-                  value={openChest.label}
-                  onChange={(e) => onRenameChest(openChest.id, e.target.value)}
+                  value={draftLabel}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setDraftLabel(nextVal);
+                    if (renameDebounceRef.current !== null) {
+                      window.clearTimeout(renameDebounceRef.current);
+                    }
+                    const targetId = openChest.id;
+                    renameDebounceRef.current = window.setTimeout(() => {
+                      renameDebounceRef.current = null;
+                      onRenameChest(targetId, nextVal);
+                    }, 300);
+                  }}
+                  onBlur={() => commitChestRename(openChest.id, draftLabel)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitChestRename(openChest.id, draftLabel);
+                      e.currentTarget.blur();
+                    }
+                  }}
                   maxLength={20}
                   className="w-full px-2.5 py-1 text-xs text-[#f5ecd7] bg-[#0c0e13] border border-[#c89a4b]/40 rounded focus:outline-none focus:border-[#e2a94b]"
                 />

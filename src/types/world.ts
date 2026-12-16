@@ -186,7 +186,9 @@ export interface ChunkData {
   key: string;
   cells: Uint32Array;
   dirtyMesh: boolean;
+  dirtySectorMask?: number;
   dirtySave: boolean;
+  dirtyTerrain?: boolean;
   generatedAt: number;
 }
 

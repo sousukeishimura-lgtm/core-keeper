@@ -21,13 +21,40 @@ export interface BeginnerGuideState {
   allCompleted: boolean;
 }
 
-function hasAnyItem(hud: HudSnapshot, ids: string[]): boolean {
+export const GUIDE_CRAFT_CHECK_ITEM_IDS = [
+  'copper_ingot',
+  'tin_pickaxe',
+  'iron_pickaxe',
+  'copper_helm',
+  'copper_chest',
+  'copper_legs',
+  'iron_sword',
+  'arcane_staff',
+] as const;
+
+export function hasAnyItem(hud: HudSnapshot, ids: readonly string[]): boolean {
   const idSet = new Set(ids);
   for (const s of hud.hotbar) {
     if (s && idSet.has(s.itemId) && s.count > 0) return true;
   }
   for (const s of hud.inventory) {
     if (s && idSet.has(s.itemId) && s.count > 0) return true;
+  }
+  if (hud.pouches) {
+    for (const pouch of Object.values(hud.pouches)) {
+      if (!pouch?.slots) continue;
+      for (const s of pouch.slots) {
+        if (s && idSet.has(s.itemId) && s.count > 0) return true;
+      }
+    }
+  }
+  if (hud.loadouts) {
+    for (const loadout of hud.loadouts) {
+      if (!loadout) continue;
+      for (const s of Object.values(loadout)) {
+        if (s && idSet.has(s.itemId) && s.count > 0) return true;
+      }
+    }
   }
   return false;
 }
@@ -53,7 +80,7 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
     hud.craftStationTier >= 1 ||
     hud.armorTotal > 6 ||
     hud.attackTotal > 10 ||
-    hasAnyItem(hud, ['copper_ingot', 'copper_bow', 'tin_pickaxe', 'copper_helm', 'tin_sword', 'iron_sword']);
+    hasAnyItem(hud, GUIDE_CRAFT_CHECK_ITEM_IDS);
   const cookingDone = hasCookedDish(hud);
   const skillValues = Object.values(hud.skills);
   const skillDone =
@@ -109,7 +136,7 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
       title: '2スロット調理でバフを得る',
       shortTask: '調理鍋(O)で食材を2つ組み合わせて料理を作る',
       pcHint:
-        'Oキーで調理鍋を開き、キノコやベリー・魚など2つの食材を合成します。満腹度75以上で移動・採掘速度が+5%上がります。',
+        'Oキーで調理鍋を開き、キノコやベリー・魚など2つの食材を合成します。満腹度75以上で攻撃力と最大HPが+5%上がります。',
       touchHint:
         '右上メニュー内の「O 調理」から2つの食材を組み合わせて料理しましょう。満腹75以上でバフが付きます。',
       completed: cookingDone,

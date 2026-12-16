@@ -19,18 +19,33 @@ const SECTOR_SIZE = 16; // 4x4 frustum-culled GPU sectors per 64x64 logical chun
 const SECTORS_PER_AXIS = CHUNK_SIZE / SECTOR_SIZE;
 const SECTOR_TILES = SECTOR_SIZE * SECTOR_SIZE;
 
+interface FlameEntry {
+  mesh: THREE.Object3D;
+  x: number;
+  z: number;
+}
+
 interface SectorVisual {
   group: THREE.Group;
   groundMesh: THREE.InstancedMesh;
-  wallMesh: THREE.InstancedMesh | null;
-  overlayMesh: THREE.InstancedMesh | null;
+  gUvTop: Float32Array;
+  gUvFront: Float32Array;
+  gUvOverlay: Float32Array;
+  gEmissive: Float32Array;
+  wallMesh: THREE.InstancedMesh;
+  wUvTop: Float32Array;
+  wUvFront: Float32Array;
+  wUvOverlay: Float32Array;
+  wEmissive: Float32Array;
+  overlayMesh: THREE.InstancedMesh;
+  bUvTop: Float32Array;
+  propMeshes: THREE.Object3D[];
+  flameMeshes: FlameEntry[];
 }
 
 interface ChunkVisual {
   group: THREE.Group;
   sectors: SectorVisual[];
-  propMeshes: THREE.Object3D[];
-  flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }>;
 }
 
 const WALL_HEIGHT = 0.86;
@@ -41,7 +56,7 @@ const _scale = new THREE.Vector3(1, 1, 1);
 
 /**
  * Renders 64x64 logical chunks using frustum-culled 16x16 InstancedMesh sectors
- * with custom instanced atlas UV sampling + 2-pass wall-occluded HDR lightmap shading.
+ * with dirtySectorMask partial in-place updates + 2-pass wall-occluded HDR lightmap shading.
  */
 export class ChunkMeshManager {
   public readonly root = new THREE.Group();
@@ -92,6 +107,19 @@ export class ChunkMeshManager {
   private potIronMat: THREE.MeshStandardMaterial;
   private potBrothMat: THREE.MeshStandardMaterial;
   private tierTrimMats = new Map<number, THREE.MeshStandardMaterial>();
+
+  // Phase 4 Ranching 3D props: FeedingTrough (70) & HardenedSap (71)
+  private troughBaseGeo: THREE.BoxGeometry;
+  private troughSideGeo: THREE.BoxGeometry;
+  private troughEndGeo: THREE.BoxGeometry;
+  private troughHayGeo: THREE.BoxGeometry;
+  private troughBerryGeo: THREE.SphereGeometry;
+  private hayMat: THREE.MeshStandardMaterial;
+  private berryMat: THREE.MeshStandardMaterial;
+
+  private sapCoreGeo: THREE.OctahedronGeometry;
+  private sapDotGeo: THREE.SphereGeometry;
+  private sapAmberMat: THREE.MeshStandardMaterial;
 
   private atlas: ProceduralAtlasBundle;
   private lighting: LightingSystem;
@@ -168,6 +196,31 @@ export class ChunkMeshManager {
       emissive: 0xea580c,
       emissiveIntensity: 0.75,
       roughness: 0.22,
+    });
+
+    // FeedingTrough (OverlayId 70) shared assets
+    this.troughBaseGeo = new THREE.BoxGeometry(0.84, 0.12, 0.56);
+    this.troughSideGeo = new THREE.BoxGeometry(0.86, 0.28, 0.08);
+    this.troughEndGeo = new THREE.BoxGeometry(0.08, 0.28, 0.52);
+    this.troughHayGeo = new THREE.BoxGeometry(0.66, 0.16, 0.38);
+    this.troughBerryGeo = new THREE.SphereGeometry(0.065, 6, 6);
+    this.hayMat = new THREE.MeshStandardMaterial({ color: 0xd9a841, roughness: 0.88 });
+    this.berryMat = new THREE.MeshStandardMaterial({
+      color: 0xf43f5e,
+      emissive: 0x9f1239,
+      emissiveIntensity: 0.35,
+      roughness: 0.35,
+    });
+
+    // HardenedSap (OverlayId 71) shared assets
+    this.sapCoreGeo = new THREE.OctahedronGeometry(0.22, 0);
+    this.sapDotGeo = new THREE.SphereGeometry(0.11, 7, 6);
+    this.sapAmberMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.65,
+      roughness: 0.2,
+      metalness: 0.15,
     });
   }
 
@@ -483,72 +536,161 @@ export class ChunkMeshManager {
     return g;
   }
 
-  private buildSector(
-    chunk: ChunkData,
-    sx: number,
-    sy: number,
-    propMeshes: THREE.Object3D[],
-    flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }>,
-    chunkGroup: THREE.Group,
-  ): SectorVisual {
+  private createCompositeFeedingTrough(wx: number, wz: number): THREE.Group {
+    const g = new THREE.Group();
+    g.position.set(wx + 0.5, 0, wz + 0.5);
+
+    const base = new THREE.Mesh(this.troughBaseGeo, this.woodDarkMat);
+    base.position.y = 0.08;
+    g.add(base);
+
+    const sideFront = new THREE.Mesh(this.troughSideGeo, this.woodMidMat);
+    sideFront.position.set(0, 0.2, 0.24);
+    g.add(sideFront);
+
+    const sideBack = new THREE.Mesh(this.troughSideGeo, this.woodMidMat);
+    sideBack.position.set(0, 0.2, -0.24);
+    g.add(sideBack);
+
+    const endL = new THREE.Mesh(this.troughEndGeo, this.woodDarkMat);
+    endL.position.set(-0.39, 0.2, 0);
+    g.add(endL);
+
+    const endR = new THREE.Mesh(this.troughEndGeo, this.woodDarkMat);
+    endR.position.set(0.39, 0.2, 0);
+    g.add(endR);
+
+    const hay = new THREE.Mesh(this.troughHayGeo, this.hayMat);
+    hay.position.set(0, 0.22, 0);
+    g.add(hay);
+
+    const berryA = new THREE.Mesh(this.troughBerryGeo, this.berryMat);
+    berryA.position.set(-0.18, 0.33, 0.05);
+    g.add(berryA);
+
+    const berryB = new THREE.Mesh(this.troughBerryGeo, this.berryMat);
+    berryB.position.set(0.14, 0.34, -0.04);
+    g.add(berryB);
+
+    const berryC = new THREE.Mesh(this.troughBerryGeo, this.berryMat);
+    berryC.position.set(0.02, 0.32, 0.08);
+    g.add(berryC);
+
+    return g;
+  }
+
+  private createCompositeHardenedSap(wx: number, wz: number): THREE.Group {
+    const g = new THREE.Group();
+    g.position.set(wx + 0.5, 0, wz + 0.5);
+
+    const core = new THREE.Mesh(this.sapCoreGeo, this.sapAmberMat);
+    core.position.set(0, 0.22, 0);
+    core.scale.set(1.05, 1.35, 0.95);
+    core.rotation.set(0.15, 0.4, -0.1);
+    g.add(core);
+
+    const dot1 = new THREE.Mesh(this.sapDotGeo, this.sapAmberMat);
+    dot1.position.set(-0.18, 0.11, 0.14);
+    g.add(dot1);
+
+    const dot2 = new THREE.Mesh(this.sapDotGeo, this.sapAmberMat);
+    dot2.position.set(0.19, 0.12, -0.11);
+    dot2.scale.setScalar(0.82);
+    g.add(dot2);
+
+    return g;
+  }
+
+  private allocateSector(chunk: ChunkData, sx: number, sy: number, chunkGroup: THREE.Group): SectorVisual {
     const startX = chunk.cx * CHUNK_SIZE + sx * SECTOR_SIZE;
     const startY = chunk.cy * CHUNK_SIZE + sy * SECTOR_SIZE;
-    const localStartX = sx * SECTOR_SIZE;
-    const localStartY = sy * SECTOR_SIZE;
-
-    let wallCount = 0;
-    let bridgeCount = 0;
-    for (let dy = 0; dy < SECTOR_SIZE; dy++) {
-      for (let dx = 0; dx < SECTOR_SIZE; dx++) {
-        const cell = chunk.cells[localIndex(localStartX + dx, localStartY + dy)];
-        if (getWallId(cell) !== WallId.None) wallCount++;
-        if (getOverlayId(cell) === OverlayId.WoodBridge) bridgeCount++;
-      }
-    }
-
-    const sectorGroup = new THREE.Group();
     const boundingSphere = new THREE.Sphere(
       new THREE.Vector3(startX + SECTOR_SIZE * 0.5, 0.4, startY + SECTOR_SIZE * 0.5),
       SECTOR_SIZE * 1.15,
     );
 
-    // 1. Ground InstancedMesh (16x16 = 256 instances, tight frustum sphere!)
+    const sectorGroup = new THREE.Group();
+
+    // 1. Ground InstancedMesh (fixed 256 instances, persistent buffers updated in-place)
     const groundGeo = this.groundGeoBase.clone();
     const gUvTop = new Float32Array(SECTOR_TILES * 4);
     const gUvFront = new Float32Array(SECTOR_TILES * 4);
     const gUvOverlay = new Float32Array(SECTOR_TILES * 4);
     const gEmissive = new Float32Array(SECTOR_TILES);
+    groundGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(gUvTop, 4));
+    groundGeo.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(gUvFront, 4));
+    groundGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(gUvOverlay, 4));
+    groundGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(gEmissive, 1));
     const groundMesh = new THREE.InstancedMesh(groundGeo, this.groundMaterial, SECTOR_TILES);
     groundMesh.boundingSphere = boundingSphere.clone();
     groundMesh.frustumCulled = true;
+    sectorGroup.add(groundMesh);
 
-    // 2. Wall InstancedMesh
-    let wallMesh: THREE.InstancedMesh | null = null;
-    let wUvTop: Float32Array | null = null;
-    let wUvFront: Float32Array | null = null;
-    let wUvOverlay: Float32Array | null = null;
-    let wEmissive: Float32Array | null = null;
-    if (wallCount > 0) {
-      const wallGeo = this.wallGeoBase.clone();
-      wUvTop = new Float32Array(wallCount * 4);
-      wUvFront = new Float32Array(wallCount * 4);
-      wUvOverlay = new Float32Array(wallCount * 4);
-      wEmissive = new Float32Array(wallCount);
-      wallMesh = new THREE.InstancedMesh(wallGeo, this.wallMaterial, wallCount);
-      wallMesh.boundingSphere = boundingSphere.clone();
-      wallMesh.frustumCulled = true;
-    }
+    // 2. Wall InstancedMesh (persistent capacity 256, count updated in-place with zero GC)
+    const wallGeo = this.wallGeoBase.clone();
+    const wUvTop = new Float32Array(SECTOR_TILES * 4);
+    const wUvFront = new Float32Array(SECTOR_TILES * 4);
+    const wUvOverlay = new Float32Array(SECTOR_TILES * 4);
+    const wEmissive = new Float32Array(SECTOR_TILES);
+    wallGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(wUvTop, 4));
+    wallGeo.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(wUvFront, 4));
+    wallGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(wUvOverlay, 4));
+    wallGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(wEmissive, 1));
+    const wallMesh = new THREE.InstancedMesh(wallGeo, this.wallMaterial, SECTOR_TILES);
+    wallMesh.boundingSphere = boundingSphere.clone();
+    wallMesh.frustumCulled = true;
+    wallMesh.count = 0;
+    wallMesh.visible = false;
+    sectorGroup.add(wallMesh);
 
-    // 3. Bridge Overlay InstancedMesh
-    let overlayMesh: THREE.InstancedMesh | null = null;
-    let bUvTop: Float32Array | null = null;
-    if (bridgeCount > 0) {
-      const ovGeo = this.overlayGeoBase.clone();
-      bUvTop = new Float32Array(bridgeCount * 4);
-      overlayMesh = new THREE.InstancedMesh(ovGeo, this.overlayMaterial, bridgeCount);
-      overlayMesh.boundingSphere = boundingSphere.clone();
-      overlayMesh.frustumCulled = true;
+    // 3. Bridge Overlay InstancedMesh (persistent capacity 256, count updated in-place)
+    const ovGeo = this.overlayGeoBase.clone();
+    const bUvTop = new Float32Array(SECTOR_TILES * 4);
+    ovGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(bUvTop, 4));
+    const overlayMesh = new THREE.InstancedMesh(ovGeo, this.overlayMaterial, SECTOR_TILES);
+    overlayMesh.boundingSphere = boundingSphere.clone();
+    overlayMesh.frustumCulled = true;
+    overlayMesh.count = 0;
+    overlayMesh.visible = false;
+    sectorGroup.add(overlayMesh);
+
+    chunkGroup.add(sectorGroup);
+    return {
+      group: sectorGroup,
+      groundMesh,
+      gUvTop,
+      gUvFront,
+      gUvOverlay,
+      gEmissive,
+      wallMesh,
+      wUvTop,
+      wUvFront,
+      wUvOverlay,
+      wEmissive,
+      overlayMesh,
+      bUvTop,
+      propMeshes: [],
+      flameMeshes: [],
+    };
+  }
+
+  private updateSector(chunk: ChunkData, sx: number, sy: number, sector: SectorVisual): void {
+    const startX = chunk.cx * CHUNK_SIZE + sx * SECTOR_SIZE;
+    const startY = chunk.cy * CHUNK_SIZE + sy * SECTOR_SIZE;
+    const localStartX = sx * SECTOR_SIZE;
+    const localStartY = sy * SECTOR_SIZE;
+
+    // Detach only this sector's previous 3D composite props
+    for (let i = 0; i < sector.propMeshes.length; i++) {
+      sector.group.remove(sector.propMeshes[i]);
     }
+    sector.propMeshes.length = 0;
+    sector.flameMeshes.length = 0;
+
+    const { gUvTop, gUvFront, gUvOverlay, gEmissive, wUvTop, wUvFront, wUvOverlay, wEmissive, bUvTop } = sector;
+    gUvOverlay.fill(0);
+    wUvOverlay.fill(0);
+    wEmissive.fill(0);
 
     let gi = 0;
     let wi = 0;
@@ -570,18 +712,18 @@ export class ChunkMeshManager {
         const groundY = groundId === GroundId.Void ? -0.45 : groundDef.isWater || groundDef.isLava ? -0.1 : 0;
         _pos.set(wx + 0.5, groundY, wz + 0.5);
         _mat4.compose(_pos, _quat, _scale);
-        groundMesh.setMatrixAt(gi, _mat4);
+        sector.groundMesh.setMatrixAt(gi, _mat4);
         gUvTop.set(gRect, gi * 4);
         gUvFront.set(gRect, gi * 4);
         gEmissive[gi] = groundDef.isLava ? 1.0 : 0.0;
         gi++;
 
-        if (wallId !== WallId.None && wallMesh && wUvTop && wUvFront && wUvOverlay && wEmissive) {
+        if (wallId !== WallId.None) {
           const wallDef = getWallDef(wallId);
           if (wallDef) {
             _pos.set(wx + 0.5, WALL_HEIGHT * 0.5, wz + 0.5);
             _mat4.compose(_pos, _quat, _scale);
-            wallMesh.setMatrixAt(wi, _mat4);
+            sector.wallMesh.setMatrixAt(wi, _mat4);
             wUvTop.set(this.atlas.getUvRect(wallDef.atlasTop), wi * 4);
             wUvFront.set(this.atlas.getUvRect(wallDef.atlasFront), wi * 4);
 
@@ -597,109 +739,134 @@ export class ChunkMeshManager {
             }
             wi++;
           }
-        } else if (overlayId === OverlayId.WoodBridge && overlayMesh && bUvTop) {
+        } else if (overlayId === OverlayId.WoodBridge) {
           const bridgeDef = getOverlayDef(OverlayId.WoodBridge)!;
           _pos.set(wx + 0.5, 0.025, wz + 0.5);
           _mat4.compose(_pos, _quat, _scale);
-          overlayMesh.setMatrixAt(bi, _mat4);
+          sector.overlayMesh.setMatrixAt(bi, _mat4);
           bUvTop.set(this.atlas.getUvRect(bridgeDef.atlasTile), bi * 4);
           bi++;
         } else if (overlayId === OverlayId.Torch) {
           const torch = this.createCompositeTorch(wx, wz);
-          chunkGroup.add(torch);
-          propMeshes.push(torch);
+          sector.group.add(torch);
+          sector.propMeshes.push(torch);
           const flame = torch.getObjectByName('torch_flame');
-          if (flame) flameMeshes.push({ mesh: flame, x: torch.position.x, z: torch.position.z });
+          if (flame) sector.flameMeshes.push({ mesh: flame, x: torch.position.x, z: torch.position.z });
         } else if (overlayId === OverlayId.GlowMushroom) {
           const mush = this.createCompositeMushroom(wx, wz);
-          chunkGroup.add(mush);
-          propMeshes.push(mush);
+          sector.group.add(mush);
+          sector.propMeshes.push(mush);
         } else if (overlayId === OverlayId.WoodenChest) {
           const chest = this.createCompositeChest(wx, wz);
-          chunkGroup.add(chest);
-          propMeshes.push(chest);
+          sector.group.add(chest);
+          sector.propMeshes.push(chest);
         } else if (overlayId === OverlayId.Furnace) {
           const furn = this.createCompositeFurnace(wx, wz);
-          chunkGroup.add(furn);
-          propMeshes.push(furn);
+          sector.group.add(furn);
+          sector.propMeshes.push(furn);
           const flame = furn.getObjectByName('torch_flame');
-          if (flame) flameMeshes.push({ mesh: flame, x: furn.position.x, z: furn.position.z });
+          if (flame) sector.flameMeshes.push({ mesh: flame, x: furn.position.x, z: furn.position.z });
         } else if (overlayId === OverlayId.ReinforceBench) {
           const rb = this.createCompositeReinforceBench(wx, wz);
-          chunkGroup.add(rb);
-          propMeshes.push(rb);
+          sector.group.add(rb);
+          sector.propMeshes.push(rb);
         } else if (
           overlayId >= OverlayId.WorkbenchBasic &&
           overlayId <= OverlayId.WorkbenchSolar
         ) {
           const ovDef = getOverlayDef(overlayId);
           const wb = this.createCompositeWorkbench(wx, wz, overlayId, ovDef?.baseHex ?? '#a87744');
-          chunkGroup.add(wb);
-          propMeshes.push(wb);
+          sector.group.add(wb);
+          sector.propMeshes.push(wb);
         } else if (overlayId === OverlayId.CookingPot) {
           const pot = this.createCompositeCookingPot(wx, wz);
-          chunkGroup.add(pot);
-          propMeshes.push(pot);
+          sector.group.add(pot);
+          sector.propMeshes.push(pot);
           const flame = pot.getObjectByName('torch_flame');
-          if (flame) flameMeshes.push({ mesh: flame, x: pot.position.x, z: pot.position.z });
+          if (flame) sector.flameMeshes.push({ mesh: flame, x: pot.position.x, z: pot.position.z });
+        } else if (overlayId === OverlayId.FeedingTrough) {
+          const trough = this.createCompositeFeedingTrough(wx, wz);
+          sector.group.add(trough);
+          sector.propMeshes.push(trough);
+        } else if (overlayId === OverlayId.HardenedSap) {
+          const sap = this.createCompositeHardenedSap(wx, wz);
+          sector.group.add(sap);
+          sector.propMeshes.push(sap);
         }
       }
     }
 
-    groundGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(gUvTop, 4));
-    groundGeo.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(gUvFront, 4));
-    groundGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(gUvOverlay, 4));
-    groundGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(gEmissive, 1));
-    groundMesh.instanceMatrix.needsUpdate = true;
-    sectorGroup.add(groundMesh);
+    // Mark updated attributes for GPU upload
+    sector.groundMesh.instanceMatrix.needsUpdate = true;
+    (sector.groundMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
+    (sector.groundMesh.geometry.getAttribute('aUvFront') as THREE.BufferAttribute).needsUpdate = true;
+    (sector.groundMesh.geometry.getAttribute('aUvOverlay') as THREE.BufferAttribute).needsUpdate = true;
+    (sector.groundMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
 
-    if (wallMesh && wUvTop && wUvFront && wUvOverlay && wEmissive) {
-      wallMesh.geometry.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(wUvTop, 4));
-      wallMesh.geometry.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(wUvFront, 4));
-      wallMesh.geometry.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(wUvOverlay, 4));
-      wallMesh.geometry.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(wEmissive, 1));
-      wallMesh.instanceMatrix.needsUpdate = true;
-      sectorGroup.add(wallMesh);
+    sector.wallMesh.count = wi;
+    sector.wallMesh.visible = wi > 0;
+    if (wi > 0) {
+      sector.wallMesh.instanceMatrix.needsUpdate = true;
+      (sector.wallMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.wallMesh.geometry.getAttribute('aUvFront') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.wallMesh.geometry.getAttribute('aUvOverlay') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.wallMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
     }
 
-    if (overlayMesh && bUvTop) {
-      overlayMesh.geometry.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(bUvTop, 4));
-      overlayMesh.instanceMatrix.needsUpdate = true;
-      sectorGroup.add(overlayMesh);
+    sector.overlayMesh.count = bi;
+    sector.overlayMesh.visible = bi > 0;
+    if (bi > 0) {
+      sector.overlayMesh.instanceMatrix.needsUpdate = true;
+      (sector.overlayMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
     }
-
-    chunkGroup.add(sectorGroup);
-    return { group: sectorGroup, groundMesh, wallMesh, overlayMesh };
   }
 
   public syncChunk(chunk: ChunkData): void {
-    this.removeChunk(chunk.key);
-    const group = new THREE.Group();
-    const sectors: SectorVisual[] = [];
-    const propMeshes: THREE.Object3D[] = [];
-    const flameMeshes: Array<{ mesh: THREE.Object3D; x: number; z: number }> = [];
+    let visual = this.visuals.get(chunk.key);
+    let mask = chunk.dirtySectorMask ?? 0xffff;
+
+    if (!visual) {
+      const group = new THREE.Group();
+      const sectors: SectorVisual[] = [];
+      for (let sy = 0; sy < SECTORS_PER_AXIS; sy++) {
+        for (let sx = 0; sx < SECTORS_PER_AXIS; sx++) {
+          sectors.push(this.allocateSector(chunk, sx, sy, group));
+        }
+      }
+      this.root.add(group);
+      visual = { group, sectors };
+      this.visuals.set(chunk.key, visual);
+      mask = 0xffff;
+    } else if (mask === 0) {
+      mask = 0xffff;
+    }
 
     for (let sy = 0; sy < SECTORS_PER_AXIS; sy++) {
       for (let sx = 0; sx < SECTORS_PER_AXIS; sx++) {
-        sectors.push(this.buildSector(chunk, sx, sy, propMeshes, flameMeshes, group));
+        const idx = sy * SECTORS_PER_AXIS + sx;
+        if (((mask >> idx) & 1) === 0) continue;
+        this.updateSector(chunk, sx, sy, visual.sectors[idx]);
       }
     }
 
-    this.root.add(group);
-    this.visuals.set(chunk.key, { group, sectors, propMeshes, flameMeshes });
     chunk.dirtyMesh = false;
+    chunk.dirtySectorMask = 0;
   }
 
   public animateProps(elapsedSec: number): void {
     for (const visual of this.visuals.values()) {
-      for (const entry of visual.flameMeshes) {
-        const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
-        entry.mesh.scale.set(
-          flicker,
-          0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
-          flicker,
-        );
-        entry.mesh.rotation.y = elapsedSec * 2.2;
+      for (let s = 0; s < visual.sectors.length; s++) {
+        const flames = visual.sectors[s].flameMeshes;
+        for (let i = 0; i < flames.length; i++) {
+          const entry = flames[i];
+          const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
+          entry.mesh.scale.set(
+            flicker,
+            0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
+            flicker,
+          );
+          entry.mesh.rotation.y = elapsedSec * 2.2;
+        }
       }
     }
   }
@@ -711,14 +878,10 @@ export class ChunkMeshManager {
     for (const s of existing.sectors) {
       s.groundMesh.geometry.dispose();
       s.groundMesh.dispose();
-      if (s.wallMesh) {
-        s.wallMesh.geometry.dispose();
-        s.wallMesh.dispose();
-      }
-      if (s.overlayMesh) {
-        s.overlayMesh.geometry.dispose();
-        s.overlayMesh.dispose();
-      }
+      s.wallMesh.geometry.dispose();
+      s.wallMesh.dispose();
+      s.overlayMesh.geometry.dispose();
+      s.overlayMesh.dispose();
     }
     this.visuals.delete(key);
   }
@@ -768,6 +931,16 @@ export class ChunkMeshManager {
     this.potBrothGeo.dispose();
     this.potIronMat.dispose();
     this.potBrothMat.dispose();
+    this.troughBaseGeo.dispose();
+    this.troughSideGeo.dispose();
+    this.troughEndGeo.dispose();
+    this.troughHayGeo.dispose();
+    this.troughBerryGeo.dispose();
+    this.hayMat.dispose();
+    this.berryMat.dispose();
+    this.sapCoreGeo.dispose();
+    this.sapDotGeo.dispose();
+    this.sapAmberMat.dispose();
     for (const mat of this.tierTrimMats.values()) {
       mat.dispose();
     }

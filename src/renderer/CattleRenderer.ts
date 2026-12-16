@@ -9,6 +9,16 @@ interface CattleVisual {
   accentMat: THREE.MeshStandardMaterial;
   speciesId: string;
   colorGene: CattleColorGene;
+  bobPhase: number;
+}
+
+function hashIdToPhase(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 6283) / 1000;
 }
 
 interface BombVisual {
@@ -101,6 +111,7 @@ export class CattleRenderer {
       accentMat,
       speciesId: c.speciesId,
       colorGene: c.colorGene,
+      bobPhase: hashIdToPhase(c.id),
     };
   }
 
@@ -118,7 +129,7 @@ export class CattleRenderer {
       vis.root.position.set(c.x, 0, c.y);
       const scale = c.isBaby ? 0.58 : 0.96;
       vis.body.scale.setScalar(scale);
-      vis.body.position.y = Math.abs(Math.sin(elapsedSec * 3.8 + c.x * 1.7)) * 0.05;
+      vis.body.position.y = Math.abs(Math.sin(elapsedSec * 3.8 + vis.bobPhase)) * 0.05;
       vis.body.rotation.y = Math.atan2(Math.cos(c.wanderAngle), Math.sin(c.wanderAngle));
     }
 

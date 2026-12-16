@@ -5,9 +5,16 @@ import {
   SavedAutomationData,
   SavedCattleData,
   SkillsState,
+  WorldMapMarker,
 } from './entity';
 import { ChestEntity, EquipmentLoadout, InventorySlot, PlayerPouchesState } from './item';
 import { WorldConfig } from './world';
+
+export interface SavedExploredMapChunk {
+  cx: number;
+  cy: number;
+  base64: string;
+}
 
 export interface SavedPlayerData {
   x: number;
@@ -53,6 +60,9 @@ export interface SavedWorldMeta {
   cookingPot?: CookingPotState;
   automation?: SavedAutomationData;
   cattle?: SavedCattleData;
+  exploredMapChunks?: SavedExploredMapChunk[];
+  mapMarkers?: WorldMapMarker[];
+  depletedBoulderTiles?: string[];
 }
 
 export interface ExportedChunkEntry {

@@ -100,6 +100,7 @@ const INITIAL_HUD: HudSnapshot = {
   enemiesDefeated: 0,
   muted: false,
   lastSavedAt: null,
+  hasExistingSave: false,
   toastMessage: null,
   placementDir: 1,
   automationSummary: {
@@ -224,6 +225,16 @@ export default function App() {
     engineRef.current?.rotatePlacementDir();
   }, []);
 
+  const handleGetWorldMapData = useCallback(
+    () => engineRef.current?.getWorldMapData() ?? null,
+    [],
+  );
+
+  const handleGetWorldMapRevision = useCallback(
+    () => engineRef.current?.getWorldMapRevision() ?? 0,
+    [],
+  );
+
   return (
     <main className="relative w-full h-full overflow-hidden bg-[#0b0d11] select-none">
       <div
@@ -235,7 +246,7 @@ export default function App() {
       {hud.phase === 'title' && (
         <TitleOverlay
           seed={hud.seed}
-          hasExistingSave={engineRef.current?.getHasExistingSave() ?? false}
+          hasExistingSave={hud.hasExistingSave}
           isTouchActive={showTouchControls}
           onStart={(seed) => engineRef.current?.startGame(seed)}
           onNewWorld={(seed) => void engineRef.current?.resetWorldWithSeed(seed, true)}
@@ -356,9 +367,10 @@ export default function App() {
         />
       )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'worldmap' && engineRef.current && (
+      {hud.phase === 'playing' && hud.activeModal === 'worldmap' && (
         <WorldMapModal
-          data={engineRef.current.getWorldMapData()}
+          getWorldMapData={handleGetWorldMapData}
+          getWorldMapRevision={handleGetWorldMapRevision}
           onClose={() => engineRef.current?.setActiveModal('none')}
         />
       )}
@@ -469,7 +481,7 @@ export default function App() {
         <DebugOverlay
           metrics={debugMetrics}
           onSetTimeScale={(scale) => engineRef.current?.setTimeScale(scale)}
-          onTeleport={(tx, ty) => engineRef.current?.teleportTo(tx, ty)}
+          onTeleport={(tx, ty) => engineRef.current?.teleportTo(tx, ty, { bypassBarrierLock: true })}
           onGrantCombatKit={() => engineRef.current?.grantDevCombatKit()}
           onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
           onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}

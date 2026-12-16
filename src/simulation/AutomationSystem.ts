@@ -186,13 +186,19 @@ export class AutomationSystem {
   public devices = new Map<string, AutomationDevice>();
   public boulders = new Map<string, OreBoulderEntity>();
   public furnaces = new Map<string, AutoFurnaceState>();
+  public lightingDirtyVersion = 0;
 
+  private doorLampState = new Map<string, number>();
   private trapRollCounter = 0;
 
   public clear(): void {
     this.devices.clear();
     this.boulders.clear();
     this.furnaces.clear();
+    if (this.doorLampState.size > 0) {
+      this.doorLampState.clear();
+      this.lightingDirtyVersion += 1;
+    }
   }
 
   public addDevice(
@@ -519,6 +525,39 @@ export class AutomationSystem {
 
       if (!anyLogicChanged) break;
     }
+
+    // Track whether any electric_door open/closed state or electric_lamp power changed
+    let lightingChanged = false;
+    let activeDoorLampCount = 0;
+    for (const dev of this.devices.values()) {
+      if (dev.kind === 'electric_door') {
+        activeDoorLampCount++;
+        const stateVal = dev.power > 0 ? 1 : 0;
+        if (this.doorLampState.get(dev.key) !== stateVal) {
+          this.doorLampState.set(dev.key, stateVal);
+          lightingChanged = true;
+        }
+      } else if (dev.kind === 'electric_lamp') {
+        activeDoorLampCount++;
+        const stateVal = dev.power;
+        if (this.doorLampState.get(dev.key) !== stateVal) {
+          this.doorLampState.set(dev.key, stateVal);
+          lightingChanged = true;
+        }
+      }
+    }
+    if (activeDoorLampCount !== this.doorLampState.size) {
+      for (const key of Array.from(this.doorLampState.keys())) {
+        const dev = this.devices.get(key);
+        if (!dev || (dev.kind !== 'electric_door' && dev.kind !== 'electric_lamp')) {
+          this.doorLampState.delete(key);
+          lightingChanged = true;
+        }
+      }
+    }
+    if (lightingChanged) {
+      this.lightingDirtyVersion += 1;
+    }
   }
 
   /**
@@ -529,9 +568,29 @@ export class AutomationSystem {
     this.stepInternal(dtSec, ctx, false);
   }
 
+  private hasActiveDynamicCircuit(): boolean {
+    for (const dev of this.devices.values()) {
+      if (dev.kind === 'kinetic_dynamo' && (dev.pulseTimer ?? 0) > 0) {
+        return true;
+      }
+      if (dev.kind === 'delay_circuit') {
+        if ((dev.delayQueue?.length ?? 0) > 0) return true;
+        const rearDir = oppositeDir(dev.dir);
+        const rx = dev.tx + DIR_DX[rearDir];
+        const ry = dev.ty + DIR_DY[rearDir];
+        const rearNeighbor = this.devices.get(tileKey(rx, ry));
+        const rawIn = this.getExportedSignalFrom(rearNeighbor, dev.dir);
+        const targetOut = Math.max(0, rawIn - 1);
+        if (targetOut !== (dev.delayOutput ?? 0)) return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Offscreen / unloaded chunk & fast-forward bulk settlement.
-   * Executes the exact same pipeline deterministically over arbitrary elapsed durations (e.g. 3600s = 1 hour).
+   * Uses <=0.25s precision steps when totalDtSec <= 120 or dynamic pulse/delay circuits are active,
+   * and coarse steady-state steps (up to 10.0s) for long durations (> 120s) so 1-hour settlement completes in milliseconds.
    */
   public settleElapsedTime(totalDtSec: number, ctx: AutomationTickContext): void {
     if (totalDtSec <= 0) return;
@@ -539,12 +598,14 @@ export class AutomationSystem {
       this.stepInternal(totalDtSec, ctx, false);
       return;
     }
-    const stepDt = totalDtSec > 30 ? 2.0 : 0.25;
+
     let remaining = totalDtSec;
     while (remaining > 1e-6) {
-      const dt = Math.min(stepDt, remaining);
-      this.stepInternal(dt, ctx, stepDt >= 1.0);
-      remaining -= dt;
+      const dynamicActive = this.hasActiveDynamicCircuit();
+      const useCoarse = totalDtSec > 120 && !dynamicActive && remaining > 0.5;
+      const stepDt = useCoarse ? Math.min(10.0, remaining) : Math.min(0.25, remaining);
+      this.stepInternal(stepDt, ctx, stepDt >= 1.0);
+      remaining -= stepDt;
     }
   }
 
@@ -647,9 +708,9 @@ export class AutomationSystem {
           const ratePerHour = getDrillHourlyRate(activeCount);
           const orePerSec = ratePerHour / 3600;
           dev.workAccum = (dev.workAccum ?? 0) + orePerSec * dtSec;
-          if (dev.workAccum >= 1.0) {
-            const produced = Math.min(Math.floor(dev.workAccum), boulder.remaining);
-            dev.workAccum -= produced;
+          if (dev.workAccum >= 1.0 - 1e-9) {
+            const produced = Math.min(Math.floor(dev.workAccum + 1e-9), boulder.remaining);
+            dev.workAccum = Math.max(0, dev.workAccum - produced);
             boulder.remaining -= produced;
             // Eject ore to rear 1 tile
             const rearDir = oppositeDir(dev.dir);
@@ -726,6 +787,42 @@ export class AutomationSystem {
     // 6. Conveyor Belts (power-free item movement)
     this.stepConveyors(dtSec, ctx.droppedItems, isMacroStep, ctx.getWallAt);
 
+    // Build chest tile lookup once for Robot Arms
+    const armCycle = AUTOMATION_CONFIG.logistics.robotArmCycleSec;
+    const chestByTile = new Map<string, ChestEntity>();
+    for (const ch of ctx.chests.values()) {
+      chestByTile.set(tileKey(ch.tx, ch.ty), ch);
+    }
+
+    const runRobotArmsBatch = (addDt: boolean) => {
+      for (const dev of this.devices.values()) {
+        if (dev.kind !== 'robot_arm' || dev.power <= 0) continue;
+        if (addDt) {
+          dev.workAccum = (dev.workAccum ?? 0) + dtSec;
+        }
+        const maxCycles = Math.floor((dev.workAccum ?? 0) / armCycle);
+        let movedCount = 0;
+        for (let c = 0; c < maxCycles; c++) {
+          if (this.tryRobotArmTransfer(dev, ctx, chestByTile)) {
+            movedCount++;
+          } else {
+            break;
+          }
+        }
+        if (movedCount > 0) {
+          dev.workAccum = Math.max(0, (dev.workAccum ?? 0) - movedCount * armCycle);
+        }
+        if (movedCount < maxCycles && !isMacroStep) {
+          dev.workAccum = Math.min(dev.workAccum ?? 0, armCycle);
+        }
+      }
+    };
+
+    // In macro steps, feed furnaces BEFORE smelting so ores mined on this step can smelt & be extracted cleanly
+    if (isMacroStep) {
+      runRobotArmsBatch(true);
+    }
+
     // 7. Auto-Smelting Furnaces
     const smeltSec = AUTOMATION_CONFIG.logistics.autoFurnaceSmeltSec;
     for (const furnace of this.furnaces.values()) {
@@ -739,11 +836,12 @@ export class AutomationSystem {
         continue; // wait for output to be cleared
       }
       furnace.progressSec += dtSec;
-      while (furnace.progressSec >= smeltSec && furnace.inputCount > 0) {
-        furnace.progressSec -= smeltSec;
-        furnace.inputCount--;
+      const smeltPossible = Math.min(furnace.inputCount, Math.floor((furnace.progressSec + 1e-9) / smeltSec));
+      if (smeltPossible > 0) {
+        furnace.progressSec = Math.max(0, furnace.progressSec - smeltPossible * smeltSec);
+        furnace.inputCount -= smeltPossible;
         furnace.outputIngotId = ingotId;
-        furnace.outputCount++;
+        furnace.outputCount += smeltPossible;
         if (furnace.inputCount === 0) {
           furnace.inputOreId = null;
           furnace.progressSec = 0;
@@ -752,25 +850,16 @@ export class AutomationSystem {
     }
 
     // 8. Robot Arms (strict 1-tile gap pickup behind arm, dropoff 1 tile ahead)
-    const armCycle = AUTOMATION_CONFIG.logistics.robotArmCycleSec;
-    const chestByTile = new Map<string, ChestEntity>();
-    for (const ch of ctx.chests.values()) {
-      chestByTile.set(tileKey(ch.tx, ch.ty), ch);
-    }
-
-    for (const dev of this.devices.values()) {
-      if (dev.kind !== 'robot_arm' || dev.power <= 0) continue;
-      dev.workAccum = (dev.workAccum ?? 0) + dtSec;
-      while (dev.workAccum >= armCycle) {
-        const moved = this.tryRobotArmTransfer(dev, ctx, chestByTile);
-        if (moved) {
-          dev.workAccum -= armCycle;
-        } else {
-          // Keep ready for immediate next transfer without unbounded accumulation
-          dev.workAccum = Math.min(dev.workAccum, armCycle);
-          break;
+    if (isMacroStep) {
+      // Finish any remaining arm transfer budget for newly smelted ingots
+      runRobotArmsBatch(false);
+      for (const dev of this.devices.values()) {
+        if (dev.kind === 'robot_arm' && dev.power > 0) {
+          dev.workAccum = Math.min(dev.workAccum ?? 0, armCycle);
         }
       }
+    } else {
+      runRobotArmsBatch(true);
     }
   }
 

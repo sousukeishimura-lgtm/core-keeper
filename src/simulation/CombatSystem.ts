@@ -140,3 +140,43 @@ export function rollEnemyDrops(
   }
   return results;
 }
+
+export const BOSS_LEASH_HOME_DIST = 48;
+export const BOSS_LEASH_PLAYER_DIST = 36;
+
+/**
+ * Returns true when a boss has strayed too far from its home anchor or lost player aggro distance,
+ * preventing terrain-phasing bosses from escaping into infinity.
+ */
+export function shouldBossLeash(
+  enemy: { isBoss: boolean; x: number; y: number; homeX: number; homeY: number },
+  playerX: number,
+  playerY: number,
+  maxHomeDist = BOSS_LEASH_HOME_DIST,
+  maxPlayerDist = BOSS_LEASH_PLAYER_DIST,
+): boolean {
+  if (!enemy.isBoss) return false;
+  const homeDist = Math.hypot(enemy.x - enemy.homeX, enemy.y - enemy.homeY);
+  if (homeDist >= maxHomeDist) return true;
+  const playerDist = Math.hypot(playerX - enemy.x, playerY - enemy.y);
+  if (playerDist >= maxPlayerDist && homeDist > 1.5) return true;
+  return false;
+}
+
+/**
+ * Rescales an existing living enemy's maxHp, current hp (preserving HP ratio), and damage
+ * immediately when Hard Mode is toggled.
+ */
+export function rescaleEnemyForHardMode(
+  enemy: { state: string; hp: number; maxHp: number; damage: number },
+  def: EnemyDef,
+  hardMode: boolean,
+): void {
+  if (enemy.state === 'dying') return;
+  const scaled = getScaledEnemyStats(def, hardMode);
+  const ratio = enemy.maxHp > 0 ? Math.max(0, Math.min(1, enemy.hp / enemy.maxHp)) : 1;
+  enemy.maxHp = scaled.maxHp;
+  enemy.hp = Math.max(1, Math.round(scaled.maxHp * ratio));
+  enemy.damage = scaled.damage;
+}
+

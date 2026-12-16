@@ -65,6 +65,7 @@ function createBaseHud(overrides: Partial<HudSnapshot> = {}): HudSnapshot {
     enemiesDefeated: 0,
     muted: false,
     lastSavedAt: null,
+    hasExistingSave: false,
     toastMessage: null,
     nearbyInteractKind: null,
     placementDir: 1,

@@ -125,6 +125,7 @@ export class SceneRenderer {
   private particleMesh: THREE.InstancedMesh;
   private particles: Particle[] = [];
   private particleCursor = 0;
+  private particleColorDirty = false;
 
   // Dropped item pickups
   private dropMeshes = new Map<number, THREE.Group>();
@@ -141,6 +142,25 @@ export class SceneRenderer {
   private projectileGeo: THREE.SphereGeometry;
   private slashGeo: THREE.RingGeometry;
   private slashBursts: SlashBurst[] = [];
+
+  // Shared unit geometry & static material pools for enemies (prevents per-spawn GPU allocation)
+  private unitSphereGeo: THREE.SphereGeometry;
+  private unitBoxGeo: THREE.BoxGeometry;
+  private unitOctaGeo: THREE.OctahedronGeometry;
+  private unitConeGeo: THREE.ConeGeometry;
+  private unitCylGeo: THREE.CylinderGeometry;
+  private unitCircleGeo: THREE.CircleGeometry;
+  private unitRingGeo: THREE.RingGeometry;
+  private unitPlaneGeo: THREE.PlaneGeometry;
+  private enemyShadowMat: THREE.MeshBasicMaterial;
+  private enemyTelegraphInnerMat: THREE.MeshBasicMaterial;
+  private enemyHpBgMat: THREE.MeshBasicMaterial;
+  private enemyHpFillMat: THREE.MeshBasicMaterial;
+  private enemyEyeBossMat: THREE.MeshBasicMaterial;
+  private enemyEyeMobMat: THREE.MeshBasicMaterial;
+  private enemyCrownMat: THREE.MeshStandardMaterial;
+  private enemyMandibleMat: THREE.MeshStandardMaterial;
+  private sharedEnemySkip: Set<THREE.BufferGeometry | THREE.Material>;
 
   // Camera smoothing & shake trauma
   private camTargetX = 0.5;
@@ -197,7 +217,9 @@ export class SceneRenderer {
 
     // Core procedural subsystems
     this.atlas = createProceduralAtlas(this.renderer.capabilities.getMaxAnisotropy());
-    this.lighting = new LightingSystem();
+    const adaptiveLightSize =
+      this.isSoftwareGl || (typeof window !== 'undefined' && window.innerWidth < 800) ? 36 : undefined;
+    this.lighting = new LightingSystem(adaptiveLightSize);
     this.chunkMeshes = new ChunkMeshManager(this.atlas, this.lighting);
     this.scene.add(this.chunkMeshes.root);
     this.automationRenderer = new AutomationRenderer(this.scene);
@@ -287,6 +309,58 @@ export class SceneRenderer {
     this.projectileGeo = new THREE.SphereGeometry(0.2, 8, 8);
     this.slashGeo = new THREE.RingGeometry(0.45, 1.18, 12, 1, -Math.PI * 0.42, Math.PI * 0.84);
     this.slashGeo.rotateX(-Math.PI / 2);
+
+    // Initialize shared enemy unit geometry & material pools
+    this.unitSphereGeo = new THREE.SphereGeometry(1, 12, 10);
+    this.unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    this.unitOctaGeo = new THREE.OctahedronGeometry(1, 0);
+    this.unitConeGeo = new THREE.ConeGeometry(1, 1, 7);
+    this.unitCylGeo = new THREE.CylinderGeometry(1, 0.75, 1, 6);
+    this.unitCircleGeo = new THREE.CircleGeometry(1, 16);
+    this.unitRingGeo = new THREE.RingGeometry(0.84, 1.0, 24);
+    this.unitPlaneGeo = new THREE.PlaneGeometry(1, 1);
+
+    this.enemyShadowMat = new THREE.MeshBasicMaterial({
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.44,
+      depthWrite: false,
+    });
+    this.enemyTelegraphInnerMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    });
+    this.enemyHpBgMat = new THREE.MeshBasicMaterial({ color: 0x0f172a, side: THREE.DoubleSide });
+    this.enemyHpFillMat = new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide });
+    this.enemyEyeBossMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    this.enemyEyeMobMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.enemyCrownMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.22,
+      metalness: 0.85,
+    });
+    this.enemyMandibleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.4 });
+
+    this.sharedEnemySkip = new Set<THREE.BufferGeometry | THREE.Material>([
+      this.unitSphereGeo,
+      this.unitBoxGeo,
+      this.unitOctaGeo,
+      this.unitConeGeo,
+      this.unitCylGeo,
+      this.unitCircleGeo,
+      this.unitRingGeo,
+      this.unitPlaneGeo,
+      this.enemyShadowMat,
+      this.enemyTelegraphInnerMat,
+      this.enemyHpBgMat,
+      this.enemyHpFillMat,
+      this.enemyEyeBossMat,
+      this.enemyEyeMobMat,
+      this.enemyCrownMat,
+      this.enemyMandibleMat,
+    ]);
 
     // WebGL context loss safety
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
@@ -536,7 +610,8 @@ export class SceneRenderer {
     speed = 2.6,
   ): void {
     for (let i = 0; i < count; i++) {
-      const p = this.particles[this.particleCursor];
+      const idx = this.particleCursor;
+      const p = this.particles[idx];
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
       const angle = Math.random() * Math.PI * 2;
       const spd = (0.35 + Math.random() * 0.75) * speed;
@@ -551,6 +626,10 @@ export class SceneRenderer {
       p.maxLife = 0.28 + Math.random() * 0.34;
       p.scale = 0.65 + Math.random() * 0.85;
       p.color.set(hexColor);
+      this.particleMesh.setColorAt(idx, p.color);
+    }
+    if (count > 0) {
+      this.particleColorDirty = true;
     }
   }
 
@@ -652,11 +731,9 @@ export class SceneRenderer {
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
 
-    // Contact shadow disc
-    const shadow = new THREE.Mesh(
-      new THREE.CircleGeometry(r * 0.95, 16),
-      new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.44, depthWrite: false }),
-    );
+    // Contact shadow disc (shared unit circle & material)
+    const shadow = new THREE.Mesh(this.unitCircleGeo, this.enemyShadowMat);
+    shadow.scale.setScalar(r * 0.95);
     shadow.rotation.x = -Math.PI / 2;
     shadow.position.y = 0.02;
     root.add(shadow);
@@ -675,36 +752,35 @@ export class SceneRenderer {
       roughness: 0.55,
       metalness: 0.25,
     });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: enemy.isBoss ? 0xfef08a : 0xffffff });
+    const eyeMat = enemy.isBoss ? this.enemyEyeBossMat : this.enemyEyeMobMat;
 
     let segmentMeshes: THREE.Mesh[] | undefined;
     let orbitOrbs: THREE.Mesh[] | undefined;
 
     if (enemy.policy === 'leaper' || enemy.policy === 'boss_slime') {
-      const dome = new THREE.Mesh(new THREE.SphereGeometry(r * 0.95, 14, 10), bodyMat);
-      dome.scale.set(1.05, 0.78, 1.05);
+      const dome = new THREE.Mesh(this.unitSphereGeo, bodyMat);
+      dome.scale.set(r * 0.95 * 1.05, r * 0.95 * 0.78, r * 0.95 * 1.05);
       dome.position.y = r * 0.65;
       bodyGroup.add(dome);
 
-      const core = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.4, 0), accentMat);
+      const core = new THREE.Mesh(this.unitOctaGeo, accentMat);
+      core.scale.setScalar(r * 0.4);
       core.position.y = r * 0.58;
       bodyGroup.add(core);
 
-      const eyeL = new THREE.Mesh(new THREE.BoxGeometry(r * 0.22, r * 0.22, r * 0.14), eyeMat);
+      const eyeL = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeL.scale.set(r * 0.22, r * 0.22, r * 0.14);
       eyeL.position.set(-r * 0.32, r * 0.78, r * 0.76);
       bodyGroup.add(eyeL);
 
-      const eyeR = new THREE.Mesh(new THREE.BoxGeometry(r * 0.22, r * 0.22, r * 0.14), eyeMat);
+      const eyeR = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeR.scale.set(r * 0.22, r * 0.22, r * 0.14);
       eyeR.position.set(r * 0.32, r * 0.78, r * 0.76);
       bodyGroup.add(eyeR);
 
       if (enemy.isBoss) {
-        const crownMat = new THREE.MeshStandardMaterial({
-          color: 0xfacc15,
-          roughness: 0.22,
-          metalness: 0.85,
-        });
-        const crown = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.48, r * 0.36, r * 0.35, 6), crownMat);
+        const crown = new THREE.Mesh(this.unitCylGeo, this.enemyCrownMat);
+        crown.scale.set(r * 0.48, r * 0.35, r * 0.48);
         crown.position.y = r * 1.48;
         bodyGroup.add(crown);
       }
@@ -713,17 +789,19 @@ export class SceneRenderer {
       enemy.policy === 'boss_worm' ||
       enemy.policy === 'boss_dragon'
     ) {
-      const head = new THREE.Mesh(new THREE.SphereGeometry(r * 0.9, 12, 10), bodyMat);
+      const head = new THREE.Mesh(this.unitSphereGeo, bodyMat);
+      head.scale.setScalar(r * 0.9);
       head.position.y = r * 0.75;
       bodyGroup.add(head);
 
-      const mandibleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.4 });
-      const mandL = new THREE.Mesh(new THREE.ConeGeometry(r * 0.24, r * 0.72, 6), mandibleMat);
+      const mandL = new THREE.Mesh(this.unitConeGeo, this.enemyMandibleMat);
+      mandL.scale.set(r * 0.24, r * 0.72, r * 0.24);
       mandL.rotation.x = Math.PI / 2;
       mandL.position.set(-r * 0.36, r * 0.62, r * 0.92);
       bodyGroup.add(mandL);
 
-      const mandR = new THREE.Mesh(new THREE.ConeGeometry(r * 0.24, r * 0.72, 6), mandibleMat);
+      const mandR = new THREE.Mesh(this.unitConeGeo, this.enemyMandibleMat);
+      mandR.scale.set(r * 0.24, r * 0.72, r * 0.24);
       mandR.rotation.x = Math.PI / 2;
       mandR.position.set(r * 0.36, r * 0.62, r * 0.92);
       bodyGroup.add(mandR);
@@ -733,46 +811,53 @@ export class SceneRenderer {
         const segCount = enemy.policy === 'boss_dragon' ? 5 : 4;
         for (let i = 0; i < segCount; i++) {
           const seg = new THREE.Mesh(
-            new THREE.SphereGeometry(r * (0.78 - i * 0.08), 10, 8),
+            this.unitSphereGeo,
             i % 2 === 0 ? accentMat : bodyMat,
           );
+          seg.scale.setScalar(r * (0.78 - i * 0.08));
           seg.position.set(0, r * 0.68, -(i + 1) * r * 1.1);
           bodyGroup.add(seg);
           segmentMeshes.push(seg);
         }
       } else {
-        const tail = new THREE.Mesh(new THREE.SphereGeometry(r * 0.66, 8, 8), accentMat);
+        const tail = new THREE.Mesh(this.unitSphereGeo, accentMat);
+        tail.scale.setScalar(r * 0.66);
         tail.position.set(0, r * 0.55, -r * 0.85);
         bodyGroup.add(tail);
       }
     } else {
       // Arcane Sentinel / Lich Mage Boss
-      const cloak = new THREE.Mesh(new THREE.ConeGeometry(r * 0.78, r * 1.7, 7), accentMat);
+      const cloak = new THREE.Mesh(this.unitConeGeo, accentMat);
+      cloak.scale.set(r * 0.78, r * 1.7, r * 0.78);
       cloak.position.y = r * 0.95;
       bodyGroup.add(cloak);
 
-      const hood = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.52, 0), bodyMat);
+      const hood = new THREE.Mesh(this.unitOctaGeo, bodyMat);
+      hood.scale.setScalar(r * 0.52);
       hood.position.y = r * 1.75;
       bodyGroup.add(hood);
 
-      const eyeL = new THREE.Mesh(new THREE.BoxGeometry(r * 0.16, r * 0.14, r * 0.12), eyeMat);
+      const eyeL = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeL.scale.set(r * 0.16, r * 0.14, r * 0.12);
       eyeL.position.set(-r * 0.18, r * 1.78, r * 0.36);
       bodyGroup.add(eyeL);
 
-      const eyeR = new THREE.Mesh(new THREE.BoxGeometry(r * 0.16, r * 0.14, r * 0.12), eyeMat);
+      const eyeR = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeR.scale.set(r * 0.16, r * 0.14, r * 0.12);
       eyeR.position.set(r * 0.18, r * 1.78, r * 0.36);
       bodyGroup.add(eyeR);
 
       orbitOrbs = [];
       const orbCount = enemy.isBoss ? 3 : 2;
       for (let i = 0; i < orbCount; i++) {
-        const orb = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.22, 0), bodyMat);
+        const orb = new THREE.Mesh(this.unitOctaGeo, bodyMat);
+        orb.scale.setScalar(r * 0.22);
         bodyGroup.add(orb);
         orbitOrbs.push(orb);
       }
     }
 
-    // Windup ground attack telegraph ring (added to scene root so it stays at telegraph coords)
+    // Windup ground attack telegraph ring (shared ring & circle geometries)
     const telegraphGroup = new THREE.Group();
     telegraphGroup.visible = false;
     const telegraphMat = new THREE.MeshBasicMaterial({
@@ -782,42 +867,31 @@ export class SceneRenderer {
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const outerRing = new THREE.Mesh(new THREE.RingGeometry(0.84, 1.0, 24), telegraphMat);
+    const outerRing = new THREE.Mesh(this.unitRingGeo, telegraphMat);
     outerRing.rotation.x = -Math.PI / 2;
     outerRing.position.y = 0.04;
     telegraphGroup.add(outerRing);
 
-    const innerFill = new THREE.Mesh(
-      new THREE.CircleGeometry(0.84, 20),
-      new THREE.MeshBasicMaterial({
-        color: 0xef4444,
-        transparent: true,
-        opacity: 0.16,
-        depthWrite: false,
-      }),
-    );
+    const innerFill = new THREE.Mesh(this.unitCircleGeo, this.enemyTelegraphInnerMat);
+    innerFill.scale.setScalar(0.84);
     innerFill.rotation.x = -Math.PI / 2;
     innerFill.position.y = 0.035;
     telegraphGroup.add(innerFill);
     this.scene.add(telegraphGroup);
 
-    // Overhead mini HP bar for regular enemies
+    // Overhead mini HP bar for regular enemies (shared unit plane & materials)
     let hpBarBg: THREE.Mesh | null = null;
     let hpBarFill: THREE.Mesh | null = null;
     if (!enemy.isBoss) {
-      hpBarBg = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.95, 0.13),
-        new THREE.MeshBasicMaterial({ color: 0x0f172a, side: THREE.DoubleSide }),
-      );
+      hpBarBg = new THREE.Mesh(this.unitPlaneGeo, this.enemyHpBgMat);
+      hpBarBg.scale.set(0.95, 0.13, 1);
       hpBarBg.position.set(0, r * 2.15 + 0.45, 0);
       hpBarBg.rotation.x = -Math.PI / 3;
       hpBarBg.visible = false;
       root.add(hpBarBg);
 
-      hpBarFill = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.9, 0.09),
-        new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide }),
-      );
+      hpBarFill = new THREE.Mesh(this.unitPlaneGeo, this.enemyHpFillMat);
+      hpBarFill.scale.set(0.9, 0.09, 1);
       hpBarFill.position.set(0, r * 2.15 + 0.455, 0.01);
       hpBarFill.rotation.x = -Math.PI / 3;
       hpBarFill.visible = false;
@@ -936,7 +1010,7 @@ export class SceneRenderer {
         vis.hpBarFill.visible = showBar;
         if (showBar) {
           const ratio = Math.max(0.02, enemy.hp / Math.max(1, enemy.maxHp));
-          vis.hpBarFill.scale.x = ratio;
+          vis.hpBarFill.scale.x = 0.9 * ratio;
           vis.hpBarFill.position.x = -0.45 * (1 - ratio);
         }
       }
@@ -946,8 +1020,8 @@ export class SceneRenderer {
       if (!activeUids.has(uid)) {
         this.scene.remove(vis.root);
         this.scene.remove(vis.telegraphGroup);
-        this.disposeObjectTree(vis.root);
-        this.disposeObjectTree(vis.telegraphGroup);
+        this.disposeObjectTree(vis.root, this.sharedEnemySkip);
+        this.disposeObjectTree(vis.telegraphGroup, this.sharedEnemySkip);
         this.enemyVisuals.delete(uid);
       }
     }
@@ -1166,13 +1240,13 @@ export class SceneRenderer {
       _pScale.set(s, s, s);
       _pMat.compose(_pPos, _pQuat, _pScale);
       this.particleMesh.setMatrixAt(i, _pMat);
-      this.particleMesh.setColorAt(i, p.color);
     }
     if (anyChanged) {
       this.particleMesh.instanceMatrix.needsUpdate = true;
-      if (this.particleMesh.instanceColor) {
-        this.particleMesh.instanceColor.needsUpdate = true;
-      }
+    }
+    if (this.particleColorDirty && this.particleMesh.instanceColor) {
+      this.particleMesh.instanceColor.needsUpdate = true;
+      this.particleColorDirty = false;
     }
   }
 
@@ -1255,10 +1329,28 @@ export class SceneRenderer {
     for (const vis of this.enemyVisuals.values()) {
       this.scene.remove(vis.root);
       this.scene.remove(vis.telegraphGroup);
-      this.disposeObjectTree(vis.root);
-      this.disposeObjectTree(vis.telegraphGroup);
+      this.disposeObjectTree(vis.root, this.sharedEnemySkip);
+      this.disposeObjectTree(vis.telegraphGroup, this.sharedEnemySkip);
     }
     this.enemyVisuals.clear();
+
+    // Dispose shared enemy unit geometries & static materials
+    this.unitSphereGeo.dispose();
+    this.unitBoxGeo.dispose();
+    this.unitOctaGeo.dispose();
+    this.unitConeGeo.dispose();
+    this.unitCylGeo.dispose();
+    this.unitCircleGeo.dispose();
+    this.unitRingGeo.dispose();
+    this.unitPlaneGeo.dispose();
+    this.enemyShadowMat.dispose();
+    this.enemyTelegraphInnerMat.dispose();
+    this.enemyHpBgMat.dispose();
+    this.enemyHpFillMat.dispose();
+    this.enemyEyeBossMat.dispose();
+    this.enemyEyeMobMat.dispose();
+    this.enemyCrownMat.dispose();
+    this.enemyMandibleMat.dispose();
 
     for (const mesh of this.projectileMeshes.values()) {
       this.scene.remove(mesh);

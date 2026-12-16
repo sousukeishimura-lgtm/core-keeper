@@ -4,9 +4,16 @@ import { getBiomeAt } from '../simulation/WorldGenerator';
 import { BossStatusSummary, WorldMapMarker } from '../types/entity';
 import { CHUNK_SIZE, WorldConfig } from '../types/world';
 
+export interface WorldMapExploredChunk {
+  cx: number;
+  cy: number;
+  colors: Uint32Array;
+  revision: number;
+}
+
 export interface WorldMapData {
   revision: number;
-  exploredChunks: Array<{ cx: number; cy: number; colors: Uint32Array }>;
+  exploredChunks: WorldMapExploredChunk[];
   markers: WorldMapMarker[];
   playerX: number;
   playerY: number;
@@ -16,42 +23,101 @@ export interface WorldMapData {
 }
 
 interface WorldMapModalProps {
-  data: WorldMapData;
+  getWorldMapData: () => WorldMapData | null;
+  getWorldMapRevision: () => number;
   onClose: () => void;
+}
+
+type ChunkBitmapSurface = OffscreenCanvas | HTMLCanvasElement;
+
+interface CachedChunkBitmap {
+  surface: ChunkBitmapSurface;
+  revision: number;
+  seed: number;
+}
+
+function createChunkBitmapSurface(): ChunkBitmapSurface {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    return new OffscreenCanvas(CHUNK_SIZE, CHUNK_SIZE);
+  }
+  const c = document.createElement('canvas');
+  c.width = CHUNK_SIZE;
+  c.height = CHUNK_SIZE;
+  return c;
+}
+
+function uploadChunkColorsToSurface(surface: ChunkBitmapSurface, colors: Uint32Array): void {
+  const ctx = surface.getContext('2d') as
+    | OffscreenCanvasRenderingContext2D
+    | CanvasRenderingContext2D
+    | null;
+  if (!ctx) return;
+  const imgData = ctx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
+  const view32 = new Uint32Array(imgData.data.buffer);
+  view32.set(colors);
+  ctx.putImageData(imgData, 0, 0);
 }
 
 const DISTANCE_RINGS: { radius: number; label: string; color: string; dashed?: boolean }[] = [
   { radius: 65, label: '65: スライム領', color: 'rgba(74, 222, 128, 0.55)' },
-  { radius: 140, label: '140: ワーム軌道', color: 'rgba(251, 146, 60, 0.55)' },
-  { radius: 190, label: '190: 魔術師神殿', color: 'rgba(192, 132, 252, 0.55)' },
-  { radius: 300, label: '300: 大障壁 (外周)', color: 'rgba(248, 113, 113, 0.72)' },
-  { radius: 460, label: '450–470: 沈没の海', color: 'rgba(56, 189, 248, 0.45)', dashed: true },
-  { radius: 1000, label: '1000: 輝晶の境', color: 'rgba(129, 140, 248, 0.40)', dashed: true },
-  { radius: 1200, label: '1200: 溶岩深淵', color: 'rgba(249, 115, 22, 0.40)', dashed: true },
-  { radius: 1320, label: '1320: 最果ての通路', color: 'rgba(232, 121, 249, 0.40)', dashed: true },
-  { radius: 1460, label: '1460: 虚無領域', color: 'rgba(192, 132, 252, 0.50)', dashed: true },
+  { radius: 145, label: '145: 内周渓谷', color: 'rgba(251, 146, 60, 0.55)' },
+  { radius: 265, label: '265: 中間ボス圏', color: 'rgba(192, 132, 252, 0.55)' },
+  { radius: 460, label: '460: 封印の大障壁 (450–470)', color: 'rgba(248, 113, 113, 0.80)' },
+  { radius: 750, label: '750: 外周3バイオーム', color: 'rgba(56, 189, 248, 0.45)', dashed: true },
+  { radius: 1000, label: '1000: 星晶の辺境', color: 'rgba(129, 140, 248, 0.42)', dashed: true },
+  { radius: 1200, label: '1200: 古化石の回廊', color: 'rgba(249, 115, 22, 0.42)', dashed: true },
+  { radius: 1320, label: '1320: 虚無領域', color: 'rgba(192, 132, 252, 0.55)', dashed: true },
 ];
 
-export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) => {
+export const WorldMapModal: React.FC<WorldMapModalProps> = ({
+  getWorldMapData,
+  getWorldMapRevision,
+  onClose,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const chunkBitmapCacheRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const chunkBitmapCacheRef = useRef<Map<string, CachedChunkBitmap>>(new Map());
+  const dataRef = useRef<WorldMapData | null>(null);
+  const lastPulledRevRef = useRef<number>(-1);
+  const rafHandleRef = useRef<number>(0);
 
-  // Camera state in world tile coordinates + pixels-per-tile zoom
-  const [centerX, setCenterX] = useState<number>(data.playerX);
-  const [centerY, setCenterY] = useState<number>(data.playerY);
-  const [zoom, setZoom] = useState<number>(2.5); // px per tile
+  // Pull initial world map snapshot once on mount
+  const [mapMeta, setMapMeta] = useState<{
+    seed: number;
+    chunkCount: number;
+    playerX: number;
+    playerY: number;
+  }>(() => {
+    const initial = getWorldMapData();
+    dataRef.current = initial;
+    lastPulledRevRef.current = initial?.revision ?? -1;
+    return {
+      seed: initial?.seed ?? 0,
+      chunkCount: initial?.exploredChunks.length ?? 0,
+      playerX: initial?.playerX ?? 0.5,
+      playerY: initial?.playerY ?? 0.5,
+    };
+  });
+
+  // Camera state stored in refs for zero-jank 60fps drag & zoom, with display zoom state for HUD footer
+  const cameraRef = useRef<{ centerX: number; centerY: number; zoom: number }>({
+    centerX: mapMeta.playerX,
+    centerY: mapMeta.playerY,
+    zoom: 2.5,
+  });
+  const [displayZoom, setDisplayZoom] = useState<number>(2.5);
 
   // Explicit Phase 3 overlay toggles
   const [showChunkGrid, setShowChunkGrid] = useState<boolean>(true);
   const [showMobGrid, setShowMobGrid] = useState<boolean>(false);
   const [showBossRings, setShowBossRings] = useState<boolean>(true);
+  const togglesRef = useRef({ showChunkGrid: true, showMobGrid: false, showBossRings: true });
+  togglesRef.current.showChunkGrid = showChunkGrid;
+  togglesRef.current.showMobGrid = showMobGrid;
+  togglesRef.current.showBossRings = showBossRings;
 
-  const [hoverInfo, setHoverInfo] = useState<{
-    tx: number;
-    ty: number;
-    dist: number;
-    biomeName: string;
-  } | null>(null);
+  const hoverTextRef = useRef<HTMLSpanElement | null>(null);
+  const lastHoverUpdateMsRef = useRef<number>(0);
+  const lastHoverTileRef = useRef<{ tx: number; ty: number } | null>(null);
 
   const dragRef = useRef<{
     active: boolean;
@@ -65,45 +131,40 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ initialDist: number; initialZoom: number } | null>(null);
 
-  const lastBuiltKeyRef = useRef<string>('');
-
-  // Build or refresh 64x64 offscreen chunk bitmaps ONLY when map revision or seed changes
-  useEffect(() => {
-    const buildKey = `${data.seed}:${data.revision}`;
-    if (lastBuiltKeyRef.current === buildKey) return;
-    lastBuiltKeyRef.current = buildKey;
-
-    const existing = chunkBitmapCacheRef.current;
+  // Incremental per-chunk OffscreenCanvas cache refresh: ONLY updates chunks whose revision/seed changed
+  const syncChunkBitmapCache = useCallback((data: WorldMapData) => {
+    const cache = chunkBitmapCacheRef.current;
     const activeKeys = new Set<string>();
     for (const chunk of data.exploredChunks) {
       const key = `${chunk.cx},${chunk.cy}`;
       activeKeys.add(key);
-      let off = existing.get(key);
-      if (!off) {
-        off = document.createElement('canvas');
-        off.width = CHUNK_SIZE;
-        off.height = CHUNK_SIZE;
-        existing.set(key, off);
+      const existing = cache.get(key);
+      if (existing && existing.revision === chunk.revision && existing.seed === data.seed) {
+        continue;
       }
-      const octx = off.getContext('2d');
-      if (!octx) continue;
-      const imgData = octx.createImageData(CHUNK_SIZE, CHUNK_SIZE);
-      const view32 = new Uint32Array(imgData.data.buffer);
-      view32.set(chunk.colors);
-      octx.putImageData(imgData, 0, 0);
+      const surface = existing ? existing.surface : createChunkBitmapSurface();
+      uploadChunkColorsToSurface(surface, chunk.colors);
+      cache.set(key, { surface, revision: chunk.revision, seed: data.seed });
     }
-    for (const key of Array.from(existing.keys())) {
-      if (!activeKeys.has(key)) {
-        existing.delete(key);
+    if (cache.size !== activeKeys.size) {
+      for (const key of Array.from(cache.keys())) {
+        if (!activeKeys.has(key)) {
+          cache.delete(key);
+        }
       }
     }
-  }, [data.revision, data.seed, data.exploredChunks]);
+  }, []);
 
-  const drawMap = useCallback(() => {
+  const drawMapNow = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const data = dataRef.current;
+    if (!canvas || !data) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    const { centerX, centerY, zoom } = cameraRef.current;
+    const { showChunkGrid: drawChunkGrid, showMobGrid: drawMobGrid, showBossRings: drawBossRings } =
+      togglesRef.current;
 
     const width = canvas.width;
     const height = canvas.height;
@@ -113,29 +174,35 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
     const toScreenX = (wx: number) => halfW + (wx - centerX) * zoom;
     const toScreenY = (wy: number) => halfH + (wy - centerY) * zoom;
 
-    // Deep subterranean slate background (unexplored fog)
-    ctx.fillStyle = '#080a0f';
-    ctx.fillRect(0, 0, width, height);
-
-    // 1. Stamp explored 64x64 chunk bitmaps
-    ctx.imageSmoothingEnabled = false;
-    const chunkPx = CHUNK_SIZE * zoom;
-    for (const chunk of data.exploredChunks) {
-      const bmp = chunkBitmapCacheRef.current.get(`${chunk.cx},${chunk.cy}`);
-      if (!bmp) continue;
-      const sx = toScreenX(chunk.cx * CHUNK_SIZE);
-      const sy = toScreenY(chunk.cy * CHUNK_SIZE);
-      if (sx + chunkPx < 0 || sy + chunkPx < 0 || sx > width || sy > height) continue;
-      ctx.drawImage(bmp, sx, sy, chunkPx, chunkPx);
-    }
-
     const minWorldX = centerX - halfW / zoom;
     const maxWorldX = centerX + halfW / zoom;
     const minWorldY = centerY - halfH / zoom;
     const maxWorldY = centerY + halfH / zoom;
 
+    // Deep subterranean slate background (unexplored fog)
+    ctx.fillStyle = '#080a0f';
+    ctx.fillRect(0, 0, width, height);
+
+    // 1. Viewport-culled 64x64 chunk OffscreenCanvas blitting (zero per-tile fillRect!)
+    ctx.imageSmoothingEnabled = false;
+    const minCx = Math.floor(minWorldX / CHUNK_SIZE);
+    const maxCx = Math.floor(maxWorldX / CHUNK_SIZE);
+    const minCy = Math.floor(minWorldY / CHUNK_SIZE);
+    const maxCy = Math.floor(maxWorldY / CHUNK_SIZE);
+    const chunkPx = CHUNK_SIZE * zoom;
+    const cache = chunkBitmapCacheRef.current;
+
+    for (const chunk of data.exploredChunks) {
+      if (chunk.cx < minCx || chunk.cx > maxCx || chunk.cy < minCy || chunk.cy > maxCy) continue;
+      const cached = cache.get(`${chunk.cx},${chunk.cy}`);
+      if (!cached) continue;
+      const sx = toScreenX(chunk.cx * CHUNK_SIZE);
+      const sy = toScreenY(chunk.cy * CHUNK_SIZE);
+      ctx.drawImage(cached.surface, sx, sy, chunkPx, chunkPx);
+    }
+
     // 2. 16x16 Mob Spawn Grid + 208-tile active spawn radius
-    if (showMobGrid) {
+    if (drawMobGrid) {
       const cellSize = 16;
       if (cellSize * zoom >= 8) {
         ctx.strokeStyle = 'rgba(251, 191, 36, 0.20)';
@@ -168,7 +235,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
     }
 
     // 3. 64x64 Chunk Grid
-    if (showChunkGrid && CHUNK_SIZE * zoom >= 12) {
+    if (drawChunkGrid && CHUNK_SIZE * zoom >= 12) {
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
       ctx.lineWidth = 1;
       const startCx = Math.floor(minWorldX / CHUNK_SIZE);
@@ -202,8 +269,8 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
       }
     }
 
-    // 4. Concentric Boss & Biome Distance Rings (65, 140, 190, 300, 450-470, 1000, 1200, 1320)
-    if (showBossRings) {
+    // 4. Concentric Boss & Biome Distance Rings
+    if (drawBossRings) {
       const originX = toScreenX(0.5);
       const originY = toScreenY(0.5);
 
@@ -212,14 +279,13 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
         if (rPx < 8 || rPx > 5000) continue;
         ctx.save();
         ctx.strokeStyle = ring.color;
-        ctx.lineWidth = ring.radius === 300 ? 2 : 1.25;
+        ctx.lineWidth = ring.radius === 460 ? 2.25 : 1.25;
         if (ring.dashed) ctx.setLineDash([5, 5]);
         ctx.beginPath();
         ctx.arc(originX, originY, rPx, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
 
-        // Ring label along upper-left diagonal (-135°) with dark halo so it never overlaps N-axis bosses
         const lx = originX - rPx * 0.7071;
         const ly = originY - rPx * 0.7071 - 4;
         if (ly > 14 && ly < height - 10 && lx > 40 && lx < width - 40) {
@@ -254,7 +320,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
       ctx.strokeRect(sx - 3, sy - 3, 6, 6);
     }
 
-    // 6. All 20 Boss Anchor Markers (Arc 1-5; tidy labels so zoomed-out wide map stays legible)
+    // 6. All 20 Boss Anchor Markers
     for (const boss of data.bossSummaries) {
       const sx = toScreenX(boss.anchorX + 0.5);
       const sy = toScreenY(boss.anchorY + 0.5);
@@ -268,7 +334,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      const showLabel = boss.arc === 1 || zoom >= 0.65 || boss.id === 'abyssal_eclipse';
+      const showLabel = boss.arc === 1 || zoom >= 0.65 || boss.id === 'boss_abyssal_eclipse';
       if (showLabel) {
         const bossLabel = `${boss.name}${boss.defeated ? ' (撃破)' : ''}`;
         ctx.font = '11px "Noto Sans JP", sans-serif';
@@ -301,16 +367,81 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
     ctx.strokeStyle = '#0c0e13';
     ctx.lineWidth = 2;
     ctx.stroke();
-  }, [centerX, centerY, zoom, showChunkGrid, showMobGrid, showBossRings, data]);
+  }, []);
 
+  const scheduleDraw = useCallback(() => {
+    if (rafHandleRef.current) return;
+    rafHandleRef.current = requestAnimationFrame(() => {
+      rafHandleRef.current = 0;
+      drawMapNow();
+    });
+  }, [drawMapNow]);
+
+  // Initial bitmap build + low-frequency revision polling ONLY while WorldMapModal is open
   useEffect(() => {
-    drawMap();
-  }, [drawMap]);
+    if (dataRef.current) {
+      syncChunkBitmapCache(dataRef.current);
+      drawMapNow();
+    }
+
+    const timer = window.setInterval(() => {
+      const nextRev = getWorldMapRevision();
+      if (nextRev !== lastPulledRevRef.current) {
+        const latest = getWorldMapData();
+        if (latest) {
+          dataRef.current = latest;
+          lastPulledRevRef.current = latest.revision;
+          syncChunkBitmapCache(latest);
+          setMapMeta((prev) =>
+            prev.seed === latest.seed &&
+            prev.chunkCount === latest.exploredChunks.length &&
+            prev.playerX === latest.playerX &&
+            prev.playerY === latest.playerY
+              ? prev
+              : {
+                  seed: latest.seed,
+                  chunkCount: latest.exploredChunks.length,
+                  playerX: latest.playerX,
+                  playerY: latest.playerY,
+                },
+          );
+          scheduleDraw();
+        }
+      }
+    }, 400);
+
+    return () => {
+      window.clearInterval(timer);
+      if (rafHandleRef.current) {
+        cancelAnimationFrame(rafHandleRef.current);
+        rafHandleRef.current = 0;
+      }
+    };
+  }, [getWorldMapData, getWorldMapRevision, syncChunkBitmapCache, drawMapNow, scheduleDraw]);
+
+  // Redraw immediately when overlay toggles change
+  useEffect(() => {
+    scheduleDraw();
+  }, [showChunkGrid, showMobGrid, showBossRings, scheduleDraw]);
+
+  const applyCamera = useCallback(
+    (nextCenterX: number, nextCenterY: number, nextZoom?: number) => {
+      cameraRef.current.centerX = nextCenterX;
+      cameraRef.current.centerY = nextCenterY;
+      if (nextZoom !== undefined) {
+        const clamped = Math.max(0.25, Math.min(12, Number(nextZoom.toFixed(3))));
+        cameraRef.current.zoom = clamped;
+        setDisplayZoom(clamped);
+      }
+      scheduleDraw();
+    },
+    [scheduleDraw],
+  );
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.25 : 0.8;
-    setZoom((z) => Math.max(0.25, Math.min(12, Number((z * factor).toFixed(3)))));
+    applyCamera(cameraRef.current.centerX, cameraRef.current.centerY, cameraRef.current.zoom * factor);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -320,7 +451,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
     if (activePointersRef.current.size === 2) {
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      pinchRef.current = { initialDist: Math.max(10, dist), initialZoom: zoom };
+      pinchRef.current = { initialDist: Math.max(10, dist), initialZoom: cameraRef.current.zoom };
       dragRef.current = null;
       return;
     }
@@ -331,8 +462,8 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
         pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
-        origCenterX: centerX,
-        origCenterY: centerY,
+        origCenterX: cameraRef.current.centerX,
+        origCenterY: cameraRef.current.centerY,
       };
     }
   };
@@ -347,41 +478,51 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
       const pts = Array.from(activePointersRef.current.values());
       const currentDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const nextZoom = computePinchZoom(
-        pinchRef.current.initialZoom,
         pinchRef.current.initialDist,
         currentDist,
+        pinchRef.current.initialZoom,
         0.25,
         12,
       );
-      setZoom(Number(nextZoom.toFixed(3)));
+      applyCamera(cameraRef.current.centerX, cameraRef.current.centerY, nextZoom);
       return;
     }
 
     const canvas = canvasRef.current;
-    if (canvas) {
+    const drag = dragRef.current;
+    if (drag && drag.active && drag.pointerId === e.pointerId && canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const z = cameraRef.current.zoom;
+      const dx = ((e.clientX - drag.startX) * scaleX) / z;
+      const dy = ((e.clientY - drag.startY) * scaleY) / z;
+      cameraRef.current.centerX = drag.origCenterX - dx;
+      cameraRef.current.centerY = drag.origCenterY - dy;
+      scheduleDraw();
+      return;
+    }
+
+    const nowMs = performance.now();
+    if (nowMs - lastHoverUpdateMsRef.current < 40) return;
+
+    const data = dataRef.current;
+    const hoverEl = hoverTextRef.current;
+    if (canvas && data && hoverEl) {
       const rect = canvas.getBoundingClientRect();
       const px = ((e.clientX - rect.left) / rect.width) * canvas.width;
       const py = ((e.clientY - rect.top) / rect.height) * canvas.height;
+      const { centerX, centerY, zoom } = cameraRef.current;
       const tx = Math.floor(centerX + (px - canvas.width / 2) / zoom);
       const ty = Math.floor(centerY + (py - canvas.height / 2) / zoom);
+      const prev = lastHoverTileRef.current;
+      if (prev && prev.tx === tx && prev.ty === ty) return;
+      lastHoverUpdateMsRef.current = nowMs;
+      lastHoverTileRef.current = { tx, ty };
       const biome = getBiomeAt(tx, ty, data.worldConfig);
-      setHoverInfo({
-        tx,
-        ty,
-        dist: Math.round(Math.hypot(tx, ty)),
-        biomeName: biome.name,
-      });
+      const dist = Math.round(Math.hypot(tx, ty));
+      hoverEl.textContent = `座標 (${tx}, ${ty}) · コア距離 ${dist} · ${biome.name}`;
     }
-
-    const drag = dragRef.current;
-    if (!drag || !drag.active || drag.pointerId !== e.pointerId || !canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const dx = ((e.clientX - drag.startX) * scaleX) / zoom;
-    const dy = ((e.clientY - drag.startY) * scaleY) / zoom;
-    setCenterX(drag.origCenterX - dx);
-    setCenterY(drag.origCenterY - dy);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -410,7 +551,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
               フルワールドマップ
             </h2>
             <p className="text-[11px] text-[#a9a08d]">
-              1本指ドラッグ移動 · ピンチ/ホイールでズーム · シード <span className="font-mono-num">{data.seed}</span>
+              1本指ドラッグ移動 · ピンチ/ホイールでズーム · シード <span className="font-mono-num">{mapMeta.seed}</span>
             </p>
           </div>
 
@@ -476,7 +617,10 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
             onPointerLeave={() => {
               if (activePointersRef.current.size === 0) {
                 dragRef.current = null;
-                setHoverInfo(null);
+                lastHoverTileRef.current = null;
+                if (hoverTextRef.current) {
+                  hoverTextRef.current.textContent = `探索済チャンク ${dataRef.current?.exploredChunks.length ?? mapMeta.chunkCount} · ズーム ${cameraRef.current.zoom.toFixed(2)}x`;
+                }
               }
             }}
             className="w-full h-full block cursor-grab active:cursor-grabbing touch-none-strict"
@@ -488,7 +632,13 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
               <button
                 type="button"
                 aria-label="ズームイン"
-                onClick={() => setZoom((z) => Math.min(12, Number((z * 1.4).toFixed(2))))}
+                onClick={() =>
+                  applyCamera(
+                    cameraRef.current.centerX,
+                    cameraRef.current.centerY,
+                    cameraRef.current.zoom * 1.4,
+                  )
+                }
                 className="abyss-panel w-8 h-8 rounded text-sm font-mono-num text-[#f5ecd7] hover:border-[#e2a94b] cursor-pointer"
               >
                 +
@@ -496,7 +646,13 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
               <button
                 type="button"
                 aria-label="ズームアウト"
-                onClick={() => setZoom((z) => Math.max(0.25, Number((z * 0.7).toFixed(2))))}
+                onClick={() =>
+                  applyCamera(
+                    cameraRef.current.centerX,
+                    cameraRef.current.centerY,
+                    cameraRef.current.zoom * 0.7,
+                  )
+                }
                 className="abyss-panel w-8 h-8 rounded text-sm font-mono-num text-[#f5ecd7] hover:border-[#e2a94b] cursor-pointer"
               >
                 -
@@ -505,8 +661,8 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
             <button
               type="button"
               onClick={() => {
-                setCenterX(data.playerX);
-                setCenterY(data.playerY);
+                const d = dataRef.current;
+                applyCamera(d?.playerX ?? mapMeta.playerX, d?.playerY ?? mapMeta.playerY);
               }}
               className="abyss-panel px-2.5 py-1 rounded text-[11px] text-[#fef08a] hover:border-[#e2a94b] cursor-pointer"
             >
@@ -514,21 +670,14 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
             </button>
             <button
               type="button"
-              onClick={() => {
-                setCenterX(0.5);
-                setCenterY(0.5);
-              }}
+              onClick={() => applyCamera(0.5, 0.5)}
               className="abyss-panel px-2.5 py-1 rounded text-[11px] text-[#7dd3fc] hover:border-[#38bdf8] cursor-pointer"
             >
               コア (0,0)
             </button>
             <button
               type="button"
-              onClick={() => {
-                setCenterX(0.5);
-                setCenterY(0.5);
-                setZoom(0.65);
-              }}
+              onClick={() => applyCamera(0.5, 0.5, 0.65)}
               className="abyss-panel px-2.5 py-1 rounded text-[11px] text-[#d6ceb9] hover:border-[#c89a4b] cursor-pointer"
             >
               広域表示
@@ -563,16 +712,9 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({ data, onClose }) =
           </div>
 
           <div className="font-mono-num text-[11px] text-[#e7dec9]">
-            {hoverInfo ? (
-              <span>
-                座標 ({hoverInfo.tx}, {hoverInfo.ty}) · コア距離 {hoverInfo.dist} ·{' '}
-                {hoverInfo.biomeName}
-              </span>
-            ) : (
-              <span>
-                探索済チャンク {data.exploredChunks.length} · ズーム {zoom.toFixed(2)}x
-              </span>
-            )}
+            <span ref={hoverTextRef} data-testid="worldmap-hover-readout">
+              探索済チャンク {mapMeta.chunkCount} · ズーム {displayZoom.toFixed(2)}x
+            </span>
           </div>
         </div>
       </div>

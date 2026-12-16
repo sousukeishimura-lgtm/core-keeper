@@ -93,6 +93,15 @@
     },
 
     {
+      "id": "t1_wood_wall_block",
+      "outputItemId": "wood_wall_block",
+      "outputCount": 2,
+      "station": "workbench",
+      "minTier": 1,
+      "category": "build",
+      "ingredients": [{ "itemId": "wood_plank", "count": 2 }]
+    },
+    {
       "id": "t1_furnace",
       "outputItemId": "furnace",
       "outputCount": 1,
@@ -364,6 +373,15 @@
       ]
     },
     {
+      "id": "t6_azure_pickaxe",
+      "outputItemId": "azure_pickaxe",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "tool",
+      "ingredients": [{ "itemId": "azure_ore", "count": 10 }]
+    },
+    {
       "id": "t6_workbench_stardust",
       "outputItemId": "workbench_stardust",
       "outputCount": 1,
@@ -374,6 +392,15 @@
         { "itemId": "azure_ore", "count": 8 },
         { "itemId": "stardust_ore", "count": 8 }
       ]
+    },
+    {
+      "id": "t7_stardust_pickaxe",
+      "outputItemId": "stardust_pickaxe",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "tool",
+      "ingredients": [{ "itemId": "stardust_ore", "count": 10 }]
     },
     {
       "id": "t7_workbench_solar",

@@ -3,6 +3,8 @@ import { solveDynamicLightMap } from '../simulation/LightingSolver';
 import { LightSource } from '../types/world';
 
 export const LIGHTMAP_SIZE = 44; // 44x44 tile dynamic shadow-cast window around camera
+const MOVE_THRESHOLD_SQ = 0.15 * 0.15;
+const FLICKER_INTERVAL_SEC = 0.16;
 
 export interface LightUniforms {
   uLightMap: { value: THREE.DataTexture };
@@ -16,6 +18,7 @@ export interface LightUniforms {
  * Bilinear GPU filtering smooths tile-level raymarched shadows without leaking across walls.
  */
 export class LightingSystem {
+  public readonly size: number;
   public readonly data: Uint8Array;
   public readonly texture: THREE.DataTexture;
   public readonly uniforms: LightUniforms;
@@ -25,14 +28,16 @@ export class LightingSystem {
   private lastCenterX = Number.NaN;
   private lastCenterY = Number.NaN;
   private lastSolveSec = -1;
+  private lastLightHash = Number.NaN;
   private dirty = true;
 
-  constructor() {
-    this.data = new Uint8Array(LIGHTMAP_SIZE * LIGHTMAP_SIZE * 4);
+  constructor(size = LIGHTMAP_SIZE) {
+    this.size = Math.max(16, Math.floor(size));
+    this.data = new Uint8Array(this.size * this.size * 4);
     this.texture = new THREE.DataTexture(
       this.data,
-      LIGHTMAP_SIZE,
-      LIGHTMAP_SIZE,
+      this.size,
+      this.size,
       THREE.RGBAFormat,
       THREE.UnsignedByteType,
     );
@@ -47,13 +52,52 @@ export class LightingSystem {
     this.uniforms = {
       uLightMap: { value: this.texture },
       uLightOrigin: { value: new THREE.Vector2(0, 0) },
-      uLightSize: { value: LIGHTMAP_SIZE },
+      uLightSize: { value: this.size },
       uTime: { value: 0 },
     };
   }
 
   public markDirty(): void {
     this.dirty = true;
+  }
+
+  private computeLightFingerprint(
+    centerX: number,
+    centerY: number,
+    ambient: [number, number, number],
+    lights: LightSource[],
+  ): { hash: number; hasNearbyFlicker: boolean } {
+    let h = 2166136261 | 0;
+    const mix = (v: number) => {
+      h = Math.imul(h ^ (v | 0), 16777619);
+    };
+    mix(Math.round(ambient[0] * 100));
+    mix(Math.round(ambient[1] * 100));
+    mix(Math.round(ambient[2] * 100));
+    mix(lights.length);
+
+    const halfWin = this.size * 0.5 + 2;
+    let hasNearbyFlicker = false;
+
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      mix(Math.round(l.x * 4));
+      mix(Math.round(l.y * 4));
+      mix(Math.round(l.intensity * 20));
+      // For non-flickering lights also track radius changes; flickering lights are paced by FLICKER_INTERVAL_SEC
+      if (l.flicker && l.flicker > 0) {
+        if (
+          Math.abs(l.x - centerX) <= halfWin + l.radius &&
+          Math.abs(l.y - centerY) <= halfWin + l.radius
+        ) {
+          hasNearbyFlicker = true;
+        }
+      } else {
+        mix(Math.round(l.radius * 4));
+      }
+    }
+
+    return { hash: h >>> 0, hasNearbyFlicker };
   }
 
   public update(
@@ -65,18 +109,31 @@ export class LightingSystem {
     elapsedSec: number,
   ): void {
     this.uniforms.uTime.value = elapsedSec;
-    const moved =
-      Number.isNaN(this.lastCenterX) ||
-      Math.hypot(centerX - this.lastCenterX, centerY - this.lastCenterY) >= 0.08;
-    const flickerDue = elapsedSec - this.lastSolveSec >= 0.04;
-    if (!this.dirty && !moved && !flickerDue) {
+
+    let moved = Number.isNaN(this.lastCenterX);
+    if (!moved) {
+      const dx = centerX - this.lastCenterX;
+      const dy = centerY - this.lastCenterY;
+      moved = dx * dx + dy * dy >= MOVE_THRESHOLD_SQ;
+    }
+
+    const { hash, hasNearbyFlicker } = this.computeLightFingerprint(
+      centerX,
+      centerY,
+      ambient,
+      lights,
+    );
+    const lightsChanged = hash !== this.lastLightHash;
+    const flickerDue = hasNearbyFlicker && elapsedSec - this.lastSolveSec >= FLICKER_INTERVAL_SEC;
+
+    if (!this.dirty && !moved && !lightsChanged && !flickerDue) {
       return;
     }
 
     const result = solveDynamicLightMap(
       centerX,
       centerY,
-      LIGHTMAP_SIZE,
+      this.size,
       ambient,
       lights,
       isOpaque,
@@ -87,6 +144,7 @@ export class LightingSystem {
     this.lastCenterX = centerX;
     this.lastCenterY = centerY;
     this.lastSolveSec = elapsedSec;
+    this.lastLightHash = hash;
     this.dirty = false;
     this.uniforms.uLightOrigin.value.set(result.originX, result.originY);
     this.texture.needsUpdate = true;

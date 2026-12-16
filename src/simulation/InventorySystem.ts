@@ -461,6 +461,30 @@ export function consumeItemAcrossSources(
   return remaining === 0;
 }
 
+export const ARC1_BOSS_CORE_IDS = ['core_slime', 'core_worm', 'core_mage'] as const;
+const ARC1_BOSS_CORE_SET = new Set<string>(ARC1_BOSS_CORE_IDS);
+
+export function isValidArc1BossCoreId(itemId: string): boolean {
+  return ARC1_BOSS_CORE_SET.has(itemId);
+}
+
+/**
+ * Checks whether `recipe` can legally be crafted at the currently open station kind & tier.
+ */
+export function isRecipeAllowedAtStation(
+  recipe: RecipeDef,
+  stationKind: 'hand' | 'workbench' | 'furnace' | 'reinforce',
+  stationTier: number,
+): boolean {
+  if (stationKind === 'furnace') {
+    return recipe.station === 'furnace';
+  }
+  if (stationKind === 'workbench') {
+    return recipe.station === 'hand' || (recipe.station === 'workbench' && recipe.minTier <= stationTier);
+  }
+  return recipe.station === 'hand';
+}
+
 /**
  * Returns recipes available at a given station. Higher-tier workbenches include all lower tiers.
  */
@@ -468,15 +492,7 @@ export function getAvailableRecipes(
   stationKind: 'hand' | 'workbench' | 'furnace' | 'reinforce',
   stationTier: number,
 ): RecipeDef[] {
-  if (stationKind === 'furnace') {
-    return ALL_RECIPES.filter((r) => r.station === 'furnace');
-  }
-  if (stationKind === 'workbench') {
-    return ALL_RECIPES.filter(
-      (r) => r.station === 'hand' || (r.station === 'workbench' && r.minTier <= stationTier),
-    );
-  }
-  return ALL_RECIPES.filter((r) => r.station === 'hand');
+  return ALL_RECIPES.filter((r) => isRecipeAllowedAtStation(r, stationKind, stationTier));
 }
 
 export function canCraftRecipe(
@@ -631,7 +647,8 @@ export function computePlayerStats(
   const skillBonuses = computeSkillBonuses(player.skills ?? createInitialSkillsState());
   const food = player.activeFoodBuff?.buffs;
 
-  // Aggregate active Toggleable Boss Souls (Arc 2-5)
+  // Aggregate active Toggleable Boss Souls (Arc 2-5), boosted by Summoning passive
+  const summonMult = 1 + skillBonuses.summonBonusPct;
   let soulArmorFlat = 0;
   let soulMaxHp = 0;
   let soulDamagePct = 0;
@@ -643,13 +660,13 @@ export function computePlayerStats(
     const boss = SOUL_BOSS_DEFS.get(soulId);
     const b = boss?.soulBuffs;
     if (!b) continue;
-    if (b.armorFlat) soulArmorFlat += b.armorFlat;
-    if (b.maxHpBonus) soulMaxHp += b.maxHpBonus;
-    if (b.damagePct) soulDamagePct += b.damagePct;
-    if (b.miningPct) soulMiningPct += b.miningPct;
-    if (b.moveSpeedPct) soulMoveSpeedPct += b.moveSpeedPct;
-    if (b.critPct) soulCritPct += b.critPct;
-    if (b.hpRegenPerSec) soulHpRegen += b.hpRegenPerSec;
+    if (b.armorFlat) soulArmorFlat += Math.round(b.armorFlat * summonMult);
+    if (b.maxHpBonus) soulMaxHp += Math.round(b.maxHpBonus * summonMult);
+    if (b.damagePct) soulDamagePct += b.damagePct * summonMult;
+    if (b.miningPct) soulMiningPct += b.miningPct * summonMult;
+    if (b.moveSpeedPct) soulMoveSpeedPct += b.moveSpeedPct * summonMult;
+    if (b.critPct) soulCritPct += b.critPct * summonMult;
+    if (b.hpRegenPerSec) soulHpRegen += b.hpRegenPerSec * summonMult;
   }
 
   let armor = skillBonuses.armorFlat + (food?.armorFlat ?? 0) + soulArmorFlat;

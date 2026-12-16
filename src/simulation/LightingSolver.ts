@@ -178,15 +178,22 @@ export function solveDynamicLightMap(
     const minGy = Math.max(0, Math.floor(light.y - r) - originY);
     const maxGy = Math.min(size - 1, Math.ceil(light.y + r) - originY);
 
+    const rSq = r * r;
+    const invR = 1 / r;
+
     for (let gy = minGy; gy <= maxGy; gy++) {
       const ty = originY + gy + 0.5;
+      const dy = ty - light.y;
+      const dySq = dy * dy;
       const rowOff = gy * size;
       for (let gx = minGx; gx <= maxGx; gx++) {
         const tx = originX + gx + 0.5;
-        const dist = Math.hypot(tx - light.x, ty - light.y);
-        if (dist >= r) continue;
+        const dx = tx - light.x;
+        const distSq = dx * dx + dySq;
+        if (distSq >= rSq) continue;
 
-        const norm = 1 - dist / r;
+        const dist = Math.sqrt(distSq);
+        const norm = 1 - dist * invR;
         const falloff = norm * norm * light.intensity;
         if (falloff <= 0.008) continue;
 

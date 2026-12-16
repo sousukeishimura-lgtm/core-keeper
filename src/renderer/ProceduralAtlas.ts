@@ -197,7 +197,7 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     }
   }
 
-  // 4. Pickaxe Tool Icons (64..69)
+  // 4. Pickaxe Tool Icons (64..69, 74..75)
   const pickaxes: [number, string, string][] = [
     [64, '#a67449', '#6e492a'], // Wood
     [65, '#e07a3c', '#9c481c'], // Copper
@@ -205,6 +205,8 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     [67, '#b0c4ce', '#64748b'], // Tin
     [68, '#ef4444', '#991b1b'], // Crimson
     [69, '#fde047', '#ca8a04'], // Solar
+    [74, '#38bdf8', '#0284c7'], // Azure
+    [75, '#c084fc', '#7e22ce'], // Stardust
   ];
   for (const [tileIdx, headHex, shadeHex] of pickaxes) {
     const [ox, oy] = tileOrigin(tileIdx);

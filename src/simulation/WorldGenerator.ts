@@ -95,8 +95,8 @@ export function voronoi2D(
 ): { f1: number; edgeDist: number; cellHash: number } {
   const xi = Math.floor(x);
   const yi = Math.floor(y);
-  let f1 = 999;
-  let f2 = 999;
+  let f1Sq = 999999;
+  let f2Sq = 999999;
   let nearestHash = 0;
 
   for (let dy = -1; dy <= 1; dy++) {
@@ -105,27 +105,55 @@ export function voronoi2D(
       const cy = yi + dy;
       const px = cx + hash2D(cx, cy, seed + 17);
       const py = cy + hash2D(cx, cy, seed + 53);
-      const dist = Math.hypot(x - px, y - py);
-      if (dist < f1) {
-        f2 = f1;
-        f1 = dist;
+      const ddx = x - px;
+      const ddy = y - py;
+      const distSq = ddx * ddx + ddy * ddy;
+      if (distSq < f1Sq) {
+        f2Sq = f1Sq;
+        f1Sq = distSq;
         nearestHash = hash2D(cx, cy, seed + 131);
-      } else if (dist < f2) {
-        f2 = dist;
+      } else if (distSq < f2Sq) {
+        f2Sq = distSq;
       }
     }
   }
+  const f1 = Math.sqrt(f1Sq);
+  const f2 = Math.sqrt(f2Sq);
   return { f1, edgeDist: f2 - f1, cellHash: nearestHash };
 }
+
+const BOUNDARY_LUT_SIZE = 720; // 0.5-degree angular resolution covering full [0, 2*PI)
+const TWO_PI = Math.PI * 2;
+const RAD_TO_LUT = BOUNDARY_LUT_SIZE / TWO_PI;
 
 interface SeedBiomeConstants {
   phase1: number;
   phase2: number;
   phase3: number;
   seedRotation: number;
+  boundaryWaveLut: Float32Array;
 }
 
 const seedConstantsCache = new Map<number, SeedBiomeConstants>();
+const BOUNDARY_KERNEL = [0.1, 0.2, 0.4, 0.2, 0.1] as const;
+
+function buildBoundaryWaveLut(phase1: number, phase2: number, phase3: number): Float32Array {
+  const lut = new Float32Array(BOUNDARY_LUT_SIZE);
+  for (let i = 0; i < BOUNDARY_LUT_SIZE; i++) {
+    const angle = (i / BOUNDARY_LUT_SIZE) * TWO_PI;
+    let sum = 0;
+    for (let k = -2; k <= 2; k++) {
+      const a = angle + k * 0.08;
+      const wave =
+        Math.sin(a * 3 + phase1) * 0.55 +
+        Math.sin(a * 7 + phase2) * 0.3 +
+        Math.cos(a * 11 + phase3) * 0.15;
+      sum += wave * BOUNDARY_KERNEL[k + 2];
+    }
+    lut[i] = sum * BOUNDARY_WAVE_AMPLITUDE;
+  }
+  return lut;
+}
 
 function getSeedConstants(seed: number): SeedBiomeConstants {
   let cached = seedConstantsCache.get(seed);
@@ -134,35 +162,33 @@ function getSeedConstants(seed: number): SeedBiomeConstants {
       const oldest = seedConstantsCache.keys().next().value;
       if (oldest !== undefined) seedConstantsCache.delete(oldest);
     }
+    const phase1 = hash2D(11, 23, seed) * TWO_PI;
+    const phase2 = hash2D(37, 41, seed) * TWO_PI;
+    const phase3 = hash2D(59, 73, seed) * TWO_PI;
     cached = {
-      phase1: hash2D(11, 23, seed) * Math.PI * 2,
-      phase2: hash2D(37, 41, seed) * Math.PI * 2,
-      phase3: hash2D(59, 73, seed) * Math.PI * 2,
+      phase1,
+      phase2,
+      phase3,
       seedRotation: hash2D(7, 13, seed) * 360,
+      boundaryWaveLut: buildBoundaryWaveLut(phase1, phase2, phase3),
     };
     seedConstantsCache.set(seed, cached);
   }
   return cached;
 }
 
-const BOUNDARY_KERNEL = [0.1, 0.2, 0.4, 0.2, 0.1] as const;
-
 /**
- * Deterministic angular convolution smoothing for organic biome boundaries.
+ * Deterministic angular convolution smoothing for organic biome boundaries
+ * via linearly interpolated 720-entry per-seed LUT (zero trig calls per tile).
  */
 function boundaryConvolutionOffset(angle: number, constants: SeedBiomeConstants, chaos: number): number {
-  const { phase1, phase2, phase3 } = constants;
-  // 5-tap angular kernel convolution over harmonic waves
-  let sum = 0;
-  for (let k = -2; k <= 2; k++) {
-    const a = angle + k * 0.08;
-    const wave =
-      Math.sin(a * 3 + phase1) * 0.55 +
-      Math.sin(a * 7 + phase2) * 0.3 +
-      Math.cos(a * 11 + phase3) * 0.15;
-    sum += wave * BOUNDARY_KERNEL[k + 2];
-  }
-  return sum * BOUNDARY_WAVE_AMPLITUDE * chaos;
+  const norm = angle < 0 ? angle + TWO_PI : angle >= TWO_PI ? angle - TWO_PI : angle;
+  const pos = norm * RAD_TO_LUT;
+  const idx0 = Math.floor(pos) % BOUNDARY_LUT_SIZE;
+  const idx1 = idx0 + 1 >= BOUNDARY_LUT_SIZE ? 0 : idx0 + 1;
+  const frac = pos - Math.floor(pos);
+  const lut = constants.boundaryWaveLut;
+  return (lut[idx0] + (lut[idx1] - lut[idx0]) * frac) * chaos;
 }
 
 /**

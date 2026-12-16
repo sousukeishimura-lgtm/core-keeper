@@ -8,6 +8,8 @@ export class AudioEngine {
   private ambientGain: GainNode | null = null;
   private droneOsc: OscillatorNode | null = null;
   private droneFilter: BiquadFilterNode | null = null;
+  private wallBreakNoiseBuffer: AudioBuffer | null = null;
+  private lastPlayTimes = new Map<string, number>();
   private muted = false;
   private tabHidden = false;
   private unlocked = false;
@@ -39,11 +41,34 @@ export class AudioEngine {
       this.masterGain.connect(this.ctx.destination);
 
       this.startSubterraneanDrone();
+      this.wallBreakNoiseBuffer = this.buildWallBreakNoiseBuffer(this.ctx);
       this.unlocked = true;
       this.applyGain();
     } catch {
       // Audio unavailable in headless or restricted context
     }
+  }
+
+  private buildWallBreakNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    const length = Math.max(1, Math.floor(ctx.sampleRate * 0.18));
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const ch = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) {
+      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (length * 0.35));
+    }
+    return buffer;
+  }
+
+  private canPlay(soundKey: string, cooldownMs = 35): boolean {
+    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return false;
+    if (this.ctx.state !== 'running') return false;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const prevMs = this.lastPlayTimes.get(soundKey);
+    if (prevMs !== undefined && nowMs - prevMs < cooldownMs) {
+      return false;
+    }
+    this.lastPlayTimes.set(soundKey, nowMs);
+    return true;
   }
 
   private startSubterraneanDrone(): void {
@@ -106,7 +131,7 @@ export class AudioEngine {
   }
 
   public playMineHit(pitch: number, resisted: boolean, relX = 0): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('mineHit', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
     const jitter = 0.94 + Math.random() * 0.12;
@@ -128,20 +153,16 @@ export class AudioEngine {
   }
 
   public playWallBreak(pitch: number, relX = 0): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('wallBreak', 40) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
 
-    // Filtered noise burst for crumbling rock/earth
-    const length = Math.floor(this.ctx.sampleRate * 0.18);
-    const buffer = this.ctx.createBuffer(1, length, this.ctx.sampleRate);
-    const ch = buffer.getChannelData(0);
-    for (let i = 0; i < length; i++) {
-      ch[i] = (Math.random() * 2 - 1) * Math.exp(-i / (length * 0.35));
+    if (!this.wallBreakNoiseBuffer) {
+      this.wallBreakNoiseBuffer = this.buildWallBreakNoiseBuffer(this.ctx);
     }
 
     const noise = this.ctx.createBufferSource();
-    noise.buffer = buffer;
+    noise.buffer = this.wallBreakNoiseBuffer;
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
@@ -160,7 +181,7 @@ export class AudioEngine {
   }
 
   public playPlaceBlock(isTorch = false, relX = 0): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('placeBlock', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
     const osc = this.ctx.createOscillator();
@@ -180,7 +201,7 @@ export class AudioEngine {
   }
 
   public playPickup(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('pickup', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -197,7 +218,7 @@ export class AudioEngine {
   }
 
   public playFootstep(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('footstep', 50) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -214,7 +235,7 @@ export class AudioEngine {
   }
 
   public playSwordSwing(relX = 0): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('swordSwing', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
     const osc = this.ctx.createOscillator();
@@ -232,7 +253,7 @@ export class AudioEngine {
   }
 
   public playEnemyHit(isCrit: boolean, relX = 0): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('enemyHit', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
     const osc = this.ctx.createOscillator();
@@ -250,7 +271,7 @@ export class AudioEngine {
   }
 
   public playShieldBlock(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('shieldBlock', 40) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -267,7 +288,7 @@ export class AudioEngine {
   }
 
   public playPlayerHurt(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('playerHurt', 45) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -284,7 +305,7 @@ export class AudioEngine {
   }
 
   public playBossRoar(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('bossRoar', 120) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -301,7 +322,7 @@ export class AudioEngine {
   }
 
   public playCraftChime(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('craftChime', 45) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const notes = [523.25, 659.25, 783.99];
     notes.forEach((freq, i) => {
@@ -321,7 +342,7 @@ export class AudioEngine {
   }
 
   public playCoreAwaken(): void {
-    if (!this.ctx || !this.masterGain || this.muted || this.tabHidden) return;
+    if (!this.canPlay('coreAwaken', 120) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const notes = [261.63, 392.0, 523.25, 783.99];
     notes.forEach((freq, i) => {
@@ -377,6 +398,8 @@ export class AudioEngine {
       }
       this.masterGain = null;
     }
+    this.wallBreakNoiseBuffer = null;
+    this.lastPlayTimes.clear();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

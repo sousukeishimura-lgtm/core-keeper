@@ -3,24 +3,38 @@ import { getLampLightFactor } from '../simulation/AutomationSystem';
 import { AutomationDevice, AutomationDeviceKind, OreBoulderEntity } from '../types/entity';
 import { Direction } from '../types/world';
 
+type PowerTier = 'off' | 'weak' | 'on';
+
 interface DeviceVisual {
   kind: AutomationDeviceKind;
   root: THREE.Group;
-  primaryMat?: THREE.MeshStandardMaterial;
+  primaryMeshes: THREE.Mesh[];
+  powerTier: PowerTier;
   accentMesh?: THREE.Object3D;
   doorLeft?: THREE.Mesh;
   doorRight?: THREE.Mesh;
-  chevrons?: THREE.Mesh[];
   armBoom?: THREE.Group;
   leverHandle?: THREE.Group;
-  wireArms?: [THREE.Object3D, THREE.Object3D, THREE.Object3D, THREE.Object3D];
 }
 
 interface BoulderVisual {
   root: THREE.Group;
   oreItemId: string;
-  oreMat: THREE.MeshStandardMaterial;
 }
+
+interface DynamicInstancedPool {
+  mesh: THREE.InstancedMesh;
+  capacity: number;
+  count: number;
+  geometry: THREE.BufferGeometry;
+  material: THREE.Material;
+}
+
+const _mat4 = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _scale = new THREE.Vector3(1, 1, 1);
+const _upAxis = new THREE.Vector3(0, 1, 0);
 
 function dirToYaw(dir: Direction): number {
   // Direction: 0=North(-Z), 1=East(+X), 2=South(+Z), 3=West(-X)
@@ -55,6 +69,7 @@ function oreHexForId(oreItemId: string): number {
 /**
  * Dynamic 3D renderer for Phase 4 electrical automation machines, power conduits,
  * logic circuits, logistics machinery, and giant ore boulders.
+ * Uses InstancedMesh batching for wires & conveyors and pooled materials by kind/power tier.
  */
 export class AutomationRenderer {
   public readonly root = new THREE.Group();
@@ -62,7 +77,11 @@ export class AutomationRenderer {
   private deviceVisuals = new Map<string, DeviceVisual>();
   private boulderVisuals = new Map<string, BoulderVisual>();
 
-  // Shared geometries & static materials (disposed cleanly on teardown)
+  // Pooled materials by device kind & power tier + boulder ore material pool
+  private deviceMatPool = new Map<string, THREE.MeshStandardMaterial>();
+  private boulderOreMatPool = new Map<string, THREE.MeshStandardMaterial>();
+
+  // Shared static materials (disposed cleanly on teardown)
   private steelDarkMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.55, metalness: 0.55 });
   private steelLightMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.35, metalness: 0.7 });
   private brassMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.3, metalness: 0.78 });
@@ -75,6 +94,29 @@ export class AutomationRenderer {
   });
   private rockMat = new THREE.MeshStandardMaterial({ color: 0x3b4252, roughness: 0.88, metalness: 0.1 });
   private woodMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.82 });
+
+  // Wire shared power-tier materials for InstancedMesh batching
+  private wireOffMat = new THREE.MeshStandardMaterial({
+    color: 0x92400e,
+    emissive: 0x06b6d4,
+    emissiveIntensity: 0,
+    roughness: 0.35,
+    metalness: 0.55,
+  });
+  private wireWeakMat = new THREE.MeshStandardMaterial({
+    color: 0x0ea5e9,
+    emissive: 0x06b6d4,
+    emissiveIntensity: 0.48,
+    roughness: 0.35,
+    metalness: 0.55,
+  });
+  private wireStrongMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x06b6d4,
+    emissiveIntensity: 1.05,
+    roughness: 0.3,
+    metalness: 0.55,
+  });
 
   // Shared geometries
   private wireCrossGeo = new THREE.BoxGeometry(0.86, 0.045, 0.12);
@@ -113,75 +155,219 @@ export class AutomationRenderer {
   private boulderRockGeo = new THREE.DodecahedronGeometry(0.46, 0);
   private boulderCrystalGeo = new THREE.OctahedronGeometry(0.19, 0);
 
+  // InstancedMesh pools for wires & conveyors (massively cuts draw calls in factories)
+  private wireHubBasePool: DynamicInstancedPool;
+  private wireHubCorePools: Record<PowerTier, DynamicInstancedPool>;
+  private wireSleeveXPool: DynamicInstancedPool;
+  private wireSleeveZPool: DynamicInstancedPool;
+  private wireArmXPools: Record<PowerTier, DynamicInstancedPool>;
+  private wireArmZPools: Record<PowerTier, DynamicInstancedPool>;
+  private conveyorBedPool: DynamicInstancedPool;
+  private conveyorRailPool: DynamicInstancedPool;
+  private conveyorCleatPool: DynamicInstancedPool;
+  private allPools: DynamicInstancedPool[] = [];
+
+  private activeDevKeys = new Set<string>();
+  private activeBoulderKeys = new Set<string>();
+  private seenBoulderOreIds = new Set<string>();
+
   constructor(scene: THREE.Scene) {
     scene.add(this.root);
+
+    this.wireHubBasePool = this.createInstancedPool(this.wireNodeGeo, this.steelDarkMat, 64);
+    this.wireHubCorePools = {
+      off: this.createInstancedPool(this.wireHubCoreGeo, this.wireOffMat, 64),
+      weak: this.createInstancedPool(this.wireHubCoreGeo, this.wireWeakMat, 32),
+      on: this.createInstancedPool(this.wireHubCoreGeo, this.wireStrongMat, 64),
+    };
+    this.wireSleeveXPool = this.createInstancedPool(this.wireSleeveGeoX, this.steelDarkMat, 128);
+    this.wireSleeveZPool = this.createInstancedPool(this.wireSleeveGeoZ, this.steelDarkMat, 128);
+    this.wireArmXPools = {
+      off: this.createInstancedPool(this.wireHalfGeoX, this.wireOffMat, 64),
+      weak: this.createInstancedPool(this.wireHalfGeoX, this.wireWeakMat, 32),
+      on: this.createInstancedPool(this.wireHalfGeoX, this.wireStrongMat, 64),
+    };
+    this.wireArmZPools = {
+      off: this.createInstancedPool(this.wireHalfGeoZ, this.wireOffMat, 64),
+      weak: this.createInstancedPool(this.wireHalfGeoZ, this.wireWeakMat, 32),
+      on: this.createInstancedPool(this.wireHalfGeoZ, this.wireStrongMat, 64),
+    };
+    this.conveyorBedPool = this.createInstancedPool(this.conveyorBedGeo, this.beltMat, 64);
+    this.conveyorRailPool = this.createInstancedPool(this.conveyorRailGeo, this.steelDarkMat, 128);
+    this.conveyorCleatPool = this.createInstancedPool(this.conveyorCleatGeo, this.chevronMat, 192);
   }
 
-  private buildDeviceVisual(dev: AutomationDevice): DeviceVisual {
-    const root = new THREE.Group();
-    root.position.set(dev.tx + 0.5, 0, dev.ty + 0.5);
-    let primaryMat: THREE.MeshStandardMaterial | undefined;
-    let accentMesh: THREE.Object3D | undefined;
-    let doorLeft: THREE.Mesh | undefined;
-    let doorRight: THREE.Mesh | undefined;
-    let chevrons: THREE.Mesh[] | undefined;
-    let armBoom: THREE.Group | undefined;
-    let leverHandle: THREE.Group | undefined;
-    let wireArms: [THREE.Object3D, THREE.Object3D, THREE.Object3D, THREE.Object3D] | undefined;
+  private createInstancedPool(
+    geometry: THREE.BufferGeometry,
+    material: THREE.Material,
+    initialCapacity: number,
+  ): DynamicInstancedPool {
+    const mesh = new THREE.InstancedMesh(geometry, material, initialCapacity);
+    mesh.count = 0;
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    this.root.add(mesh);
+    const pool: DynamicInstancedPool = {
+      mesh,
+      capacity: initialCapacity,
+      count: 0,
+      geometry,
+      material,
+    };
+    this.allPools.push(pool);
+    return pool;
+  }
 
-    if (dev.kind === 'wire') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0xb45309,
-        emissive: 0x06b6d4,
-        emissiveIntensity: 0,
-        roughness: 0.35,
-        metalness: 0.55,
-      });
-      const makeArm = (geoCore: THREE.BoxGeometry, geoSleeve: THREE.BoxGeometry, ox: number, oz: number) => {
-        const g = new THREE.Group();
-        const sleeve = new THREE.Mesh(geoSleeve, this.steelDarkMat);
-        sleeve.position.set(ox, 0.02, oz);
-        const core = new THREE.Mesh(geoCore, primaryMat!);
-        core.position.set(ox, 0.042, oz);
-        g.add(sleeve, core);
-        root.add(g);
-        return g;
-      };
-      // 0=North(-Z), 1=East(+X), 2=South(+Z), 3=West(-X)
-      const armN = makeArm(this.wireHalfGeoZ, this.wireSleeveGeoZ, 0, -0.25);
-      const armE = makeArm(this.wireHalfGeoX, this.wireSleeveGeoX, 0.25, 0);
-      const armS = makeArm(this.wireHalfGeoZ, this.wireSleeveGeoZ, 0, 0.25);
-      const armW = makeArm(this.wireHalfGeoX, this.wireSleeveGeoX, -0.25, 0);
-      wireArms = [armN, armE, armS, armW];
-      const hubBase = new THREE.Mesh(this.wireNodeGeo, this.steelDarkMat);
-      hubBase.position.y = 0.035;
-      const hubCore = new THREE.Mesh(this.wireHubCoreGeo, primaryMat);
-      hubCore.position.y = 0.048;
-      root.add(hubBase, hubCore);
-    } else if (dev.kind === 'generator') {
-      primaryMat = new THREE.MeshStandardMaterial({
+  private pushInstance(pool: DynamicInstancedPool, matrix: THREE.Matrix4): void {
+    if (pool.count >= pool.capacity) {
+      const nextCap = pool.capacity * 2;
+      const nextMesh = new THREE.InstancedMesh(pool.geometry, pool.material, nextCap);
+      nextMesh.frustumCulled = false;
+      nextMesh.instanceMatrix.array.set(pool.mesh.instanceMatrix.array);
+      this.root.remove(pool.mesh);
+      pool.mesh.dispose();
+      this.root.add(nextMesh);
+      pool.mesh = nextMesh;
+      pool.capacity = nextCap;
+    }
+    pool.mesh.setMatrixAt(pool.count, matrix);
+    pool.count++;
+  }
+
+  private flushPools(): void {
+    for (let i = 0; i < this.allPools.length; i++) {
+      const p = this.allPools[i];
+      p.mesh.count = p.count;
+      p.mesh.visible = p.count > 0;
+      if (p.count > 0) {
+        p.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
+
+  private getPooledDeviceMat(kind: AutomationDeviceKind, tier: PowerTier): THREE.MeshStandardMaterial {
+    const key = `${kind}:${tier}`;
+    let mat = this.deviceMatPool.get(key);
+    if (mat) return mat;
+
+    if (kind === 'generator') {
+      mat = new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         emissive: 0x0284c7,
         emissiveIntensity: 1.2,
         roughness: 0.2,
         metalness: 0.4,
       });
+    } else if (kind === 'lever') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0xf59e0b,
+        emissiveIntensity: tier === 'on' ? 1.3 : 0,
+        roughness: 0.35,
+      });
+    } else if (kind === 'pressure_plate') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x94a3b8,
+        emissive: 0xf59e0b,
+        emissiveIntensity: tier === 'on' ? 1.2 : 0,
+        roughness: 0.5,
+      });
+    } else if (kind === 'kinetic_dynamo') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xeab308,
+        emissive: 0xfacc15,
+        emissiveIntensity: tier === 'on' ? 1.8 : 0.15,
+        roughness: 0.25,
+        metalness: 0.6,
+      });
+    } else if (kind === 'logic_circuit' || kind === 'cross_circuit' || kind === 'delay_circuit') {
+      const hex =
+        kind === 'logic_circuit' ? 0xa855f7 : kind === 'cross_circuit' ? 0x06b6d4 : 0xf97316;
+      mat = new THREE.MeshStandardMaterial({
+        color: hex,
+        emissive: hex,
+        emissiveIntensity: tier === 'off' ? 0.12 : tier === 'weak' ? 0.75 : 1.45,
+        roughness: 0.3,
+      });
+    } else if (kind === 'electric_lamp') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0xfef08a,
+        emissive: 0xfde047,
+        emissiveIntensity: tier === 'off' ? 0 : tier === 'weak' ? 1.05 : 2.2,
+        roughness: 0.2,
+      });
+    } else if (kind === 'electric_door') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: tier === 'off' ? 0.12 : 1.4,
+      });
+    } else if (kind === 'drill') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: tier === 'off' ? 0 : 1.4,
+      });
+    } else if (kind === 'robot_arm') {
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x10b981,
+        emissive: 0x10b981,
+        emissiveIntensity: tier === 'off' ? 0.08 : tier === 'weak' ? 0.7 : 1.5,
+      });
+    } else {
+      // fish_trap or fallback
+      mat = new THREE.MeshStandardMaterial({
+        color: 0x0891b2,
+        emissive: 0x06b6d4,
+        emissiveIntensity: 0.2,
+        roughness: 0.5,
+      });
+    }
+
+    this.deviceMatPool.set(key, mat);
+    return mat;
+  }
+
+  private getPooledBoulderMat(oreItemId: string): THREE.MeshStandardMaterial {
+    let mat = this.boulderOreMatPool.get(oreItemId);
+    if (!mat) {
+      const oreColor = oreHexForId(oreItemId);
+      mat = new THREE.MeshStandardMaterial({
+        color: oreColor,
+        emissive: oreColor,
+        emissiveIntensity: 0.42,
+        roughness: 0.24,
+        metalness: 0.65,
+      });
+      this.boulderOreMatPool.set(oreItemId, mat);
+    }
+    return mat;
+  }
+
+  private buildDeviceVisual(dev: AutomationDevice): DeviceVisual {
+    const root = new THREE.Group();
+    root.position.set(dev.tx + 0.5, 0, dev.ty + 0.5);
+    const primaryMeshes: THREE.Mesh[] = [];
+    const initialTier: PowerTier = 'off';
+    const primaryMat = this.getPooledDeviceMat(dev.kind, initialTier);
+    let accentMesh: THREE.Object3D | undefined;
+    let doorLeft: THREE.Mesh | undefined;
+    let doorRight: THREE.Mesh | undefined;
+    let armBoom: THREE.Group | undefined;
+    let leverHandle: THREE.Group | undefined;
+
+    if (dev.kind === 'generator') {
       const base = new THREE.Mesh(this.genBaseGeo, this.steelDarkMat);
       base.position.y = 0.18;
       const rotor = new THREE.Mesh(this.genRotorGeo, primaryMat);
       rotor.position.y = 0.54;
+      primaryMeshes.push(rotor);
       const cap = new THREE.Mesh(this.genCapGeo, this.brassMat);
       cap.rotation.x = Math.PI / 2;
       cap.position.y = 0.48;
       root.add(base, rotor, cap);
       accentMesh = rotor;
     } else if (dev.kind === 'lever') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0xf59e0b,
-        emissive: 0xf59e0b,
-        emissiveIntensity: 0,
-        roughness: 0.35,
-      });
       const base = new THREE.Mesh(this.pcbBaseGeo, this.steelDarkMat);
       base.position.y = 0.06;
       leverHandle = new THREE.Group();
@@ -190,31 +376,21 @@ export class AutomationRenderer {
       stick.position.y = 0.22;
       const knob = new THREE.Mesh(this.leverKnobGeo, primaryMat);
       knob.position.y = 0.46;
+      primaryMeshes.push(knob);
       leverHandle.add(stick, knob);
       root.add(base, leverHandle);
     } else if (dev.kind === 'pressure_plate') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0x94a3b8,
-        emissive: 0xf59e0b,
-        emissiveIntensity: 0,
-        roughness: 0.5,
-      });
       const plate = new THREE.Mesh(this.pcbBaseGeo, primaryMat);
       plate.position.y = 0.06;
+      primaryMeshes.push(plate);
       root.add(plate);
       accentMesh = plate;
     } else if (dev.kind === 'kinetic_dynamo') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0xeab308,
-        emissive: 0xfacc15,
-        emissiveIntensity: 0.15,
-        roughness: 0.25,
-        metalness: 0.6,
-      });
       const base = new THREE.Mesh(this.genBaseGeo, this.steelDarkMat);
       base.position.y = 0.18;
       const wheel = new THREE.Mesh(this.genRotorGeo, primaryMat);
       wheel.position.y = 0.48;
+      primaryMeshes.push(wheel);
       root.add(base, wheel);
       accentMesh = wheel;
     } else if (
@@ -222,55 +398,36 @@ export class AutomationRenderer {
       dev.kind === 'cross_circuit' ||
       dev.kind === 'delay_circuit'
     ) {
-      const hex =
-        dev.kind === 'logic_circuit'
-          ? 0xa855f7
-          : dev.kind === 'cross_circuit'
-            ? 0x06b6d4
-            : 0xf97316;
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: hex,
-        emissive: hex,
-        emissiveIntensity: 0.15,
-        roughness: 0.3,
-      });
       const base = new THREE.Mesh(this.pcbBaseGeo, this.steelDarkMat);
       base.position.y = 0.06;
       const core = new THREE.Mesh(this.pcbCoreGeo, primaryMat);
       core.position.y = 0.14;
+      primaryMeshes.push(core);
       root.add(base, core);
       if (dev.kind !== 'cross_circuit') {
         const arrow = new THREE.Mesh(this.arrowTipGeo, primaryMat);
         arrow.rotation.x = Math.PI / 2;
         arrow.position.set(0, 0.14, 0.28);
+        primaryMeshes.push(arrow);
         root.add(arrow);
       } else {
         const barX = new THREE.Mesh(this.wireCrossGeo, this.brassMat);
         barX.position.y = 0.13;
         const barZ = new THREE.Mesh(this.wireCrossGeoZ, primaryMat);
         barZ.position.y = 0.15;
+        primaryMeshes.push(barZ);
         root.add(barX, barZ);
       }
       accentMesh = core;
     } else if (dev.kind === 'electric_lamp') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0xfef08a,
-        emissive: 0xfde047,
-        emissiveIntensity: 0,
-        roughness: 0.2,
-      });
       const base = new THREE.Mesh(this.lampBaseGeo, this.brassMat);
       base.position.y = 0.08;
       const bulb = new THREE.Mesh(this.lampBulbGeo, primaryMat);
       bulb.position.y = 0.34;
+      primaryMeshes.push(bulb);
       root.add(base, bulb);
       accentMesh = bulb;
     } else if (dev.kind === 'electric_door') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0x38bdf8,
-        emissive: 0x0ea5e9,
-        emissiveIntensity: 0.1,
-      });
       const frameL = new THREE.Mesh(this.doorFrameGeo, this.steelDarkMat);
       frameL.position.set(-0.44, 0.48, 0);
       const frameR = new THREE.Mesh(this.doorFrameGeo, this.steelDarkMat);
@@ -281,43 +438,20 @@ export class AutomationRenderer {
       doorRight.position.set(0.21, 0.45, 0);
       const strip = new THREE.Mesh(this.doorStripGeo, primaryMat);
       strip.position.y = 0.96;
+      primaryMeshes.push(strip);
       root.add(frameL, frameR, doorLeft, doorRight, strip);
-    } else if (dev.kind === 'conveyor') {
-      const bed = new THREE.Mesh(this.conveyorBedGeo, this.beltMat);
-      bed.position.y = 0.04;
-      const railL = new THREE.Mesh(this.conveyorRailGeo, this.steelDarkMat);
-      railL.position.set(-0.44, 0.07, 0);
-      const railR = new THREE.Mesh(this.conveyorRailGeo, this.steelDarkMat);
-      railR.position.set(0.44, 0.07, 0);
-      root.add(bed, railL, railR);
-      chevrons = [];
-      for (let i = 0; i < 3; i++) {
-        const c = new THREE.Mesh(this.conveyorCleatGeo, this.chevronMat);
-        c.position.set(0, 0.095, -0.32 + i * 0.32);
-        root.add(c);
-        chevrons.push(c);
-      }
     } else if (dev.kind === 'drill') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0x38bdf8,
-        emissive: 0x0ea5e9,
-        emissiveIntensity: 0,
-      });
       const body = new THREE.Mesh(this.drillBodyGeo, this.brassMat);
       body.position.set(0, 0.28, -0.1);
       const indicator = new THREE.Mesh(this.drillIndicatorGeo, primaryMat);
       indicator.position.set(0, 0.55, -0.1);
+      primaryMeshes.push(indicator);
       const bit = new THREE.Mesh(this.drillBitGeo, this.steelLightMat);
       bit.rotation.x = Math.PI / 2;
       bit.position.set(0, 0.28, 0.38);
       root.add(body, indicator, bit);
       accentMesh = bit;
     } else if (dev.kind === 'robot_arm') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0x10b981,
-        emissive: 0x10b981,
-        emissiveIntensity: 0.1,
-      });
       const base = new THREE.Mesh(this.armBaseGeo, this.steelDarkMat);
       base.position.y = 0.11;
       const post = new THREE.Mesh(this.armPostGeo, this.brassMat);
@@ -328,19 +462,15 @@ export class AutomationRenderer {
       bar.position.z = 0.26;
       const grip = new THREE.Mesh(this.armGripGeo, primaryMat);
       grip.position.z = 0.62;
+      primaryMeshes.push(grip);
       armBoom.add(bar, grip);
       root.add(base, post, armBoom);
     } else if (dev.kind === 'fish_trap') {
-      primaryMat = new THREE.MeshStandardMaterial({
-        color: 0x0891b2,
-        emissive: 0x06b6d4,
-        emissiveIntensity: 0.2,
-        roughness: 0.5,
-      });
       const cage = new THREE.Mesh(this.trapCageGeo, this.woodMat);
       cage.position.y = 0.18;
       const buoy = new THREE.Mesh(this.trapBuoyGeo, primaryMat);
       buoy.position.y = 0.42;
+      primaryMeshes.push(buoy);
       root.add(cage, buoy);
       accentMesh = buoy;
     }
@@ -349,31 +479,31 @@ export class AutomationRenderer {
     return {
       kind: dev.kind,
       root,
-      primaryMat,
+      primaryMeshes,
+      powerTier: initialTier,
       accentMesh,
       doorLeft,
       doorRight,
-      chevrons,
       armBoom,
       leverHandle,
-      wireArms,
     };
+  }
+
+  private setVisualTier(vis: DeviceVisual, nextTier: PowerTier): void {
+    if (vis.powerTier === nextTier) return;
+    vis.powerTier = nextTier;
+    const mat = this.getPooledDeviceMat(vis.kind, nextTier);
+    for (let i = 0; i < vis.primaryMeshes.length; i++) {
+      vis.primaryMeshes[i].material = mat;
+    }
   }
 
   private buildBoulderVisual(boulder: OreBoulderEntity): BoulderVisual {
     const root = new THREE.Group();
     root.position.set(boulder.tx + 0.5, 0, boulder.ty + 0.5);
 
-    const oreColor = oreHexForId(boulder.oreItemId);
-    const oreMat = new THREE.MeshStandardMaterial({
-      color: oreColor,
-      emissive: oreColor,
-      emissiveIntensity: 0.42,
-      roughness: 0.24,
-      metalness: 0.65,
-    });
+    const oreMat = this.getPooledBoulderMat(boulder.oreItemId);
 
-    // Multi-rock cluster + glowing ore crystal spires
     const mainRock = new THREE.Mesh(this.boulderRockGeo, this.rockMat);
     mainRock.position.set(0, 0.36, 0);
     mainRock.scale.set(1.05, 0.85, 1.05);
@@ -400,7 +530,7 @@ export class AutomationRenderer {
     }
 
     this.root.add(root);
-    return { root, oreItemId: boulder.oreItemId, oreMat };
+    return { root, oreItemId: boulder.oreItemId };
   }
 
   public sync(
@@ -409,13 +539,112 @@ export class AutomationRenderer {
     elapsedSec: number,
     dt: number,
   ): void {
-    // 1. Sync automation devices
-    const activeDevKeys = new Set<string>();
+    // Reset instanced pool counters
+    for (let i = 0; i < this.allPools.length; i++) {
+      this.allPools[i].count = 0;
+    }
+
+    // Pulse shared generator material once per frame
+    const genMat = this.deviceMatPool.get('generator:on') ?? this.deviceMatPool.get('generator:off');
+    if (genMat) {
+      genMat.emissiveIntensity = 1.1 + Math.sin(elapsedSec * 6) * 0.25;
+    }
+
+    const cleatOffset = (elapsedSec * 2.0) % 1;
+    this.activeDevKeys.clear();
+
+    // 1. Sync automation devices (wires & conveyors batched into InstancedMesh pools)
     for (const dev of devices.values()) {
-      activeDevKeys.add(dev.key);
+      const wx = dev.tx + 0.5;
+      const wz = dev.ty + 0.5;
+      const powered = dev.power > 0;
+      const powerFactor = getLampLightFactor(dev.power);
+
+      if (dev.kind === 'wire') {
+        const tier: PowerTier = !powered ? 'off' : powerFactor >= 0.65 ? 'on' : 'weak';
+        _quat.identity();
+        _pos.set(wx, 0.035, wz);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.wireHubBasePool, _mat4);
+
+        _pos.set(wx, 0.048, wz);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.wireHubCorePools[tier], _mat4);
+
+        // North (-Z)
+        if (devices.has(`${dev.tx},${dev.ty - 1}`)) {
+          _pos.set(wx, 0.02, wz - 0.25);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireSleeveZPool, _mat4);
+          _pos.set(wx, 0.042, wz - 0.25);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireArmZPools[tier], _mat4);
+        }
+        // East (+X)
+        if (devices.has(`${dev.tx + 1},${dev.ty}`)) {
+          _pos.set(wx + 0.25, 0.02, wz);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireSleeveXPool, _mat4);
+          _pos.set(wx + 0.25, 0.042, wz);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireArmXPools[tier], _mat4);
+        }
+        // South (+Z)
+        if (devices.has(`${dev.tx},${dev.ty + 1}`)) {
+          _pos.set(wx, 0.02, wz + 0.25);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireSleeveZPool, _mat4);
+          _pos.set(wx, 0.042, wz + 0.25);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireArmZPools[tier], _mat4);
+        }
+        // West (-X)
+        if (devices.has(`${dev.tx - 1},${dev.ty}`)) {
+          _pos.set(wx - 0.25, 0.02, wz);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireSleeveXPool, _mat4);
+          _pos.set(wx - 0.25, 0.042, wz);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.wireArmXPools[tier], _mat4);
+        }
+        continue;
+      }
+
+      if (dev.kind === 'conveyor') {
+        const yaw = dirToYaw(dev.dir);
+        _quat.setFromAxisAngle(_upAxis, yaw);
+        const cosY = Math.cos(yaw);
+        const sinY = Math.sin(yaw);
+
+        // Bed
+        _pos.set(wx, 0.04, wz);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.conveyorBedPool, _mat4);
+
+        // Left & right rails (local x = +-0.44)
+        _pos.set(wx - 0.44 * cosY, 0.07, wz + 0.44 * sinY);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.conveyorRailPool, _mat4);
+
+        _pos.set(wx + 0.44 * cosY, 0.07, wz - 0.44 * sinY);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.conveyorRailPool, _mat4);
+
+        // 3 animated cleats along local +Z
+        for (let i = 0; i < 3; i++) {
+          const lz = -0.45 + (((i / 3 + cleatOffset) % 1) * 0.9);
+          _pos.set(wx + lz * sinY, 0.095, wz + lz * cosY);
+          _mat4.compose(_pos, _quat, _scale);
+          this.pushInstance(this.conveyorCleatPool, _mat4);
+        }
+        continue;
+      }
+
+      // Non-instanced machinery with pooled materials
+      this.activeDevKeys.add(dev.key);
       let vis = this.deviceVisuals.get(dev.key);
       if (vis && vis.kind !== dev.kind) {
-        this.disposeDeviceVisual(vis);
+        this.root.remove(vis.root);
         vis = undefined;
       }
       if (!vis) {
@@ -423,97 +652,82 @@ export class AutomationRenderer {
         this.deviceVisuals.set(dev.key, vis);
       }
 
-      vis.root.position.set(dev.tx + 0.5, 0, dev.ty + 0.5);
+      vis.root.position.set(wx, 0, wz);
       if (
         dev.kind === 'logic_circuit' ||
         dev.kind === 'delay_circuit' ||
-        dev.kind === 'conveyor' ||
         dev.kind === 'drill' ||
         dev.kind === 'robot_arm'
       ) {
         vis.root.rotation.y = dirToYaw(dev.dir);
       }
 
-      // Dynamic state & animation per machine
-      const powered = dev.power > 0;
-      const powerFactor = getLampLightFactor(dev.power);
-
-      if (dev.kind === 'wire' && vis.primaryMat) {
-        vis.primaryMat.emissiveIntensity = powered ? 0.25 + powerFactor * 0.85 : 0;
-        vis.primaryMat.color.setHex(powered ? 0x0ea5e9 : 0x92400e);
-        if (vis.wireArms) {
-          vis.wireArms[0].visible = devices.has(`${dev.tx},${dev.ty - 1}`);
-          vis.wireArms[1].visible = devices.has(`${dev.tx + 1},${dev.ty}`);
-          vis.wireArms[2].visible = devices.has(`${dev.tx},${dev.ty + 1}`);
-          vis.wireArms[3].visible = devices.has(`${dev.tx - 1},${dev.ty}`);
-        }
-      } else if (dev.kind === 'generator' && vis.accentMesh && vis.primaryMat) {
+      if (dev.kind === 'generator' && vis.accentMesh) {
         vis.accentMesh.rotation.y = elapsedSec * 3.8;
-        vis.primaryMat.emissiveIntensity = 1.1 + Math.sin(elapsedSec * 6) * 0.25;
-      } else if (dev.kind === 'lever' && vis.leverHandle && vis.primaryMat) {
+        this.setVisualTier(vis, 'on');
+      } else if (dev.kind === 'lever' && vis.leverHandle) {
         const targetRot = dev.leverOn ? 0.55 : -0.55;
         vis.leverHandle.rotation.z += (targetRot - vis.leverHandle.rotation.z) * Math.min(1, dt * 14);
-        vis.primaryMat.emissiveIntensity = dev.leverOn ? 1.3 : 0;
-      } else if (dev.kind === 'pressure_plate' && vis.accentMesh && vis.primaryMat) {
+        this.setVisualTier(vis, dev.leverOn ? 'on' : 'off');
+      } else if (dev.kind === 'pressure_plate' && vis.accentMesh) {
         vis.accentMesh.position.y = dev.platePressed ? 0.025 : 0.06;
-        vis.primaryMat.emissiveIntensity = dev.platePressed ? 1.2 : 0;
-      } else if (dev.kind === 'kinetic_dynamo' && vis.accentMesh && vis.primaryMat) {
+        this.setVisualTier(vis, dev.platePressed ? 'on' : 'off');
+      } else if (dev.kind === 'kinetic_dynamo' && vis.accentMesh) {
         const active = (dev.pulseTimer ?? 0) > 0;
         vis.accentMesh.rotation.y += dt * (active ? 14 : 0.6);
-        vis.primaryMat.emissiveIntensity = active ? 1.8 : 0.15;
+        this.setVisualTier(vis, active ? 'on' : 'off');
       } else if (
-        (dev.kind === 'logic_circuit' || dev.kind === 'cross_circuit' || dev.kind === 'delay_circuit') &&
-        vis.primaryMat
+        dev.kind === 'logic_circuit' ||
+        dev.kind === 'cross_circuit' ||
+        dev.kind === 'delay_circuit'
       ) {
-        vis.primaryMat.emissiveIntensity = powered ? 1.45 : 0.12;
-      } else if (dev.kind === 'electric_lamp' && vis.primaryMat) {
-        vis.primaryMat.emissiveIntensity = powerFactor * 2.2;
-      } else if (dev.kind === 'electric_door' && vis.doorLeft && vis.doorRight && vis.primaryMat) {
+        this.setVisualTier(vis, powered ? 'on' : 'off');
+      } else if (dev.kind === 'electric_lamp') {
+        const tier: PowerTier = !powered ? 'off' : powerFactor >= 0.6 ? 'on' : 'weak';
+        this.setVisualTier(vis, tier);
+      } else if (dev.kind === 'electric_door' && vis.doorLeft && vis.doorRight) {
         const targetX = powered ? 0.39 : 0.21;
         const targetScale = powered ? 0.14 : 1.0;
-        vis.doorLeft.position.x += (-targetX - vis.doorLeft.position.x) * Math.min(1, dt * 12);
-        vis.doorRight.position.x += (targetX - vis.doorRight.position.x) * Math.min(1, dt * 12);
-        vis.doorLeft.scale.x += (targetScale - vis.doorLeft.scale.x) * Math.min(1, dt * 12);
-        vis.doorRight.scale.x += (targetScale - vis.doorRight.scale.x) * Math.min(1, dt * 12);
-        vis.primaryMat.emissiveIntensity = powered ? 1.4 : 0.12;
-      } else if (dev.kind === 'conveyor' && vis.chevrons) {
-        const offset = (elapsedSec * 2.0) % 1;
-        for (let i = 0; i < vis.chevrons.length; i++) {
-          const z = -0.45 + (((i / vis.chevrons.length + offset) % 1) * 0.9);
-          vis.chevrons[i].position.z = z;
-        }
-      } else if (dev.kind === 'drill' && vis.accentMesh && vis.primaryMat) {
+        const step = Math.min(1, dt * 12);
+        vis.doorLeft.position.x += (-targetX - vis.doorLeft.position.x) * step;
+        vis.doorRight.position.x += (targetX - vis.doorRight.position.x) * step;
+        vis.doorLeft.scale.x += (targetScale - vis.doorLeft.scale.x) * step;
+        vis.doorRight.scale.x += (targetScale - vis.doorRight.scale.x) * step;
+        this.setVisualTier(vis, powered ? 'on' : 'off');
+      } else if (dev.kind === 'drill' && vis.accentMesh) {
         if (powered) {
           vis.accentMesh.rotation.z = elapsedSec * 18;
         }
-        vis.primaryMat.emissiveIntensity = powered ? 1.4 : 0;
-      } else if (dev.kind === 'robot_arm' && vis.armBoom && vis.primaryMat) {
+        this.setVisualTier(vis, powered ? 'on' : 'off');
+      } else if (dev.kind === 'robot_arm' && vis.armBoom) {
         const swing = dev.swingAnim ?? 0;
-        // Rest facing rear pickup (-Z = PI), sweep smoothly to front drop-off (+Z = 0) and back
         const t = 1 - Math.max(0, Math.min(1, swing));
         vis.armBoom.rotation.y =
           swing > 0 ? Math.PI * (0.5 + 0.5 * Math.cos(t * Math.PI * 2)) : Math.PI;
-        vis.primaryMat.emissiveIntensity = powered ? (swing > 0 ? 1.5 : 0.7) : 0.08;
+        this.setVisualTier(vis, !powered ? 'off' : swing > 0 ? 'on' : 'weak');
       } else if (dev.kind === 'fish_trap' && vis.accentMesh) {
         vis.accentMesh.position.y = 0.42 + Math.sin(elapsedSec * 3.2 + dev.tx) * 0.04;
       }
     }
 
+    this.flushPools();
+
     for (const [key, vis] of this.deviceVisuals.entries()) {
-      if (!activeDevKeys.has(key)) {
-        this.disposeDeviceVisual(vis);
+      if (!this.activeDevKeys.has(key)) {
+        this.root.remove(vis.root);
         this.deviceVisuals.delete(key);
       }
     }
 
-    // 2. Sync giant ore boulders
-    const activeBoulderKeys = new Set<string>();
+    // 2. Sync giant ore boulders (shared ore material pool per oreItemId)
+    this.activeBoulderKeys.clear();
+    this.seenBoulderOreIds.clear();
     for (const b of boulders.values()) {
-      activeBoulderKeys.add(b.key);
+      this.activeBoulderKeys.add(b.key);
+      this.seenBoulderOreIds.add(b.oreItemId);
       let vis = this.boulderVisuals.get(b.key);
       if (vis && vis.oreItemId !== b.oreItemId) {
         this.root.remove(vis.root);
-        vis.oreMat.dispose();
         this.boulderVisuals.delete(b.key);
         vis = undefined;
       }
@@ -523,33 +737,48 @@ export class AutomationRenderer {
       }
       const ratio = Math.max(0.45, 0.55 + 0.45 * (b.remaining / Math.max(1, b.maxReserve)));
       vis.root.scale.setScalar(ratio);
-      vis.oreMat.emissiveIntensity = 0.35 + Math.sin(elapsedSec * 3.1 + b.tx) * 0.14;
+    }
+
+    for (const oreId of this.seenBoulderOreIds) {
+      const mat = this.boulderOreMatPool.get(oreId);
+      if (mat) {
+        mat.emissiveIntensity = 0.35 + Math.sin(elapsedSec * 3.1) * 0.14;
+      }
     }
 
     for (const [key, vis] of this.boulderVisuals.entries()) {
-      if (!activeBoulderKeys.has(key)) {
+      if (!this.activeBoulderKeys.has(key)) {
         this.root.remove(vis.root);
-        vis.oreMat.dispose();
         this.boulderVisuals.delete(key);
       }
     }
   }
 
-  private disposeDeviceVisual(vis: DeviceVisual): void {
-    this.root.remove(vis.root);
-    vis.primaryMat?.dispose();
-  }
-
   public dispose(): void {
     for (const vis of this.deviceVisuals.values()) {
-      this.disposeDeviceVisual(vis);
+      this.root.remove(vis.root);
     }
     this.deviceVisuals.clear();
     for (const vis of this.boulderVisuals.values()) {
       this.root.remove(vis.root);
-      vis.oreMat.dispose();
     }
     this.boulderVisuals.clear();
+
+    for (const pool of this.allPools) {
+      this.root.remove(pool.mesh);
+      pool.mesh.dispose();
+    }
+    this.allPools = [];
+
+    for (const mat of this.deviceMatPool.values()) {
+      mat.dispose();
+    }
+    this.deviceMatPool.clear();
+
+    for (const mat of this.boulderOreMatPool.values()) {
+      mat.dispose();
+    }
+    this.boulderOreMatPool.clear();
 
     this.steelDarkMat.dispose();
     this.steelLightMat.dispose();
@@ -558,6 +787,9 @@ export class AutomationRenderer {
     this.chevronMat.dispose();
     this.rockMat.dispose();
     this.woodMat.dispose();
+    this.wireOffMat.dispose();
+    this.wireWeakMat.dispose();
+    this.wireStrongMat.dispose();
 
     this.wireCrossGeo.dispose();
     this.wireCrossGeoZ.dispose();
