@@ -1,0 +1,19 @@
+{
+  "name": "Abyssal Core — アビサル・コア",
+  "short_name": "Abyssal Core",
+  "description": "Core Keeper型 2.5D地下探索・採掘・建築・自動化サンドボックスWebゲーム",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0d11",
+  "theme_color": "#0b0d11",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

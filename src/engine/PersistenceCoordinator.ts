@@ -1,0 +1,264 @@
+import { parseImportedSaveFile, serializeSaveBundleToGzip } from '../storage/ExportImport';
+import { LocalSettings, SaveManager } from '../storage/SaveManager';
+import { SavedWorldMeta } from '../types/save';
+import { ChunkData, chunkKey } from '../types/world';
+import { WorkerRequest, WorkerResponse } from '../workers/workerProtocol';
+
+export const EXPLORED_BIT_MASK = 1 << 28;
+
+export interface SaveManagerLike {
+  requestPersistentStorage: () => Promise<{ persisted: boolean; usedKb: number }>;
+  getStorageUsageKb: () => Promise<number>;
+  loadSettings: () => LocalSettings;
+  saveSettings: (settings: LocalSettings) => void;
+  saveWorldMeta: (meta: SavedWorldMeta) => Promise<boolean>;
+  loadWorldMeta: (worldId?: string) => Promise<SavedWorldMeta | null>;
+  saveChunkFallback: (worldId: string, cx: number, cy: number, cells: Uint32Array) => Promise<boolean>;
+  loadChunkFallback: (worldId: string, cx: number, cy: number) => Promise<Uint32Array | null>;
+  listAllFallbackChunks: (
+    worldId: string,
+  ) => Promise<{ cx: number; cy: number; buffer: ArrayBuffer }[]>;
+  clearWorld: (worldId?: string) => Promise<void>;
+}
+
+export interface WorkerPersistenceBridge {
+  isOpfsWorkerReady: () => boolean;
+  hasWorker: () => boolean;
+  nextRequestId: () => number;
+  postWorker: (req: WorkerRequest, transfer?: Transferable[]) => void;
+  sendWorkerRequest: (
+    req: WorkerRequest & { requestId: number },
+    transfer?: Transferable[],
+    timeoutMs?: number,
+  ) => Promise<WorkerResponse | null>;
+}
+
+export interface SaveSnapshotResult {
+  metaSaved: boolean;
+  chunkSaveFailures: number;
+  storageUsedKb: number;
+}
+
+/**
+ * Coordinates world metadata & chunk persistence across SaveManager (IndexedDB)
+ * and the world Web Worker (OPFS), including gzip export/import merging and
+ * in-flight deduplication for asynchronous chunk fallback loads.
+ */
+export class PersistenceCoordinator {
+  private readonly saveManager: SaveManagerLike;
+  private readonly inFlightChunkFallbacks = new Map<string, Promise<Uint32Array | null>>();
+
+  constructor(saveManager: SaveManagerLike = new SaveManager()) {
+    this.saveManager = saveManager;
+  }
+
+  public requestPersistentStorage(): Promise<{ persisted: boolean; usedKb: number }> {
+    return this.saveManager.requestPersistentStorage();
+  }
+
+  public getStorageUsageKb(): Promise<number> {
+    return this.saveManager.getStorageUsageKb();
+  }
+
+  public loadSettings(): LocalSettings {
+    return this.saveManager.loadSettings();
+  }
+
+  public saveSettings(settings: LocalSettings): void {
+    this.saveManager.saveSettings(settings);
+  }
+
+  public loadWorldMeta(worldId: string): Promise<SavedWorldMeta | null> {
+    return this.saveManager.loadWorldMeta(worldId);
+  }
+
+  public saveWorldMeta(meta: SavedWorldMeta): Promise<boolean> {
+    return this.saveManager.saveWorldMeta(meta);
+  }
+
+  public clearWorld(worldId: string): Promise<void> {
+    return this.saveManager.clearWorld(worldId);
+  }
+
+  /**
+   * Deduplicates concurrent IndexedDB fallback loads for the same chunk coordinate
+   * and guarantees in-flight entry cleanup in `finally`.
+   */
+  public loadChunkFallback(worldId: string, cx: number, cy: number): Promise<Uint32Array | null> {
+    const key = `${worldId}:${cx},${cy}`;
+    const existing = this.inFlightChunkFallbacks.get(key);
+    if (existing) {
+      return existing;
+    }
+    const promise = this.saveManager.loadChunkFallback(worldId, cx, cy).finally(() => {
+      this.inFlightChunkFallbacks.delete(key);
+    });
+    this.inFlightChunkFallbacks.set(key, promise);
+    return promise;
+  }
+
+  public getInFlightFallbackCount(): number {
+    return this.inFlightChunkFallbacks.size;
+  }
+
+  /**
+   * Safely merges asynchronously restored chunk cells into an active in-memory chunk:
+   * skips overwrite if terrain was already edited locally (`dirtyTerrain`), otherwise
+   * preserves current exploration bits via bitwise OR and marks the chunk for mesh rebuild.
+   */
+  public static mergeFallbackChunkIntoActive(
+    current: ChunkData,
+    savedCells: Uint32Array,
+  ): boolean {
+    if (current.dirtyTerrain) {
+      return false;
+    }
+    const merged = savedCells.slice();
+    const len = Math.min(merged.length, current.cells.length);
+    for (let i = 0; i < len; i++) {
+      merged[i] = (merged[i] | (current.cells[i] & EXPLORED_BIT_MASK)) >>> 0;
+    }
+    current.cells = merged;
+    current.dirtyMesh = true;
+    current.dirtySectorMask = 0xffff;
+    return true;
+  }
+
+  public saveSingleChunk(
+    worldId: string,
+    chunk: ChunkData,
+    bridge: WorkerPersistenceBridge,
+  ): Promise<boolean> {
+    if (bridge.isOpfsWorkerReady()) {
+      const workerCopy = chunk.cells.slice();
+      bridge.postWorker(
+        {
+          type: 'SAVE_CHUNK',
+          cx: chunk.cx,
+          cy: chunk.cy,
+          buffer: workerCopy.buffer as ArrayBuffer,
+        },
+        [workerCopy.buffer as ArrayBuffer],
+      );
+      chunk.dirtySave = false;
+      return Promise.resolve(true);
+    }
+    const idbCopy = chunk.cells.slice();
+    return this.saveManager.saveChunkFallback(worldId, chunk.cx, chunk.cy, idbCopy).then((ok) => {
+      if (ok) chunk.dirtySave = false;
+      return ok;
+    });
+  }
+
+  public async saveSnapshot(
+    worldId: string,
+    meta: SavedWorldMeta,
+    chunks: Iterable<ChunkData>,
+    bridge: WorkerPersistenceBridge,
+  ): Promise<SaveSnapshotResult> {
+    const metaSaved = await this.saveManager.saveWorldMeta(meta);
+    let chunkSaveFailures = 0;
+
+    for (const chunk of chunks) {
+      if (!chunk.dirtySave) continue;
+      const saved = await this.saveSingleChunk(worldId, chunk, bridge);
+      if (!saved) {
+        chunkSaveFailures++;
+      }
+    }
+
+    const storageUsedKb = await this.saveManager.getStorageUsageKb();
+    return { metaSaved, chunkSaveFailures, storageUsedKb };
+  }
+
+  /**
+   * Builds a complete `.abyssal.gzip` bundle by merging OPFS worker chunks,
+   * IndexedDB fallback chunks, and freshest in-memory chunks (highest priority).
+   */
+  public async exportGzipBundle(
+    worldId: string,
+    seed: number,
+    inMemoryChunks: Iterable<ChunkData>,
+    bridge: WorkerPersistenceBridge,
+  ): Promise<{ blob: Blob; filename: string } | null> {
+    const meta = await this.saveManager.loadWorldMeta(worldId);
+    if (!meta) return null;
+
+    const merged = new Map<string, { cx: number; cy: number; buffer: ArrayBuffer }>();
+
+    if (bridge.isOpfsWorkerReady()) {
+      try {
+        const res = await bridge.sendWorkerRequest(
+          { type: 'EXPORT_ALL_CHUNKS', requestId: bridge.nextRequestId() },
+          undefined,
+          8000,
+        );
+        if (res && res.type === 'ALL_CHUNKS_EXPORTED') {
+          for (const c of res.chunks) {
+            merged.set(chunkKey(c.cx, c.cy), c);
+          }
+        }
+      } catch {
+        // Fall through to IDB + in-memory chunks
+      }
+    }
+
+    const storedChunks = await this.saveManager.listAllFallbackChunks(worldId);
+    for (const c of storedChunks) {
+      const k = chunkKey(c.cx, c.cy);
+      if (!merged.has(k)) {
+        merged.set(k, c);
+      }
+    }
+
+    for (const c of inMemoryChunks) {
+      merged.set(c.key, {
+        cx: c.cx,
+        cy: c.cy,
+        buffer: c.cells.slice().buffer as ArrayBuffer,
+      });
+    }
+
+    const blob = await serializeSaveBundleToGzip(meta, Array.from(merged.values()));
+    return { blob, filename: `abyssal-core-${seed}.abyssal.gzip` };
+  }
+
+  public parseImportFile(
+    file: File,
+  ): Promise<{ meta: SavedWorldMeta; chunks: { cx: number; cy: number; buffer: ArrayBuffer }[] }> {
+    return parseImportedSaveFile(file);
+  }
+
+  public async persistImportedChunks(
+    worldId: string,
+    chunks: { cx: number; cy: number; buffer: ArrayBuffer }[],
+    bridge: WorkerPersistenceBridge,
+    onInstallChunk: (cx: number, cy: number, cells: Uint32Array) => void,
+  ): Promise<void> {
+    const workerImportChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
+    const workerTransfers: Transferable[] = [];
+    for (const entry of chunks) {
+      const cells = new Uint32Array(entry.buffer);
+      await this.saveManager.saveChunkFallback(worldId, entry.cx, entry.cy, cells.slice());
+      const workerBuf = cells.slice().buffer as ArrayBuffer;
+      workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
+      workerTransfers.push(workerBuf);
+      onInstallChunk(entry.cx, entry.cy, cells);
+    }
+
+    if (bridge.hasWorker() && workerImportChunks.length > 0) {
+      try {
+        await bridge.sendWorkerRequest(
+          {
+            type: 'IMPORT_CHUNKS',
+            requestId: bridge.nextRequestId(),
+            chunks: workerImportChunks,
+          },
+          workerTransfers,
+        );
+      } catch {
+        // IndexedDB fallback already persisted every imported chunk
+      }
+    }
+  }
+}

@@ -105,8 +105,7 @@ import {
   getBossSpawnAnchorForConfig,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
-import { parseImportedSaveFile, serializeSaveBundleToGzip, triggerFileDownload } from '../storage/ExportImport';
-import { SaveManager } from '../storage/SaveManager';
+import { triggerFileDownload } from '../storage/ExportImport';
 import {
   ActiveBomb,
   ActiveBossHud,
@@ -123,7 +122,6 @@ import {
   ProjectileInstance,
   SavedCattleData,
   SkillId,
-  WorldMapMarker,
 } from '../types/entity';
 import {
   ChestEntity,
@@ -133,7 +131,7 @@ import {
   PlayerPouchesState,
   PouchKind,
 } from '../types/item';
-import { SavedExploredMapChunk, SavedWorldMeta } from '../types/save';
+import { SavedWorldMeta } from '../types/save';
 import {
   ActiveWallDamage,
   CHUNK_SIZE,
@@ -159,6 +157,8 @@ import {
 import { WorkerRequest, WorkerResponse } from '../workers/workerProtocol';
 import { AudioEngine } from './AudioEngine';
 import { InputManager } from './InputManager';
+import { PersistenceCoordinator, WorkerPersistenceBridge } from './PersistenceCoordinator';
+import { WorldMapDataPayload, WorldMapManager } from './WorldMapManager';
 
 const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = 5.4;
@@ -187,74 +187,6 @@ const BOSS_CORE_BY_ID: Record<string, string> = {
 };
 
 const MAX_VISIBLE_LIGHTS = 28;
-const EXPLORED_BIT_MASK = 1 << 28;
-const MINIMAP_BG_ABGR = 0xff100b09; // #090b10 in little-endian ABGR
-
-function hexToPackedAbgr(hex: string): number {
-  const clean = hex.startsWith('#') ? hex.slice(1) : hex;
-  const n = parseInt(clean, 16);
-  const r = (n >> 16) & 0xff;
-  const g = (n >> 8) & 0xff;
-  const b = n & 0xff;
-  return ((0xff << 24) | (b << 16) | (g << 8) | r) >>> 0;
-}
-
-const GROUND_MAP_COLOR_LUT = new Uint32Array(32);
-const WALL_MAP_COLOR_LUT = new Uint32Array(32);
-const OVERLAY_MAP_COLOR_LUT = new Uint32Array(128);
-let mapColorLutsInitialized = false;
-
-function ensureMapColorLuts(): void {
-  if (mapColorLutsInitialized) return;
-  mapColorLutsInitialized = true;
-  const defaultWall = hexToPackedAbgr('#6b7280');
-  const defaultGround = hexToPackedAbgr('#2a241e');
-  GROUND_MAP_COLOR_LUT.fill(defaultGround);
-  WALL_MAP_COLOR_LUT.fill(defaultWall);
-
-  for (let gId = 0; gId < GROUND_MAP_COLOR_LUT.length; gId++) {
-    const g = getGroundDef(gId as GroundId);
-    if (g?.accentHex) GROUND_MAP_COLOR_LUT[gId] = hexToPackedAbgr(g.accentHex);
-  }
-  for (let wId = 1; wId < WALL_MAP_COLOR_LUT.length; wId++) {
-    const w = getWallDef(wId as WallId);
-    if (w?.baseHex) WALL_MAP_COLOR_LUT[wId] = hexToPackedAbgr(w.baseHex);
-  }
-
-  OVERLAY_MAP_COLOR_LUT[OverlayId.CorePedestal] = hexToPackedAbgr('#38bdf8');
-  OVERLAY_MAP_COLOR_LUT[OverlayId.Torch] = hexToPackedAbgr('#fbbf24');
-  OVERLAY_MAP_COLOR_LUT[OverlayId.WoodenChest] = hexToPackedAbgr('#d97706');
-  OVERLAY_MAP_COLOR_LUT[OverlayId.CookingPot] = hexToPackedAbgr('#fb923c');
-  OVERLAY_MAP_COLOR_LUT[OverlayId.WoodBridge] = hexToPackedAbgr('#a17244');
-  OVERLAY_MAP_COLOR_LUT[OverlayId.FeedingTrough] = hexToPackedAbgr('#d9a841');
-  for (let ov = OverlayId.Furnace; ov <= OverlayId.WorkbenchSolar; ov++) {
-    OVERLAY_MAP_COLOR_LUT[ov] = hexToPackedAbgr('#34d399');
-  }
-}
-
-function encodeUint32ToBase64(arr: Uint32Array): string {
-  const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-  let binary = '';
-  const step = 0x4000;
-  for (let i = 0; i < bytes.length; i += step) {
-    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + step, bytes.length)));
-  }
-  return btoa(binary);
-}
-
-function decodeBase64ToUint32(b64: string, expectedLen: number): Uint32Array | null {
-  try {
-    const binary = atob(b64);
-    if (binary.length !== expectedLen * 4) return null;
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return new Uint32Array(bytes.buffer);
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Core Abyssal Core engine (Phase 1 + Phase 2):
@@ -266,7 +198,9 @@ export class GameEngine {
   private renderer: SceneRenderer;
   private audio: AudioEngine;
   private input: InputManager;
-  private saveManager: SaveManager;
+  private persistence: PersistenceCoordinator;
+  private worldMap: WorldMapManager;
+  private workerBridge: WorkerPersistenceBridge;
   private mobSpawner: MobSpawnSystem;
   private cb: EngineCallbacks;
 
@@ -313,11 +247,6 @@ export class GameEngine {
   private nextProjectileUid = 1;
 
   private player: PlayerState;
-  private minimapCanvas: HTMLCanvasElement | null = null;
-  private minimapOffscreen: HTMLCanvasElement | null = null;
-  private minimapOffCtx: CanvasRenderingContext2D | null = null;
-  private minimapImageData: ImageData | null = null;
-  private minimapPixels32: Uint32Array | null = null;
 
   private frameHandle = 0;
   private destroyed = false;
@@ -332,7 +261,6 @@ export class GameEngine {
   private footstepAccum = 0;
   private lastSpawnEvalSec = -5;
   private envDamageAccum = 0;
-  private hpRegenAccum = 0;
 
   private hoveredTile: { x: number; y: number } | null = null;
   private lastHudEmit = 0;
@@ -373,12 +301,11 @@ export class GameEngine {
 
   private lastPlayerTileX = Number.NaN;
   private lastPlayerTileY = Number.NaN;
-  private minimapDirty = true;
   private lastMinimapRenderMs = 0;
   private enemyPrevPos = new Map<number, { x: number; y: number }>();
   private hasExistingSave = false;
 
-  // Phase 3: 2-Slot Cooking Pot & persistent World Map explored cache
+  // Phase 3: 2-Slot Cooking Pot
   private cookingPot: CookingPotState = {
     input1: null,
     input2: null,
@@ -386,12 +313,6 @@ export class GameEngine {
     outputCount: 0,
     xpAwarded: false,
   };
-  private exploredMapChunks = new Map<
-    string,
-    { cx: number; cy: number; colors: Uint32Array; revision: number }
-  >();
-  private mapMarkers = new Map<string, WorldMapMarker>();
-  private worldMapRevision = 0;
   private regenCarry = 0;
 
   // Phase 4: Electrical Automation, Logic Circuits, Ore Boulders & Logistics
@@ -417,14 +338,21 @@ export class GameEngine {
   private activeSoulIds = new Set<string>();
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks, autoStart = false) {
-    ensureMapColorLuts();
     this.cb = callbacks;
-    this.saveManager = new SaveManager();
+    this.persistence = new PersistenceCoordinator();
+    this.worldMap = new WorldMapManager();
+    this.workerBridge = {
+      isOpfsWorkerReady: () => this.opfsAvailable && Boolean(this.worker),
+      hasWorker: () => Boolean(this.worker),
+      nextRequestId: () => ++this.workerRequestId,
+      postWorker: (req, transfer) => this.postWorker(req, transfer),
+      sendWorkerRequest: (req, transfer, timeoutMs) => this.sendWorkerRequest(req, transfer, timeoutMs),
+    };
     this.mobSpawner = new MobSpawnSystem();
     this.audio = new AudioEngine();
     this.renderer = new SceneRenderer(container);
 
-    const settings = this.saveManager.loadSettings();
+    const settings = this.persistence.loadSettings();
     this.audio.setMuted(settings.muted);
     this.worldConfig.seed = settings.lastSeed;
 
@@ -640,20 +568,14 @@ export class GameEngine {
       this.enqueueChunkInstall(cx, cy, cells, false);
     }
     // Asynchronously apply any IndexedDB-persisted edits for this chunk without losing explored bits
-    void this.saveManager.loadChunkFallback(WORLD_ID, cx, cy).then((savedCells) => {
+    void this.persistence.loadChunkFallback(WORLD_ID, cx, cy).then((savedCells) => {
       if (!savedCells || this.destroyed) return;
       const current = this.chunks.get(key);
       if (current) {
-        if (!current.dirtyTerrain) {
-          for (let i = 0; i < savedCells.length; i++) {
-            savedCells[i] = (savedCells[i] | (current.cells[i] & EXPLORED_BIT_MASK)) >>> 0;
-          }
-          current.cells = savedCells;
+        if (PersistenceCoordinator.mergeFallbackChunkIntoActive(current, savedCells)) {
           this.applyDepletedBouldersToChunk(current);
-          current.dirtyMesh = true;
-          current.dirtySectorMask = 0xffff;
-          this.syncChunkToWorldMapCache(current);
-          this.minimapDirty = true;
+          this.worldMap.syncChunk(current, this.resolveChestLabel);
+          this.worldMap.minimapDirty = true;
           this.staticLightsDirty = true;
           this.renderer.lighting.markDirty();
         }
@@ -663,7 +585,7 @@ export class GameEngine {
       for (let q = 0; q < this.pendingChunkInstallQueue.length; q++) {
         const entry = this.pendingChunkInstallQueue[q];
         if (entry.cx === cx && entry.cy === cy) {
-          entry.cells = savedCells;
+          entry.cells = savedCells.slice();
           break;
         }
       }
@@ -706,10 +628,10 @@ export class GameEngine {
   }
 
   private async bootstrapPersistence(autoStart: boolean): Promise<void> {
-    const info = await this.saveManager.requestPersistentStorage();
+    const info = await this.persistence.requestPersistentStorage();
     this.storageUsedKb = info.usedKb;
 
-    const saved = await this.saveManager.loadWorldMeta(WORLD_ID);
+    const saved = await this.persistence.loadWorldMeta(WORLD_ID);
     if (saved) {
       this.hasExistingSave = true;
       this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...saved.config };
@@ -783,7 +705,13 @@ export class GameEngine {
         this.automation.deserialize(saved.automation);
       }
       this.depletedBoulderTiles = new Set(saved.depletedBoulderTiles ?? []);
-      this.restorePersistedWorldMap(saved);
+      this.worldMap.restorePersisted(
+        saved,
+        this.chests.values(),
+        this.cattleData.troughs,
+        this.automation.furnaces.values(),
+        this.resolveChestLabel,
+      );
     }
 
     this.postWorker({
@@ -870,8 +798,8 @@ export class GameEngine {
                 cells = new Uint32Array(res.buffer);
               } else {
                 // Worker generated fresh; check legacy IDB fallback in case OPFS had no file
-                const idbCells = await this.saveManager.loadChunkFallback(WORLD_ID, cx, cy);
-                cells = idbCells ?? new Uint32Array(res.buffer);
+                const idbCells = await this.persistence.loadChunkFallback(WORLD_ID, cx, cy);
+                cells = idbCells ? idbCells.slice() : new Uint32Array(res.buffer);
               }
             }
           } catch {
@@ -879,8 +807,8 @@ export class GameEngine {
           }
         }
         if (!cells) {
-          const fallback = await this.saveManager.loadChunkFallback(WORLD_ID, cx, cy);
-          cells = fallback ?? generateChunkCells(cx, cy, this.worldConfig);
+          const fallback = await this.persistence.loadChunkFallback(WORLD_ID, cx, cy);
+          cells = fallback ? fallback.slice() : generateChunkCells(cx, cy, this.worldConfig);
         }
         this.installChunk(cx, cy, cells, false);
       }
@@ -928,16 +856,15 @@ export class GameEngine {
     };
     this.applyDepletedBouldersToChunk(chunk);
     this.chunks.set(key, chunk);
-    this.syncChunkToWorldMapCache(chunk);
+    this.worldMap.syncChunk(chunk, this.resolveChestLabel);
     this.renderer.syncChunk(chunk);
-    this.minimapDirty = true;
+    this.worldMap.minimapDirty = true;
     this.staticLightsDirty = true;
   }
 
   public setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
-    this.minimapCanvas = canvas;
-    this.minimapDirty = true;
-    this.renderMinimap();
+    this.worldMap.setMinimapCanvas(canvas);
+    this.worldMap.renderMinimap(this.player.x, this.player.y, this.enemies);
   }
 
   public getHasExistingSave(): boolean {
@@ -1114,17 +1041,16 @@ export class GameEngine {
       seed: Math.floor(Math.abs(seed)) || 20260417,
       hardMode: this.worldConfig.hardMode ?? false,
     };
-    this.saveManager.saveSettings({ muted: this.audio.isMuted(), lastSeed: this.worldConfig.seed });
+    this.persistence.saveSettings({ muted: this.audio.isMuted(), lastSeed: this.worldConfig.seed });
 
-    await this.saveManager.clearWorld(WORLD_ID);
+    await this.persistence.clearWorld(WORLD_ID);
     this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
     this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
 
     this.chunks.clear();
     this.depletedBoulderTiles.clear();
-    this.exploredMapChunks.clear();
-    this.mapMarkers.clear();
-    this.worldMapRevision += 1;
+    this.worldMap.clear();
+    this.invalidateHeavyHudCache();
     this.pendingChunks.clear();
     this.pendingChunkInstallQueue = [];
     this.pendingInstallKeys.clear();
@@ -1196,7 +1122,7 @@ export class GameEngine {
   public toggleMute(): void {
     const next = !this.audio.isMuted();
     this.audio.setMuted(next);
-    this.saveManager.saveSettings({ muted: next, lastSeed: this.worldConfig.seed });
+    this.persistence.saveSettings({ muted: next, lastSeed: this.worldConfig.seed });
     this.emitHud(true);
   }
 
@@ -1589,195 +1515,28 @@ export class GameEngine {
     this.emitHud(true);
   }
 
-  public getWorldMapRevision(): number {
-    return this.worldMapRevision;
+  private readonly resolveChestLabel = (tx: number, ty: number): string | undefined =>
+    this.chests.get(`chest_${tx}_${ty}`)?.label;
+
+  private invalidateHeavyHudCache(): void {
+    this.cachedBossSummaries = null;
+    this.cachedChestsSnapshot = null;
+    this.cachedSkillsSnapshot = null;
+    this.cachedPouchesSnapshot = null;
   }
 
-  public getWorldMapData(): {
-    revision: number;
-    exploredChunks: Array<{ cx: number; cy: number; colors: Uint32Array; revision: number }>;
-    markers: WorldMapMarker[];
-    playerX: number;
-    playerY: number;
-    bossSummaries: BossStatusSummary[];
-    seed: number;
-    worldConfig: WorldConfig;
-  } {
-    return {
-      revision: this.worldMapRevision,
-      exploredChunks: Array.from(this.exploredMapChunks.values()),
-      markers: Array.from(this.mapMarkers.values()),
+  public getWorldMapRevision(): number {
+    return this.worldMap.getRevision();
+  }
+
+  public getWorldMapData(): WorldMapDataPayload {
+    return this.worldMap.getWorldMapData({
       playerX: this.player.x,
       playerY: this.player.y,
       bossSummaries: this.buildBossSummaries(),
       seed: this.worldConfig.seed,
       worldConfig: this.worldConfig,
-    };
-  }
-
-  private serializeExploredMapChunks(): SavedExploredMapChunk[] {
-    const out: SavedExploredMapChunk[] = [];
-    for (const entry of this.exploredMapChunks.values()) {
-      let hasAny = false;
-      for (let i = 0; i < entry.colors.length; i++) {
-        if (entry.colors[i] !== 0) {
-          hasAny = true;
-          break;
-        }
-      }
-      if (!hasAny) continue;
-      out.push({
-        cx: entry.cx,
-        cy: entry.cy,
-        base64: encodeUint32ToBase64(entry.colors),
-      });
-    }
-    return out;
-  }
-
-  private restorePersistedWorldMap(saved: SavedWorldMeta): void {
-    this.exploredMapChunks.clear();
-    this.mapMarkers.clear();
-    if (saved.exploredMapChunks) {
-      for (const entry of saved.exploredMapChunks) {
-        const colors = decodeBase64ToUint32(entry.base64, CHUNK_SIZE * CHUNK_SIZE);
-        if (!colors) continue;
-        this.exploredMapChunks.set(chunkKey(entry.cx, entry.cy), {
-          cx: entry.cx,
-          cy: entry.cy,
-          colors,
-          revision: 1,
-        });
-      }
-    }
-    if (saved.mapMarkers) {
-      for (const m of saved.mapMarkers) {
-        this.mapMarkers.set(`${m.tx},${m.ty}`, { ...m });
-      }
-    }
-    // Reconstruct key base markers from persisted entities in case older saves omitted mapMarkers
-    for (const chest of this.chests.values()) {
-      this.syncMarkerAt(chest.tx, chest.ty, OverlayId.WoodenChest);
-    }
-    for (const trough of this.cattleData.troughs) {
-      this.syncMarkerAt(trough.tx, trough.ty, OverlayId.FeedingTrough);
-    }
-    for (const furn of this.automation.furnaces.values()) {
-      this.syncMarkerAt(furn.tx, furn.ty, OverlayId.Furnace);
-    }
-    this.worldMapRevision += 1;
-  }
-
-  private cellToPackedMapColor(cell: number): number {
-    if (!isCellExplored(cell)) return 0;
-    const ovId = getOverlayId(cell);
-    if (ovId !== OverlayId.None) {
-      const ovCol = OVERLAY_MAP_COLOR_LUT[ovId];
-      if (ovCol !== 0) return ovCol;
-    }
-    const wallId = getWallId(cell);
-    if (wallId !== WallId.None) {
-      return WALL_MAP_COLOR_LUT[wallId] || WALL_MAP_COLOR_LUT[1];
-    }
-    return GROUND_MAP_COLOR_LUT[getGroundId(cell)] || GROUND_MAP_COLOR_LUT[0];
-  }
-
-  private syncMarkerAt(tx: number, ty: number, ovId: OverlayId): void {
-    const key = `${tx},${ty}`;
-    if (ovId === OverlayId.WoodenChest) {
-      const chest = this.chests.get(`chest_${tx}_${ty}`);
-      this.mapMarkers.set(key, {
-        kind: 'chest',
-        tx,
-        ty,
-        label: chest?.label ?? 'チェスト',
-      });
-    } else if (ovId === OverlayId.CookingPot) {
-      this.mapMarkers.set(key, {
-        kind: 'cooking_pot',
-        tx,
-        ty,
-        label: '調理鍋',
-      });
-    } else if (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar) {
-      const def = getOverlayDef(ovId);
-      this.mapMarkers.set(key, {
-        kind: 'station',
-        tx,
-        ty,
-        label: def?.name ?? '作業台',
-      });
-    } else if (ovId === OverlayId.FeedingTrough) {
-      this.mapMarkers.set(key, {
-        kind: 'ranch',
-        tx,
-        ty,
-        label: '牧場（餌箱）',
-      });
-    } else {
-      this.mapMarkers.delete(key);
-    }
-  }
-
-  private syncChunkToWorldMapCache(chunk: ChunkData): void {
-    let entry = this.exploredMapChunks.get(chunk.key);
-    if (!entry) {
-      entry = {
-        cx: chunk.cx,
-        cy: chunk.cy,
-        colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE),
-        revision: 0,
-      };
-      this.exploredMapChunks.set(chunk.key, entry);
-    }
-    const baseTx = chunk.cx * CHUNK_SIZE;
-    const baseTy = chunk.cy * CHUNK_SIZE;
-    let anyChanged = false;
-    for (let ly = 0; ly < CHUNK_SIZE; ly++) {
-      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-        const idx = localIndex(lx, ly);
-        const cell = chunk.cells[idx];
-        const col = this.cellToPackedMapColor(cell);
-        if (entry.colors[idx] !== col) {
-          entry.colors[idx] = col;
-          anyChanged = true;
-        }
-        const ovId = getOverlayId(cell);
-        if (
-          ovId === OverlayId.WoodenChest ||
-          ovId === OverlayId.CookingPot ||
-          ovId === OverlayId.FeedingTrough ||
-          (ovId >= OverlayId.Furnace && ovId <= OverlayId.WorkbenchSolar)
-        ) {
-          this.syncMarkerAt(baseTx + lx, baseTy + ly, ovId);
-        }
-      }
-    }
-    if (anyChanged || entry.revision === 0) {
-      entry.revision += 1;
-      this.worldMapRevision += 1;
-    }
-  }
-
-  private updateWorldMapTile(tx: number, ty: number, cell: number, bumpGlobalRevision = true): void {
-    const cx = worldToChunkCoord(tx);
-    const cy = worldToChunkCoord(ty);
-    const key = chunkKey(cx, cy);
-    let entry = this.exploredMapChunks.get(key);
-    if (!entry) {
-      entry = { cx, cy, colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE), revision: 0 };
-      this.exploredMapChunks.set(key, entry);
-    }
-    const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
-    const nextColor = this.cellToPackedMapColor(cell);
-    if (entry.colors[idx] !== nextColor) {
-      entry.colors[idx] = nextColor;
-      entry.revision += 1;
-    }
-    this.syncMarkerAt(tx, ty, getOverlayId(cell));
-    if (bumpGlobalRevision) {
-      this.worldMapRevision += 1;
-    }
+    });
   }
 
   private consumeItemSlot(ref: SlotLocationRef, def: NonNullable<ReturnType<typeof getItemDef>>): void {
@@ -1846,7 +1605,8 @@ export class GameEngine {
     const chest = this.chests.get(chestId);
     if (!chest) return;
     chest.label = label.trim().slice(0, 20) || '木製チェスト';
-    this.syncMarkerAt(chest.tx, chest.ty, OverlayId.WoodenChest);
+    this.worldMap.syncMarkerAt(chest.tx, chest.ty, OverlayId.WoodenChest, this.resolveChestLabel);
+    this.worldMap.bumpRevision();
     this.emitHud(true);
   }
 
@@ -2200,11 +1960,7 @@ export class GameEngine {
       x >= anchorX - 4 && x <= anchorX + 4.99 && y >= anchorY - 3 && y <= anchorY + 3.99;
 
     // Clean up any legacy ranch_* marker keys so syncMarkerAt owns all FeedingTrough markers
-    for (const key of Array.from(this.mapMarkers.keys())) {
-      if (key.startsWith('ranch_')) {
-        this.mapMarkers.delete(key);
-      }
-    }
+    this.worldMap.removeMarkersByPrefix('ranch_');
 
     for (let ty = anchorY - 3; ty <= anchorY + 3; ty++) {
       for (let tx = anchorX - 4; tx <= anchorX + 4; tx++) {
@@ -2535,39 +2291,22 @@ export class GameEngine {
         troughs: this.cattleData.troughs.map((t) => ({ ...t })),
         saps: this.cattleData.saps.map((s) => ({ ...s })),
       },
-      exploredMapChunks: this.serializeExploredMapChunks(),
-      mapMarkers: Array.from(this.mapMarkers.values()),
+      exploredMapChunks: this.worldMap.serializeExploredChunks(),
+      mapMarkers: this.worldMap.getMarkers(),
       depletedBoulderTiles: Array.from(this.depletedBoulderTiles),
     };
-    const metaSaved = await this.saveManager.saveWorldMeta(meta);
-    let chunkSaveFailures = 0;
-    const useOpfsSingleWrite = this.opfsAvailable && Boolean(this.worker);
-
-    for (const chunk of this.chunks.values()) {
-      if (!chunk.dirtySave) continue;
-      if (useOpfsSingleWrite) {
-        const workerCopy = chunk.cells.slice();
-        this.postWorker(
-          { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: workerCopy.buffer as ArrayBuffer },
-          [workerCopy.buffer as ArrayBuffer],
-        );
-        chunk.dirtySave = false;
-      } else {
-        const idbCopy = chunk.cells.slice();
-        const chunkSaved = await this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, idbCopy);
-        if (chunkSaved) {
-          chunk.dirtySave = false;
-        } else {
-          chunkSaveFailures++;
-        }
-      }
-    }
+    const { metaSaved, chunkSaveFailures, storageUsedKb } = await this.persistence.saveSnapshot(
+      WORLD_ID,
+      meta,
+      this.chunks.values(),
+      this.workerBridge,
+    );
 
     if (metaSaved) {
       this.hasExistingSave = true;
       this.lastSavedAt = now;
     }
-    this.storageUsedKb = await this.saveManager.getStorageUsageKb();
+    this.storageUsedKb = storageUsedKb;
     if (!metaSaved || chunkSaveFailures > 0) {
       this.showToast('一部データの保存に失敗しました（ストレージ容量を確認してください）');
     } else if (notify) {
@@ -2578,50 +2317,22 @@ export class GameEngine {
 
   public async exportSaveFile(): Promise<void> {
     await this.saveAll(false);
-    const meta = await this.saveManager.loadWorldMeta(WORLD_ID);
-    if (!meta) return;
-
-    const map = new Map<string, { cx: number; cy: number; buffer: ArrayBuffer }>();
-
-    // Fetch OPFS-persisted chunks from worker when available
-    if (this.opfsAvailable && this.worker) {
-      try {
-        const res = await this.sendWorkerRequest(
-          { type: 'EXPORT_ALL_CHUNKS', requestId: ++this.workerRequestId },
-          undefined,
-          8000,
-        );
-        if (res && res.type === 'ALL_CHUNKS_EXPORTED') {
-          for (const c of res.chunks) {
-            map.set(chunkKey(c.cx, c.cy), c);
-          }
-        }
-      } catch {
-        // Fall through to IDB + in-memory chunks
-      }
-    }
-
-    const storedChunks = await this.saveManager.listAllFallbackChunks(WORLD_ID);
-    for (const c of storedChunks) {
-      const k = chunkKey(c.cx, c.cy);
-      if (!map.has(k)) {
-        map.set(k, c);
-      }
-    }
-    for (const c of this.chunks.values()) {
-      map.set(c.key, { cx: c.cx, cy: c.cy, buffer: c.cells.slice().buffer as ArrayBuffer });
-    }
-
-    const blob = await serializeSaveBundleToGzip(meta, Array.from(map.values()));
-    triggerFileDownload(blob, `abyssal-core-${this.worldConfig.seed}.abyssal.gzip`);
+    const result = await this.persistence.exportGzipBundle(
+      WORLD_ID,
+      this.worldConfig.seed,
+      this.chunks.values(),
+      this.workerBridge,
+    );
+    if (!result) return;
+    triggerFileDownload(result.blob, result.filename);
     this.showToast('セーブデータを書き出しました');
   }
 
   public async importSaveFile(file: File): Promise<void> {
     try {
-      const { meta, chunks } = await parseImportedSaveFile(file);
-      await this.saveManager.clearWorld(WORLD_ID);
-      await this.saveManager.saveWorldMeta(meta);
+      const { meta, chunks } = await this.persistence.parseImportFile(file);
+      await this.persistence.clearWorld(WORLD_ID);
+      await this.persistence.saveWorldMeta(meta);
 
       this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...meta.config };
       this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
@@ -2688,7 +2399,14 @@ export class GameEngine {
       this.input.setModalOpen(false);
 
       this.chunks.clear();
-      this.restorePersistedWorldMap(meta);
+      this.worldMap.restorePersisted(
+        meta,
+        this.chests.values(),
+        this.cattleData.troughs,
+        this.automation.furnaces.values(),
+        this.resolveChestLabel,
+      );
+      this.invalidateHeavyHudCache();
       this.pendingChunks.clear();
       this.pendingChunkInstallQueue = [];
       this.pendingInstallKeys.clear();
@@ -2698,31 +2416,12 @@ export class GameEngine {
       this.projectiles = [];
       this.renderer.clearChunks();
 
-      const workerImportChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
-      const workerTransfers: Transferable[] = [];
-      for (const entry of chunks) {
-        const cells = new Uint32Array(entry.buffer);
-        await this.saveManager.saveChunkFallback(WORLD_ID, entry.cx, entry.cy, cells.slice());
-        const workerBuf = cells.slice().buffer as ArrayBuffer;
-        workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
-        workerTransfers.push(workerBuf);
-        this.installChunk(entry.cx, entry.cy, cells, false);
-      }
-
-      if (this.worker && workerImportChunks.length > 0) {
-        try {
-          await this.sendWorkerRequest(
-            {
-              type: 'IMPORT_CHUNKS',
-              requestId: ++this.workerRequestId,
-              chunks: workerImportChunks,
-            },
-            workerTransfers,
-          );
-        } catch {
-          // IndexedDB fallback already persisted every imported chunk
-        }
-      }
+      await this.persistence.persistImportedChunks(
+        WORLD_ID,
+        chunks,
+        this.workerBridge,
+        (cx, cy, cells) => this.installChunk(cx, cy, cells, false),
+      );
 
       await this.ensureSurroundingChunksImmediate();
       this.revealExplorationAround(this.player.x, this.player.y, 9);
@@ -2776,7 +2475,7 @@ export class GameEngine {
     chunk.dirtySave = true;
     chunk.dirtyTerrain = true;
     chunk.dirtySectorMask = (chunk.dirtySectorMask ?? 0) | (1 << ((ly >> 4) * 4 + (lx >> 4)));
-    this.updateWorldMapTile(tx, ty, cell, true);
+    this.worldMap.updateTile(tx, ty, cell, true, this.resolveChestLabel);
     this.staticLightsDirty = true;
     this.renderer.lighting.markDirty();
   }
@@ -2816,20 +2515,10 @@ export class GameEngine {
       }
     }
 
-    const useOpfsSingleWrite = this.opfsAvailable && Boolean(this.worker);
     for (const [key, chunk] of this.chunks.entries()) {
       if (Math.abs(chunk.cx - pcx) > 3 || Math.abs(chunk.cy - pcy) > 3) {
         if (chunk.dirtySave) {
-          if (useOpfsSingleWrite) {
-            const workerCopy = chunk.cells.slice();
-            this.postWorker(
-              { type: 'SAVE_CHUNK', cx: chunk.cx, cy: chunk.cy, buffer: workerCopy.buffer as ArrayBuffer },
-              [workerCopy.buffer as ArrayBuffer],
-            );
-          } else {
-            const idbCopy = chunk.cells.slice();
-            void this.saveManager.saveChunkFallback(WORLD_ID, chunk.cx, chunk.cy, idbCopy);
-          }
+          void this.persistence.saveSingleChunk(WORLD_ID, chunk, this.workerBridge);
         }
         this.renderer.removeChunk(key);
         this.chunks.delete(key);
@@ -2857,14 +2546,14 @@ export class GameEngine {
           const nextCell = setCellExplored(cell);
           chunk.cells[idx] = nextCell;
           chunk.dirtySave = true;
-          this.updateWorldMapTile(tx, ty, nextCell, false);
+          this.worldMap.updateTile(tx, ty, nextCell, false, this.resolveChestLabel);
           changed = true;
         }
       }
     }
     if (changed) {
-      this.worldMapRevision += 1;
-      this.minimapDirty = true;
+      this.worldMap.bumpRevision();
+      this.worldMap.minimapDirty = true;
     }
   }
 
@@ -3046,9 +2735,9 @@ export class GameEngine {
       this.elapsedRealSec,
     );
 
-    if (this.minimapDirty && now - this.lastMinimapRenderMs > 180) {
-      this.renderMinimap();
-      this.minimapDirty = false;
+    if (this.worldMap.minimapDirty && now - this.lastMinimapRenderMs > 180) {
+      this.worldMap.renderMinimap(this.player.x, this.player.y, this.enemies);
+      this.worldMap.minimapDirty = false;
       this.lastMinimapRenderMs = now;
     }
 
@@ -3146,7 +2835,7 @@ export class GameEngine {
         this.lastPlayerTileY = curTileY;
         this.ensureChunksAround(this.player.x, this.player.y, false);
         this.revealExplorationAround(this.player.x, this.player.y, 9);
-        this.minimapDirty = true;
+        this.worldMap.minimapDirty = true;
       }
     }
   }
@@ -3443,7 +3132,7 @@ export class GameEngine {
     this.audio.playWallBreak(0.65, bomb.x - this.player.x);
     this.renderer.spawnParticles(bomb.x, 0.55, bomb.y, bomb.colorHex, 28, 5.2);
     this.renderer.addCameraTrauma(0.55);
-    this.minimapDirty = true;
+    this.worldMap.minimapDirty = true;
     this.emitHud(true);
   }
 
@@ -4707,7 +4396,7 @@ export class GameEngine {
           age: 0,
         });
       }
-      this.minimapDirty = true;
+      this.worldMap.minimapDirty = true;
       this.emitHud(true);
     } else {
       this.audio.playMineHit(result.soundPitch, false, dx);
@@ -4905,7 +4594,7 @@ export class GameEngine {
       const dx = tx + 0.5 - this.player.x;
       this.audio.playPlaceBlock(item.category === 'light' || item.id === 'electric_lamp', dx);
       this.renderer.spawnParticles(tx + 0.5, 0.28, ty + 0.5, item.accentHex, 8, 1.8);
-      this.minimapDirty = true;
+      this.worldMap.minimapDirty = true;
       this.emitHud(true);
       return;
     }
@@ -5103,105 +4792,6 @@ export class GameEngine {
         flicker: c.flicker,
       });
     }
-  }
-
-  private renderMinimap(): void {
-    const canvas = this.minimapCanvas;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const size = canvas.width;
-    const half = Math.floor(size / 2);
-    const scale = 2;
-    const tilesHalf = Math.floor(half / scale);
-    const tilesSpan = tilesHalf * 2;
-    const ptx = Math.floor(this.player.x);
-    const pty = Math.floor(this.player.y);
-
-    if (
-      !this.minimapOffscreen ||
-      this.minimapOffscreen.width !== tilesSpan ||
-      this.minimapOffscreen.height !== tilesSpan
-    ) {
-      this.minimapOffscreen = document.createElement('canvas');
-      this.minimapOffscreen.width = tilesSpan;
-      this.minimapOffscreen.height = tilesSpan;
-      this.minimapOffCtx = this.minimapOffscreen.getContext('2d');
-      if (this.minimapOffCtx) {
-        this.minimapImageData = this.minimapOffCtx.createImageData(tilesSpan, tilesSpan);
-        this.minimapPixels32 = new Uint32Array(this.minimapImageData.data.buffer);
-      }
-    }
-
-    if (this.minimapOffCtx && this.minimapImageData && this.minimapPixels32 && this.minimapOffscreen) {
-      const pixels = this.minimapPixels32;
-      pixels.fill(MINIMAP_BG_ABGR);
-
-      const minTx = ptx - tilesHalf;
-      const minTy = pty - tilesHalf;
-      const maxTx = minTx + tilesSpan - 1;
-      const maxTy = minTy + tilesSpan - 1;
-
-      const minCx = worldToChunkCoord(minTx);
-      const maxCx = worldToChunkCoord(maxTx);
-      const minCy = worldToChunkCoord(minTy);
-      const maxCy = worldToChunkCoord(maxTy);
-
-      for (let cy = minCy; cy <= maxCy; cy++) {
-        const baseTy = cy * CHUNK_SIZE;
-        const startLy = Math.max(0, minTy - baseTy);
-        const endLy = Math.min(CHUNK_SIZE - 1, maxTy - baseTy);
-        for (let cx = minCx; cx <= maxCx; cx++) {
-          const entry = this.exploredMapChunks.get(chunkKey(cx, cy));
-          if (!entry) continue;
-          const colors = entry.colors;
-          const baseTx = cx * CHUNK_SIZE;
-          const startLx = Math.max(0, minTx - baseTx);
-          const endLx = Math.min(CHUNK_SIZE - 1, maxTx - baseTx);
-
-          for (let ly = startLy; ly <= endLy; ly++) {
-            const dstRow = (baseTy + ly - minTy) * tilesSpan;
-            const srcRow = ly * CHUNK_SIZE;
-            for (let lx = startLx; lx <= endLx; lx++) {
-              const col = colors[srcRow + lx];
-              if (col !== 0) {
-                pixels[dstRow + (baseTx + lx - minTx)] = col;
-              }
-            }
-          }
-        }
-      }
-
-      this.minimapOffCtx.putImageData(this.minimapImageData, 0, 0);
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(this.minimapOffscreen, 0, 0, size, size);
-    } else {
-      ctx.fillStyle = '#090b10';
-      ctx.fillRect(0, 0, size, size);
-    }
-
-    // Active enemies on minimap
-    for (const e of this.enemies) {
-      if (e.state === 'dying') continue;
-      const ex = (Math.floor(e.x) - ptx + tilesHalf) * scale;
-      const ey = (Math.floor(e.y) - pty + tilesHalf) * scale;
-      if (ex >= 0 && ex < size && ey >= 0 && ey < size) {
-        ctx.fillStyle = e.isBoss ? '#f43f5e' : '#fb7185';
-        const s = e.isBoss ? 5 : 3;
-        ctx.fillRect(ex - 1, ey - 1, s, s);
-      }
-    }
-
-    const coreDx = (0 - ptx + tilesHalf) * scale;
-    const coreDy = (0 - pty + tilesHalf) * scale;
-    if (coreDx >= 0 && coreDx < size && coreDy >= 0 && coreDy < size) {
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillRect(coreDx - 1, coreDy - 1, 4, 4);
-    }
-
-    ctx.fillStyle = '#fef08a';
-    ctx.fillRect(half - 2, half - 2, 4, 4);
   }
 
   private buildBossSummaries(): BossStatusSummary[] {
