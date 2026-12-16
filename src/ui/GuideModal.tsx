@@ -328,7 +328,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
               <div className="bg-[#11151f] border border-[#fb923c]/30 rounded p-3.5 space-y-1.5">
                 <h3 className="text-xs sm:text-sm font-bold text-[#fdba74]">3. 2スロット調理 &amp; 満腹管理</h3>
                 <p className="text-xs text-[#c7beab] leading-relaxed">
-                  調理鍋(O)で2つの食材を組み合わせるとバフ付き料理が完成します。満腹度75以上を維持すると移動・採掘速度+5%の恩恵があり、25未満の飢餓状態では攻撃力が低下するため食料確保が重要です。
+                  調理鍋(O)で2つの食材を組み合わせるとバフ付き料理が完成します。満腹度75以上を維持すると攻撃力・最大HP +5%の恩恵があり、25未満の飢餓状態では攻撃力が低下するため食料確保が重要です。
                 </p>
               </div>
 
