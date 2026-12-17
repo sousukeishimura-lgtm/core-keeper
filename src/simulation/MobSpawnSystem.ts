@@ -8,9 +8,83 @@ export interface MobSpawnCandidate {
   enemyDefId: string;
 }
 
+interface WeightedMobEntry {
+  id: string;
+  weight: number;
+}
+
+const BIOME_MOB_POOLS: Partial<Record<BiomeId, readonly WeightedMobEntry[]>> = {
+  primordial_dirt: [
+    { id: 'slime_ling', weight: 0.7 },
+    { id: 'cavern_brute', weight: 0.3 },
+  ],
+  red_clay: [
+    { id: 'cavern_grub', weight: 0.6 },
+    { id: 'clay_spitter', weight: 0.4 },
+  ],
+  ancient_stone: [
+    { id: 'ruin_sentinel', weight: 0.75 },
+    { id: 'cavern_grub', weight: 0.25 },
+  ],
+  jade_forest: [
+    { id: 'jade_stalker', weight: 0.8 },
+    { id: 'ruin_sentinel', weight: 0.2 },
+  ],
+  sunken_sea: [
+    { id: 'sunken_crab', weight: 0.8 },
+    { id: 'ruin_sentinel', weight: 0.2 },
+  ],
+  scorching_desert: [
+    { id: 'desert_scorpion', weight: 0.8 },
+    { id: 'ruin_sentinel', weight: 0.2 },
+  ],
+  starlight_frontier: [
+    { id: 'crystal_golem', weight: 0.8 },
+    { id: 'ruin_sentinel', weight: 0.2 },
+  ],
+  fossil_passage: [
+    { id: 'fossil_hound', weight: 0.8 },
+    { id: 'crystal_golem', weight: 0.2 },
+  ],
+  void_reach: [
+    { id: 'void_wraith', weight: 0.8 },
+    { id: 'crystal_golem', weight: 0.2 },
+  ],
+};
+
+const OUTER_BIOMES = new Set<BiomeId>([
+  'jade_forest',
+  'sunken_sea',
+  'scorching_desert',
+  'starlight_frontier',
+  'fossil_passage',
+  'void_reach',
+]);
+
+// Deterministic offsets within 2–3 tiles for pack member placement around the cell anchor
+const PACK_OFFSETS: readonly [number, number][] = [
+  [2, 0],
+  [-2, 0],
+  [0, 2],
+  [0, -2],
+  [2, 2],
+  [-2, 2],
+  [2, -2],
+  [-2, -2],
+  [3, 1],
+  [-3, 1],
+  [1, 3],
+  [-1, -3],
+  [1, -2],
+  [-1, 2],
+  [2, -1],
+  [-2, 1],
+];
+
 /**
  * Exact Section 4.1 16x16 Mob Spawn Grid:
- * Evaluates 16x16 cells within 208 tiles of the player on a 20-minute (1,200s) cycle.
+ * Evaluates 16x16 cells within 208 tiles of the player on a 20-minute (1,200s) cycle,
+ * spawning biome-specific packs while enforcing global mob cap and sanctuary safety radius.
  */
 export class MobSpawnSystem {
   private cellLastSpawn = new Map<string, number>();
@@ -21,23 +95,28 @@ export class MobSpawnSystem {
     return { mx, my, key: `${mx},${my}` };
   }
 
-  public static pickEnemyForBiome(biomeId: BiomeId): string | null {
-    switch (biomeId) {
-      case 'primordial_dirt':
-        return 'slime_ling';
-      case 'red_clay':
-        return 'cavern_grub';
-      case 'ancient_stone':
-      case 'jade_forest':
-      case 'sunken_sea':
-      case 'scorching_desert':
-      case 'starlight_frontier':
-      case 'fossil_passage':
-      case 'void_reach':
-        return 'ruin_sentinel';
-      default:
-        return null;
+  public static getBiomeEnemyPool(biomeId: BiomeId): string[] {
+    const pool = BIOME_MOB_POOLS[biomeId];
+    return pool ? pool.map((entry) => entry.id) : [];
+  }
+
+  public static pickEnemyForBiome(biomeId: BiomeId, rng: () => number = Math.random): string | null {
+    const pool = BIOME_MOB_POOLS[biomeId];
+    if (!pool || pool.length === 0) return null;
+    if (pool.length === 1) return pool[0].id;
+
+    let roll = rng();
+    if (!Number.isFinite(roll) || roll < 0) roll = 0;
+    if (roll >= 1) roll = 0.999999;
+
+    let accum = 0;
+    for (let i = 0; i < pool.length; i++) {
+      accum += pool[i].weight;
+      if (roll < accum) {
+        return pool[i].id;
+      }
     }
+    return pool[pool.length - 1].id;
   }
 
   /**
@@ -49,7 +128,7 @@ export class MobSpawnSystem {
 
   /**
    * Checks 16x16 spawn cells in concentric rings out to 208 tiles (default) and returns
-   * spawn candidates for cells whose 20-minute cycle has elapsed.
+   * pack spawn candidates for cells whose 20-minute cycle has elapsed.
    * Evicts expired cooldown entries so memory never grows unboundedly.
    */
   public evaluateSpawns(params: {
@@ -71,7 +150,7 @@ export class MobSpawnSystem {
       }
     }
 
-    const maxMobs = params.maxRegularMobs ?? 12;
+    const maxMobs = params.maxRegularMobs ?? 28;
     if (params.activeRegularMobCount >= maxMobs) return [];
 
     const rng = params.rng ?? Math.random;
@@ -100,19 +179,51 @@ export class MobSpawnSystem {
         return true;
       }
 
-      // Try up to 4 random spots inside this 16x16 cell
+      // Try up to 4 random anchor spots inside this 16x16 cell
       for (let attempt = 0; attempt < 4; attempt++) {
         const tx = mx * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
         const ty = my * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
         const tileDist = Math.hypot(tx - params.playerX, ty - params.playerY);
         if (tileDist < 11 || tileDist > radius) continue;
+        if (Math.hypot(tx, ty) <= 12) continue;
         if (!params.isWalkable(tx, ty)) continue;
 
-        const enemyDefId = MobSpawnSystem.pickEnemyForBiome(params.getBiomeId(tx, ty));
-        if (!enemyDefId) continue;
+        const anchorBiome = params.getBiomeId(tx, ty);
+        const leadEnemyId = MobSpawnSystem.pickEnemyForBiome(anchorBiome, rng);
+        if (!leadEnemyId) continue;
 
+        // Mark 16x16 cell cooldown strictly once per triggered pack event
         this.cellLastSpawn.set(key, params.simTimeSec);
-        results.push({ cellKey: key, tx, ty, enemyDefId });
+        results.push({ cellKey: key, tx, ty, enemyDefId: leadEnemyId });
+
+        // Pack spawn: 2–3 mobs in inner biomes, 2–4 mobs in outer biomes (within maxMobs budget)
+        const isOuter = OUTER_BIOMES.has(anchorBiome);
+        const desiredPackSize = isOuter
+          ? 2 + Math.floor(rng() * 3) // 2..4
+          : 2 + Math.floor(rng() * 2); // 2..3
+        const remainingBudget = maxMobs - (params.activeRegularMobCount + results.length);
+        const extraToSpawn = Math.min(desiredPackSize - 1, remainingBudget);
+
+        if (extraToSpawn > 0) {
+          const startIdx = Math.floor(rng() * PACK_OFFSETS.length);
+          let spawnedExtra = 0;
+          for (let k = 0; k < PACK_OFFSETS.length && spawnedExtra < extraToSpawn; k++) {
+            const [ox, oy] = PACK_OFFSETS[(startIdx + k) % PACK_OFFSETS.length];
+            const ptx = tx + ox;
+            const pty = ty + oy;
+            const pDist = Math.hypot(ptx - params.playerX, pty - params.playerY);
+            if (pDist < 11 || pDist > radius) continue;
+            if (Math.hypot(ptx, pty) <= 12) continue;
+            if (!params.isWalkable(ptx, pty)) continue;
+
+            const packBiome = params.getBiomeId(ptx, pty);
+            const packEnemyId = MobSpawnSystem.pickEnemyForBiome(packBiome, rng);
+            if (!packEnemyId) continue;
+
+            results.push({ cellKey: key, tx: ptx, ty: pty, enemyDefId: packEnemyId });
+            spawnedExtra++;
+          }
+        }
         break;
       }
       return true;

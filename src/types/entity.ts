@@ -184,6 +184,7 @@ export interface ProjectileInstance {
   colorHex: string;
   armorIgnoring?: boolean;
   isCrit?: boolean;
+  skillId?: 'magic' | 'ranged';
 }
 
 export interface PlayerState {

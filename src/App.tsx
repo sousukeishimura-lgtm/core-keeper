@@ -480,6 +480,7 @@ export default function App() {
       {showDebug && (
         <DebugOverlay
           metrics={debugMetrics}
+          bossSummaries={hud.bossSummaries}
           onSetTimeScale={(scale) => engineRef.current?.setTimeScale(scale)}
           onTeleport={(tx, ty) => engineRef.current?.teleportTo(tx, ty, { bypassBarrierLock: true })}
           onGrantCombatKit={() => engineRef.current?.grantDevCombatKit()}

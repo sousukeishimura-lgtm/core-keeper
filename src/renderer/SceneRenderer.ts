@@ -857,6 +857,27 @@ export class SceneRenderer {
       }
     }
 
+    // High-tier regular enemy silhouette marker: small horns/crest spikes reusing shared unitConeGeo
+    if (!enemy.isBoss && (r >= 0.52 || enemy.maxHp >= 250)) {
+      const crownY =
+        enemy.policy === 'kiter'
+          ? r * 2.18
+          : enemy.policy === 'charger'
+            ? r * 1.48
+            : r * 1.32;
+      const hornL = new THREE.Mesh(this.unitConeGeo, accentMat);
+      hornL.scale.set(r * 0.18, r * 0.46, r * 0.18);
+      hornL.position.set(-r * 0.24, crownY, r * 0.05);
+      hornL.rotation.z = 0.26;
+      bodyGroup.add(hornL);
+
+      const hornR = new THREE.Mesh(this.unitConeGeo, accentMat);
+      hornR.scale.set(r * 0.18, r * 0.46, r * 0.18);
+      hornR.position.set(r * 0.24, crownY, r * 0.05);
+      hornR.rotation.z = -0.26;
+      bodyGroup.add(hornR);
+    }
+
     // Windup ground attack telegraph ring (shared ring & circle geometries)
     const telegraphGroup = new THREE.Group();
     telegraphGroup.visible = false;

@@ -84,8 +84,16 @@ function ensureMapColorLuts(): void {
   OVERLAY_MAP_COLOR_LUT[OverlayId.CookingPot] = hexToPackedAbgr('#fb923c');
   OVERLAY_MAP_COLOR_LUT[OverlayId.WoodBridge] = hexToPackedAbgr('#a17244');
   OVERLAY_MAP_COLOR_LUT[OverlayId.FeedingTrough] = hexToPackedAbgr('#d9a841');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.HardenedSap] = hexToPackedAbgr('#f59e0b');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.Generator] = hexToPackedAbgr('#0ea5e9');
   for (let ov = OverlayId.Furnace; ov <= OverlayId.WorkbenchSolar; ov++) {
     OVERLAY_MAP_COLOR_LUT[ov] = hexToPackedAbgr('#34d399');
+  }
+  for (let ov = OverlayId.OreBoulderCopper; ov <= OverlayId.OreBoulderCrimson; ov++) {
+    const def = getOverlayDef(ov as OverlayId);
+    if (def?.baseHex) {
+      OVERLAY_MAP_COLOR_LUT[ov] = hexToPackedAbgr(def.baseHex);
+    }
   }
 }
 

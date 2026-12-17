@@ -1,11 +1,12 @@
 const CACHE_NAME = 'abyssal-core-v1';
 const CORE_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
+const PRECACHE_ASSETS = [/* __PRECACHE_ASSETS__ */];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(CORE_SHELL))
+      .then((cache) => cache.addAll([...CORE_SHELL, ...PRECACHE_ASSETS]))
       .then(() => self.skipWaiting()),
   );
 });
@@ -44,9 +45,35 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Non-hashed root shell assets use Stale-While-Revalidate so updates propagate promptly
+  const isNonHashedShellAsset =
+    url.pathname.endsWith('/icon.svg') || url.pathname.endsWith('/manifest.webmanifest');
+  if (isNonHashedShellAsset) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          const networkFetch = fetch(req)
+            .then((res) => {
+              if (res.ok) {
+                void cache.put(req, res.clone());
+              }
+              return res;
+            })
+            .catch(() => cached);
+          if (cached) {
+            event.waitUntil(networkFetch);
+            return cached;
+          }
+          return networkFetch;
+        }),
+      ),
+    );
+    return;
+  }
+
+  // Content-hashed build assets (/assets/*) and static media use Cache-First
   const isStaticAsset =
-    url.pathname.includes('/assets/') ||
-    /\.(js|css|svg|png|webp|woff2|webmanifest)$/i.test(url.pathname);
+    url.pathname.includes('/assets/') || /\.(js|css|svg|png|webp|woff2|wasm)$/i.test(url.pathname);
   if (isStaticAsset) {
     event.respondWith(
       caches.match(req).then((cached) => {

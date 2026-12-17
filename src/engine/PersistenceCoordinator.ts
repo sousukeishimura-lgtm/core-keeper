@@ -47,6 +47,7 @@ export interface SaveSnapshotResult {
 export class PersistenceCoordinator {
   private readonly saveManager: SaveManagerLike;
   private readonly inFlightChunkFallbacks = new Map<string, Promise<Uint32Array | null>>();
+  private readonly inFlightPersistedLoads = new Map<string, Promise<Uint32Array | null>>();
 
   constructor(saveManager: SaveManagerLike = new SaveManager()) {
     this.saveManager = saveManager;
@@ -94,6 +95,51 @@ export class PersistenceCoordinator {
       this.inFlightChunkFallbacks.delete(key);
     });
     this.inFlightChunkFallbacks.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Queries OPFS via the world Web Worker first when available; only falls back to
+   * IndexedDB when the worker reports `fromStorage === false`, times out, or errors.
+   * Deduplicates concurrent calls per chunk key.
+   */
+  public loadPersistedChunk(
+    worldId: string,
+    cx: number,
+    cy: number,
+    bridge: WorkerPersistenceBridge,
+    timeoutMs = 2500,
+  ): Promise<Uint32Array | null> {
+    const key = `${worldId}:${cx},${cy}`;
+    const existing = this.inFlightPersistedLoads.get(key);
+    if (existing) {
+      return existing;
+    }
+    const promise = (async (): Promise<Uint32Array | null> => {
+      if (bridge.isOpfsWorkerReady()) {
+        try {
+          const res = await bridge.sendWorkerRequest(
+            {
+              type: 'LOAD_OR_GENERATE_CHUNK',
+              requestId: bridge.nextRequestId(),
+              cx,
+              cy,
+            },
+            undefined,
+            timeoutMs,
+          );
+          if (res && res.type === 'CHUNK_DATA' && res.fromStorage) {
+            return new Uint32Array(res.buffer);
+          }
+        } catch {
+          // Fall through to IndexedDB fallback
+        }
+      }
+      return this.loadChunkFallback(worldId, cx, cy);
+    })().finally(() => {
+      this.inFlightPersistedLoads.delete(key);
+    });
+    this.inFlightPersistedLoads.set(key, promise);
     return promise;
   }
 

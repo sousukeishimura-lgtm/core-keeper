@@ -69,6 +69,17 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
       hud.craftStationTier,
     );
     if (categoryFilter === 'all') return base;
+    if (categoryFilter === 'ranch') {
+      return base.filter(
+        (r) => r.category === 'ranch' || getItemDef(r.outputItemId)?.category === 'bomb',
+      );
+    }
+    if (categoryFilter === 'build') {
+      return base.filter(
+        (r) =>
+          r.category === 'build' || r.outputItemId === 'slime_potion' || r.category === 'material',
+      );
+    }
     return base.filter((r) => r.category === categoryFilter);
   }, [hud.craftStationKind, hud.craftStationTier, categoryFilter]);
 

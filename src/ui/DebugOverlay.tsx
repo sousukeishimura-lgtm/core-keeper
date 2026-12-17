@@ -1,8 +1,9 @@
-import React from 'react';
-import { DebugMetrics } from '../types/entity';
+import React, { useMemo } from 'react';
+import { BossStatusSummary, DebugMetrics } from '../types/entity';
 
 interface DebugOverlayProps {
   metrics: DebugMetrics;
+  bossSummaries: BossStatusSummary[];
   onSetTimeScale: (scale: number) => void;
   onTeleport: (tx: number, ty: number) => void;
   onGrantCombatKit: () => void;
@@ -14,13 +15,10 @@ interface DebugOverlayProps {
   onClose: () => void;
 }
 
-const TELEPORT_PRESETS: { label: string; x: number; y: number }[] = [
-  { label: 'コア聖域 (0, 3)', x: 0, y: 3 },
-  { label: 'ボス1: ゲルモナス', x: 0, y: -56 },
-  { label: 'ボス2: ヴォルモース', x: 165, y: 22 },
-  { label: 'ボス3: アルカノン', x: -250, y: -10 },
-  { label: '大障壁 (460, 0)', x: 460, y: 0 },
-  { label: '虚無領域 (1420, 0)', x: 1420, y: 0 },
+const ARC1_BOSS_SLOTS: { id: string; label: string; fallbackX: number; fallbackY: number }[] = [
+  { id: 'boss_glurch_slime', label: 'ボス1: ゲルモナス', fallbackX: 0, fallbackY: -56 },
+  { id: 'boss_ghorm_worm', label: 'ボス2: ヴォルモース', fallbackX: 165, fallbackY: 22 },
+  { id: 'boss_malugaz_mage', label: 'ボス3: アルカノン', fallbackX: -250, fallbackY: -10 },
 ];
 
 /**
@@ -28,6 +26,7 @@ const TELEPORT_PRESETS: { label: string; x: number; y: number }[] = [
  */
 export const DebugOverlay: React.FC<DebugOverlayProps> = ({
   metrics,
+  bossSummaries,
   onSetTimeScale,
   onTeleport,
   onGrantCombatKit,
@@ -38,6 +37,30 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
   onGrantPhase5Kit,
   onClose,
 }) => {
+  const teleportPresets = useMemo(() => {
+    const summaryById = new Map<string, BossStatusSummary>();
+    for (const b of bossSummaries) {
+      summaryById.set(b.id, b);
+    }
+    const bossButtons = ARC1_BOSS_SLOTS.map((slot) => {
+      const summary = summaryById.get(slot.id);
+      const x = summary ? Math.round(summary.anchorX) : slot.fallbackX;
+      const y = summary ? Math.round(summary.anchorY + 8) : slot.fallbackY;
+      return {
+        key: slot.id,
+        label: `${slot.label} (${x},${y})`,
+        x,
+        y,
+      };
+    });
+    return [
+      { key: 'core', label: 'コア聖域 (0, 3)', x: 0, y: 3 },
+      ...bossButtons,
+      { key: 'barrier', label: '大障壁 (460, 0)', x: 460, y: 0 },
+      { key: 'void', label: '虚無領域 (1420, 0)', x: 1420, y: 0 },
+    ];
+  }, [bossSummaries]);
+
   return (
     <div className="fixed top-4 left-[284px] z-40 abyss-panel rounded-md p-3 w-[320px] text-xs space-y-2.5 pointer-events-auto">
       <div className="flex items-center justify-between border-b border-[#c89a4b]/25 pb-1.5">
@@ -90,10 +113,12 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
       <div className="space-y-1.5 pt-1 border-t border-[#c89a4b]/20">
         <div className="text-[11px] text-[#b0a794]">ボス・バイオーム検証テレポート</div>
         <div className="grid grid-cols-2 gap-1">
-          {TELEPORT_PRESETS.map((tp) => (
+          {teleportPresets.map((tp) => (
             <button
-              key={tp.label}
+              key={tp.key}
               type="button"
+              data-testid={`debug-tp-${tp.key}`}
+              title={`${tp.label}`}
               onClick={() => onTeleport(tp.x, tp.y)}
               className="text-left px-2 py-1 rounded text-[11px] bg-[#161b24] hover:bg-[#232b3a] text-[#d9d2c2] truncate cursor-pointer"
             >

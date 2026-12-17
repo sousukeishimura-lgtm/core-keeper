@@ -1,4 +1,7 @@
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
+import { CHUNK_TILE_COUNT } from '../types/world';
+
+const EXPECTED_CHUNK_BYTE_LENGTH = CHUNK_TILE_COUNT * 4;
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -11,7 +14,12 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 function base64ToArrayBuffer(b64: string): ArrayBuffer {
-  const binary = atob(b64);
+  let binary: string;
+  try {
+    binary = atob(b64);
+  } catch {
+    throw new Error('チャンクデータのBase64デコードに失敗しました');
+  }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -65,18 +73,66 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
     text = new TextDecoder().decode(bytes);
   }
 
-  const parsed = JSON.parse(text) as ExportedSaveBundle;
-  if (parsed.format !== 'abyssal-core-save-v1' || !parsed.meta || !Array.isArray(parsed.chunks)) {
+  let parsed: ExportedSaveBundle;
+  try {
+    parsed = JSON.parse(text) as ExportedSaveBundle;
+  } catch {
+    throw new Error('セーブデータのJSON解析に失敗しました');
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.format !== 'abyssal-core-save-v1' ||
+    !parsed.meta ||
+    typeof parsed.meta !== 'object' ||
+    !Array.isArray(parsed.chunks)
+  ) {
     throw new Error('無効なセーブデータ形式です');
+  }
+
+  const seed = parsed.meta.config?.seed;
+  if (typeof seed !== 'number' || !Number.isFinite(seed)) {
+    throw new Error('無効なワールドシード値が含まれています');
+  }
+
+  const player = parsed.meta.player;
+  if (
+    !player ||
+    typeof player !== 'object' ||
+    !Array.isArray(player.hotbar) ||
+    !Array.isArray(player.inventory)
+  ) {
+    throw new Error('プレイヤーデータが破損または欠落しています');
+  }
+
+  const decodedChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
+  for (const c of parsed.chunks) {
+    if (
+      !c ||
+      typeof c !== 'object' ||
+      !Number.isInteger(c.cx) ||
+      !Number.isInteger(c.cy) ||
+      typeof c.base64 !== 'string'
+    ) {
+      throw new Error('チャンク座標またはデータ形式が不正です');
+    }
+    const buffer = base64ToArrayBuffer(c.base64);
+    if (buffer.byteLength !== EXPECTED_CHUNK_BYTE_LENGTH) {
+      throw new Error(
+        `チャンク (${c.cx}, ${c.cy}) のサイズが不正です (${buffer.byteLength}B / 期待値 ${EXPECTED_CHUNK_BYTE_LENGTH}B)`,
+      );
+    }
+    decodedChunks.push({
+      cx: c.cx,
+      cy: c.cy,
+      buffer,
+    });
   }
 
   return {
     meta: parsed.meta,
-    chunks: parsed.chunks.map((c) => ({
-      cx: c.cx,
-      cy: c.cy,
-      buffer: base64ToArrayBuffer(c.base64),
-    })),
+    chunks: decodedChunks,
   };
 }
 

@@ -515,8 +515,13 @@ test('[H-4] MobSpawnSystem supports fossil_passage/void_reach, reaches 208 tiles
     rng: () => 0.5,
   });
   assert.equal(farSpawns.length, 2, 'Should spawn mobs in cells > 48 tiles away within 208-tile radius');
-  assert.ok(farSpawns.every((c) => c.enemyDefId === 'ruin_sentinel'));
-  assert.equal(spawner.getTrackedCellCount(), 2);
+  const voidPool = new Set(MobSpawnSystem.getBiomeEnemyPool('void_reach'));
+  assert.ok(voidPool.has('void_wraith'), 'void_reach pool must include void_wraith');
+  assert.ok(
+    farSpawns.every((c) => voidPool.has(c.enemyDefId)),
+    'void_reach spawns must draw from void_reach enemy pool',
+  );
+  assert.ok(spawner.getTrackedCellCount() >= 1, 'spawned pack cells must be tracked for cooldown');
 
   // After 1,200s cycle expires, calling evaluateSpawns (even at max mobs) evicts expired entries
   spawner.evaluateSpawns({

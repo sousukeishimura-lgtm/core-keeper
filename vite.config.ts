@@ -3,6 +3,11 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {
+  collectBuildAssetUrls,
+  computeSwCacheVersion,
+  injectSwPrecache,
+} from './src/storage/SwPrecache';
 
 export default defineConfig(() => {
   return {
@@ -25,6 +30,27 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      // Injects built dist/assets/* URLs and a build-specific cache version into dist/sw.js
+      {
+        name: 'inject-sw-precache',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          const swPath = path.resolve(distDir, 'sw.js');
+          if (!fs.existsSync(swPath)) {
+            return;
+          }
+          const assetsDir = path.resolve(distDir, 'assets');
+          const assetUrls = collectBuildAssetUrls(assetsDir);
+          const version = computeSwCacheVersion(assetUrls);
+          const swSource = fs.readFileSync(swPath, 'utf8');
+          const updated = injectSwPrecache(swSource, assetUrls, version);
+          fs.writeFileSync(swPath, updated, 'utf8');
         },
       },
     ],

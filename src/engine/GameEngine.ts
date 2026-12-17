@@ -164,7 +164,7 @@ const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = 5.4;
 const PLAYER_RADIUS = 0.28;
 const WORLD_ID = 'default';
-const MAX_ATTACK_TOKENS = 3;
+const MAX_ATTACK_TOKENS = 6;
 
 export type SlotLocationRef =
   | { container: 'hotbar'; index: number }
@@ -221,7 +221,11 @@ export class GameEngine {
   private lastWorkerMs = 0;
   private opfsAvailable = false;
   private bootstrapDone = false;
+  private bootstrapGeneration = 0;
   private userRequestedStart = false;
+  private lastPageLeaveSaveMs = 0;
+  private readonly handleVisibilityChange: () => void;
+  private readonly handlePageHide: () => void;
 
   private phase: GamePhase = 'title';
   private activeModal: ActiveModal = 'none';
@@ -320,6 +324,7 @@ export class GameEngine {
   private placementDir: Direction = 1;
   private lastAutomationLightingVersion = -1;
   private automationActorsBuffer: Array<{ x: number; y: number }> = [];
+  private automationActorPool: Array<{ x: number; y: number }> = [];
   private automationTickContext: AutomationTickContext;
   private touchModeActive = false;
 
@@ -328,6 +333,13 @@ export class GameEngine {
   private cachedChestsSnapshot: ChestEntity[] | null = null;
   private cachedSkillsSnapshot: PlayerState['skills'] | null = null;
   private cachedPouchesSnapshot: PlayerPouchesState | null = null;
+  private cachedNearbyChestCount: number | null = null;
+  private cachedAncientCoins: number | null = null;
+  private cachedCookingCodexSnapshot: HudSnapshot['cookingCodex'] | null = null;
+  private cachedCattleSnapshot: HudSnapshot['cattle'] | null = null;
+  private cachedTroughsSnapshot: HudSnapshot['troughs'] | null = null;
+  private cachedSapsSnapshot: HudSnapshot['saps'] | null = null;
+  private cachedAutomationSummary: HudSnapshot['automationSummary'] | null = null;
 
   // Phase 5: 7-Species Cattle Ranching, 4 Scrollable Pouches, Bombs & Toggleable Boss Souls
   private pouches: PlayerPouchesState = createInitialPouches('small');
@@ -383,6 +395,25 @@ export class GameEngine {
       },
       onUserGesture: () => this.audio.unlock(),
     });
+
+    const triggerBackgroundSave = () => {
+      if (this.destroyed || !this.bootstrapDone) return;
+      const now = Date.now();
+      if (now - this.lastPageLeaveSaveMs < 3000) return;
+      if (this.lastSavedAt !== null && now - this.lastSavedAt < 3000) return;
+      this.lastPageLeaveSaveMs = now;
+      void this.saveAll(false);
+    };
+    this.handleVisibilityChange = () => {
+      if (document.hidden) {
+        triggerBackgroundSave();
+      }
+    };
+    this.handlePageHide = () => {
+      triggerBackgroundSave();
+    };
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    window.addEventListener('pagehide', this.handlePageHide);
 
     this.initWorker();
     void this.bootstrapPersistence(autoStart);
@@ -464,7 +495,27 @@ export class GameEngine {
             return;
           }
           const cells = new Uint32Array(msg.buffer);
+          const existing = this.chunks.get(key);
+          if (existing) {
+            if (msg.fromStorage) {
+              this.applyPersistedChunkCells(existing, cells);
+            } else {
+              const myGen = this.bootstrapGeneration;
+              void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
+                if (!idbCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
+                this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+              });
+            }
+            return;
+          }
           this.enqueueChunkInstall(msg.cx, msg.cy, cells, false);
+          if (!msg.fromStorage) {
+            const myGen = this.bootstrapGeneration;
+            void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
+              if (!idbCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
+              this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+            });
+          }
           return;
         } else if (msg.type === 'ERROR') {
           if (msg.requestId !== undefined) {
@@ -553,8 +604,43 @@ export class GameEngine {
     for (const [key, req] of Array.from(this.pendingChunks.entries())) {
       if (minAgeMs > 0 && now - req.requestedAt < minAgeMs) continue;
       this.pendingChunks.delete(key);
-      if (this.chunks.has(key) || this.pendingInstallKeys.has(key)) continue;
+      if (this.chunks.has(key)) {
+        const myGen = this.bootstrapGeneration;
+        void this.persistence.loadChunkFallback(WORLD_ID, req.cx, req.cy).then((savedCells) => {
+          if (!savedCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
+          this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
+        });
+        continue;
+      }
+      if (this.pendingInstallKeys.has(key)) continue;
       this.generateAndInstallChunkWithFallback(req.cx, req.cy, false);
+    }
+  }
+
+  private applyPersistedChunkCells(current: ChunkData, savedCells: Uint32Array): void {
+    if (PersistenceCoordinator.mergeFallbackChunkIntoActive(current, savedCells)) {
+      this.applyDepletedBouldersToChunk(current);
+      this.worldMap.syncChunk(current, this.resolveChestLabel);
+      this.worldMap.minimapDirty = true;
+      this.staticLightsDirty = true;
+      this.renderer.lighting.markDirty();
+    }
+  }
+
+  private applyOrQueuePersistedChunk(cx: number, cy: number, savedCells: Uint32Array): void {
+    const key = chunkKey(cx, cy);
+    const current = this.chunks.get(key);
+    if (current) {
+      this.applyPersistedChunkCells(current, savedCells);
+      return;
+    }
+    // If still waiting in the frame-paced install queue, replace its cells before installation
+    for (let q = 0; q < this.pendingChunkInstallQueue.length; q++) {
+      const entry = this.pendingChunkInstallQueue[q];
+      if (entry.cx === cx && entry.cy === cy) {
+        entry.cells = savedCells.slice();
+        break;
+      }
     }
   }
 
@@ -567,29 +653,14 @@ export class GameEngine {
     } else {
       this.enqueueChunkInstall(cx, cy, cells, false);
     }
-    // Asynchronously apply any IndexedDB-persisted edits for this chunk without losing explored bits
-    void this.persistence.loadChunkFallback(WORLD_ID, cx, cy).then((savedCells) => {
-      if (!savedCells || this.destroyed) return;
-      const current = this.chunks.get(key);
-      if (current) {
-        if (PersistenceCoordinator.mergeFallbackChunkIntoActive(current, savedCells)) {
-          this.applyDepletedBouldersToChunk(current);
-          this.worldMap.syncChunk(current, this.resolveChestLabel);
-          this.worldMap.minimapDirty = true;
-          this.staticLightsDirty = true;
-          this.renderer.lighting.markDirty();
-        }
-        return;
-      }
-      // If still waiting in the frame-paced install queue, replace its cells before installation
-      for (let q = 0; q < this.pendingChunkInstallQueue.length; q++) {
-        const entry = this.pendingChunkInstallQueue[q];
-        if (entry.cx === cx && entry.cy === cy) {
-          entry.cells = savedCells.slice();
-          break;
-        }
-      }
-    });
+    // Query OPFS worker first when available, falling back to IndexedDB on miss/timeout/error
+    const myGen = this.bootstrapGeneration;
+    void this.persistence
+      .loadPersistedChunk(WORLD_ID, cx, cy, this.workerBridge)
+      .then((savedCells) => {
+        if (!savedCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
+        this.applyOrQueuePersistedChunk(cx, cy, savedCells);
+      });
   }
 
   private postWorker(req: WorkerRequest, transfer?: Transferable[]): void {
@@ -628,10 +699,13 @@ export class GameEngine {
   }
 
   private async bootstrapPersistence(autoStart: boolean): Promise<void> {
+    const myGen = this.bootstrapGeneration;
     const info = await this.persistence.requestPersistentStorage();
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.storageUsedKb = info.usedKb;
 
     const saved = await this.persistence.loadWorldMeta(WORLD_ID);
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     if (saved) {
       this.hasExistingSave = true;
       this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...saved.config };
@@ -679,9 +753,6 @@ export class GameEngine {
       this.activeSoulIds = new Set(saved.activeSoulIds ?? []);
       this.greatBarrierUnlocked = Boolean(saved.greatBarrierUnlocked);
       this.pouches = normalizePouches(saved.player.pouches);
-      const restoredStats = this.getPlayerStats();
-      this.player.maxHp = restoredStats.maxHp;
-      this.player.hp = Math.min(this.player.hp, restoredStats.maxHp);
       if (saved.cattle) {
         this.cattleData = {
           cattle: (saved.cattle.cattle ?? []).map((c) => ({ ...c })),
@@ -689,9 +760,9 @@ export class GameEngine {
           saps: (saved.cattle.saps ?? []).map((s) => ({ ...s })),
         };
       }
-      const restoredWithSouls = this.getPlayerStats();
-      this.player.maxHp = restoredWithSouls.maxHp;
-      this.player.hp = Math.min(this.player.hp, restoredWithSouls.maxHp);
+      const restoredStats = this.getPlayerStats();
+      this.player.maxHp = restoredStats.maxHp;
+      this.player.hp = Math.min(this.player.hp, restoredStats.maxHp);
       if (saved.cookingPot) {
         this.cookingPot = {
           input1: saved.cookingPot.input1 ?? null,
@@ -720,7 +791,8 @@ export class GameEngine {
       config: this.worldConfig,
     });
 
-    await this.ensureSurroundingChunksImmediate();
+    await this.ensureSurroundingChunksImmediate(myGen);
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.ensureChunksAround(this.player.x, this.player.y, false);
     if (!saved?.automation) {
       this.seedStarterOreBoulders();
@@ -757,24 +829,51 @@ export class GameEngine {
 
   private seedInitialCavernSlimes(): void {
     const slimeDef = getEnemyDef('slime_ling');
+    const bruteDef = getEnemyDef('cavern_brute') ?? slimeDef;
     if (!slimeDef) return;
-    const spots: [number, number][] = [
-      [14, 10],
-      [-14, 12],
-      [8, -16],
+    // 7 initial regular mobs (6 slime_ling + 1 cavern_brute), strictly outside sanctuary radius (> 12 tiles)
+    const spots: { x: number; y: number; def: EnemyDef }[] = [
+      { x: 14, y: 10, def: slimeDef },
+      { x: -14, y: 12, def: slimeDef },
+      { x: 8, y: -16, def: slimeDef },
+      { x: -16, y: -12, def: slimeDef },
+      { x: 18, y: -6, def: slimeDef },
+      { x: -8, y: 17, def: slimeDef },
+      { x: 15, y: -14, def: bruteDef ?? slimeDef },
     ];
-    for (const [sx, sy] of spots) {
-      if (isTileWalkable(this.getTile(sx, sy))) {
-        this.spawnEnemy(slimeDef, sx + 0.5, sy + 0.5);
+    const searchOffsets: readonly [number, number][] = [
+      [0, 0],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+      [2, 0],
+      [-2, 0],
+      [0, 2],
+      [0, -2],
+    ];
+    for (const spot of spots) {
+      for (const [ox, oy] of searchOffsets) {
+        const tx = spot.x + ox;
+        const ty = spot.y + oy;
+        // Never spawn inside sanctuary safe radius (<= 12 tiles from core center)
+        if (Math.hypot(tx + 0.5, ty + 0.5) <= 12) continue;
+        if (isTileWalkable(this.getTile(tx, ty))) {
+          this.spawnEnemy(spot.def, tx + 0.5, ty + 0.5);
+          break;
+        }
       }
     }
   }
 
-  private async ensureSurroundingChunksImmediate(): Promise<void> {
+  private async ensureSurroundingChunksImmediate(expectedGen?: number): Promise<void> {
     const pcx = worldToChunkCoord(Math.floor(this.player.x));
     const pcy = worldToChunkCoord(Math.floor(this.player.y));
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
+        if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
+          return;
+        }
         const cx = pcx + dx;
         const cy = pcy + dy;
         const key = chunkKey(cx, cy);
@@ -793,12 +892,18 @@ export class GameEngine {
               undefined,
               2500,
             );
+            if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
+              return;
+            }
             if (res && res.type === 'CHUNK_DATA') {
               if (res.fromStorage) {
                 cells = new Uint32Array(res.buffer);
               } else {
                 // Worker generated fresh; check legacy IDB fallback in case OPFS had no file
                 const idbCells = await this.persistence.loadChunkFallback(WORLD_ID, cx, cy);
+                if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
+                  return;
+                }
                 cells = idbCells ? idbCells.slice() : new Uint32Array(res.buffer);
               }
             }
@@ -808,6 +913,9 @@ export class GameEngine {
         }
         if (!cells) {
           const fallback = await this.persistence.loadChunkFallback(WORLD_ID, cx, cy);
+          if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
+            return;
+          }
           cells = fallback ? fallback.slice() : generateChunkCells(cx, cy, this.worldConfig);
         }
         this.installChunk(cx, cy, cells, false);
@@ -1031,10 +1139,14 @@ export class GameEngine {
       void this.resetWorldWithSeed(this.worldConfig.seed, true);
       return;
     }
+    if (!this.bootstrapDone) {
+      return;
+    }
     this.setPhase('playing');
   }
 
   public async resetWorldWithSeed(seed: number, enterPlaying = true): Promise<void> {
+    const myGen = ++this.bootstrapGeneration;
     this.audio.unlock();
     this.worldConfig = {
       ...DEFAULT_WORLD_CONFIG,
@@ -1044,6 +1156,7 @@ export class GameEngine {
     this.persistence.saveSettings({ muted: this.audio.isMuted(), lastSeed: this.worldConfig.seed });
 
     await this.persistence.clearWorld(WORLD_ID);
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
     this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
 
@@ -1078,11 +1191,14 @@ export class GameEngine {
     this.openChestId = null;
     this.input.setModalOpen(false);
 
-    await this.ensureSurroundingChunksImmediate();
+    await this.ensureSurroundingChunksImmediate(myGen);
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.seedStarterOreBoulders();
     this.revealExplorationAround(this.player.x, this.player.y, 9);
     this.seedInitialCavernSlimes();
+    this.bootstrapDone = true;
     await this.saveAll(false);
+    if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.showToast(`新規ワールド生成 (Seed: ${this.worldConfig.seed})`);
     if (enterPlaying) {
       this.setPhase('playing');
@@ -1523,6 +1639,13 @@ export class GameEngine {
     this.cachedChestsSnapshot = null;
     this.cachedSkillsSnapshot = null;
     this.cachedPouchesSnapshot = null;
+    this.cachedNearbyChestCount = null;
+    this.cachedAncientCoins = null;
+    this.cachedCookingCodexSnapshot = null;
+    this.cachedCattleSnapshot = null;
+    this.cachedTroughsSnapshot = null;
+    this.cachedSapsSnapshot = null;
+    this.cachedAutomationSummary = null;
   }
 
   public getWorldMapRevision(): number {
@@ -2330,17 +2453,18 @@ export class GameEngine {
 
   public async importSaveFile(file: File): Promise<void> {
     try {
+      // Phase 1: Strictly parse, validate, and construct all normalized state in memory BEFORE
+      // touching any existing save data or live engine fields (non-destructive on failure).
       const { meta, chunks } = await this.persistence.parseImportFile(file);
-      await this.persistence.clearWorld(WORLD_ID);
-      await this.persistence.saveWorldMeta(meta);
 
-      this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...meta.config };
-      this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
-      this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
-
+      const nextWorldConfig: WorldConfig = {
+        ...DEFAULT_WORLD_CONFIG,
+        hardMode: false,
+        ...meta.config,
+      };
       const base = this.createDefaultPlayer();
       const restoredSkills = normalizeSkillsState(meta.player.skills);
-      this.player = {
+      const nextPlayer: PlayerState = {
         ...base,
         ...meta.player,
         loadouts: meta.player.loadouts ?? base.loadouts,
@@ -2355,30 +2479,34 @@ export class GameEngine {
         consumedPermanentHpIds: [...(meta.player.consumedPermanentHpIds ?? [])],
         activeFoodBuff: meta.player.activeFoodBuff ?? null,
         cookingCodex: [...(meta.player.cookingCodex ?? [])],
+        vx: 0,
+        vy: 0,
+        facingX: 0,
+        facingY: 1,
+        walkDistanceAccum: 0,
+        runXpDistAccum: 0,
+        swingTimer: 0,
+        invulnTimer: 0,
+        blocking: false,
       };
-      this.chests.clear();
-      for (const c of meta.chests ?? []) this.chests.set(c.id, c);
-      this.defeatedBossIds = new Set(meta.defeatedBossIds ?? []);
-      this.socketedCoreIds = new Set(meta.socketedCoreIds ?? []);
-      this.unlockedSoulIds = new Set(meta.unlockedSoulIds ?? []);
-      this.activeSoulIds = new Set(meta.activeSoulIds ?? []);
-      this.greatBarrierUnlocked = Boolean(meta.greatBarrierUnlocked);
-      this.pouches = normalizePouches(meta.player.pouches);
-      const importedStats = this.getPlayerStats();
-      this.player.maxHp = importedStats.maxHp;
-      this.player.hp = Math.min(this.player.hp, importedStats.maxHp);
-      this.cattleData = meta.cattle
+      const nextChests = new Map<string, ChestEntity>();
+      for (const c of meta.chests ?? []) {
+        nextChests.set(c.id, c);
+      }
+      const nextDefeatedBossIds = new Set(meta.defeatedBossIds ?? []);
+      const nextSocketedCoreIds = new Set(meta.socketedCoreIds ?? []);
+      const nextUnlockedSoulIds = new Set(meta.unlockedSoulIds ?? []);
+      const nextActiveSoulIds = new Set(meta.activeSoulIds ?? []);
+      const nextGreatBarrierUnlocked = Boolean(meta.greatBarrierUnlocked);
+      const nextPouches = normalizePouches(meta.player.pouches);
+      const nextCattleData: SavedCattleData = meta.cattle
         ? {
             cattle: (meta.cattle.cattle ?? []).map((c) => ({ ...c })),
             troughs: (meta.cattle.troughs ?? []).map((t) => ({ ...t })),
             saps: (meta.cattle.saps ?? []).map((s) => ({ ...s })),
           }
         : { cattle: [], troughs: [], saps: [] };
-      this.activeBombs = [];
-      const importedSoulStats = this.getPlayerStats();
-      this.player.maxHp = importedSoulStats.maxHp;
-      this.player.hp = Math.min(this.player.hp, importedSoulStats.maxHp);
-      this.cookingPot = meta.cookingPot
+      const nextCookingPot: CookingPotState = meta.cookingPot
         ? {
             input1: meta.cookingPot.input1 ?? null,
             input2: meta.cookingPot.input2 ?? null,
@@ -2387,8 +2515,38 @@ export class GameEngine {
             xpAwarded: Boolean(meta.cookingPot.xpAwarded),
           }
         : { input1: null, input2: null, outputDish: null, outputCount: 0, xpAwarded: false };
-      this.automation.deserialize(meta.automation);
-      this.depletedBoulderTiles = new Set(meta.depletedBoulderTiles ?? []);
+      const nextAutomation = new AutomationSystem();
+      nextAutomation.deserialize(meta.automation);
+      const nextDepletedBoulderTiles = new Set(meta.depletedBoulderTiles ?? []);
+
+      const importedStats = computePlayerStats(nextPlayer, Array.from(nextActiveSoulIds));
+      nextPlayer.maxHp = importedStats.maxHp;
+      nextPlayer.hp = Math.min(nextPlayer.hp, importedStats.maxHp);
+
+      // Phase 2: Validation & state normalization succeeded; cancel stale bootstrap and commit.
+      const myGen = ++this.bootstrapGeneration;
+      await this.persistence.clearWorld(WORLD_ID);
+      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+      await this.persistence.saveWorldMeta(meta);
+      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+
+      this.worldConfig = nextWorldConfig;
+      this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
+      this.postWorker({ type: 'INIT_WORLD', worldId: WORLD_ID, config: this.worldConfig });
+
+      this.player = nextPlayer;
+      this.chests = nextChests;
+      this.defeatedBossIds = nextDefeatedBossIds;
+      this.socketedCoreIds = nextSocketedCoreIds;
+      this.unlockedSoulIds = nextUnlockedSoulIds;
+      this.activeSoulIds = nextActiveSoulIds;
+      this.greatBarrierUnlocked = nextGreatBarrierUnlocked;
+      this.pouches = nextPouches;
+      this.cattleData = nextCattleData;
+      this.activeBombs = [];
+      this.cookingPot = nextCookingPot;
+      this.automation = nextAutomation;
+      this.depletedBoulderTiles = nextDepletedBoulderTiles;
       this.mobSpawner.reset();
       this.playTimeSec = meta.playTimeSec ?? 0;
       this.hasExistingSave = true;
@@ -2422,8 +2580,11 @@ export class GameEngine {
         this.workerBridge,
         (cx, cy, cells) => this.installChunk(cx, cy, cells, false),
       );
+      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
 
-      await this.ensureSurroundingChunksImmediate();
+      await this.ensureSurroundingChunksImmediate(myGen);
+      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+      this.bootstrapDone = true;
       this.revealExplorationAround(this.player.x, this.player.y, 9);
       this.showToast('セーブデータを復元しました');
       this.setPhase('playing');
@@ -2497,8 +2658,14 @@ export class GameEngine {
 
         const isCurrentChunk = dx === 0 && dy === 0;
         if (syncImmediate || isCurrentChunk) {
-          this.pendingChunks.delete(key);
-          this.generateAndInstallChunkWithFallback(cx, cy, true);
+          if (this.pendingChunks.has(key)) {
+            // Worker request is already in flight; install temporary generated chunk so
+            // current tile collision is immediate without issuing a duplicate Worker query.
+            const cells = generateChunkCells(cx, cy, this.worldConfig);
+            this.installChunk(cx, cy, cells, false);
+          } else {
+            this.generateAndInstallChunkWithFallback(cx, cy, true);
+          }
         } else if (!this.worker) {
           this.pendingChunks.delete(key);
           this.generateAndInstallChunkWithFallback(cx, cy, false);
@@ -2891,7 +3058,7 @@ export class GameEngine {
     }
 
     // 3. Mob Spawn Grid (16x16 cells within 208 tiles, 1200s cycle) & Arc 1 Boss check
-    if (this.simTimeSec - this.lastSpawnEvalSec >= 2.5) {
+    if (this.simTimeSec - this.lastSpawnEvalSec >= 1.8) {
       this.lastSpawnEvalSec = this.simTimeSec;
       this.flushPendingChunksSync(600);
       this.ensureNearbyBossesSpawned();
@@ -2901,6 +3068,7 @@ export class GameEngine {
         playerY: this.player.y,
         simTimeSec: this.simTimeSec,
         activeRegularMobCount: regularCount,
+        maxRegularMobs: 28,
         getBiomeId: (tx, ty) => getBiomeAt(tx, ty, this.worldConfig).id,
         isWalkable: (tx, ty) => isTileWalkable(this.getTile(tx, ty)),
       });
@@ -3234,14 +3402,27 @@ export class GameEngine {
   }
 
   private getAutomationTickContext(): AutomationTickContext {
-    this.automationActorsBuffer.length = 0;
-    this.automationActorsBuffer.push({ x: this.player.x, y: this.player.y });
+    let count = 0;
+    const setActor = (x: number, y: number) => {
+      let entry = this.automationActorPool[count];
+      if (!entry) {
+        entry = { x, y };
+        this.automationActorPool[count] = entry;
+      } else {
+        entry.x = x;
+        entry.y = y;
+      }
+      this.automationActorsBuffer[count] = entry;
+      count++;
+    };
+    setActor(this.player.x, this.player.y);
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (e.state !== 'dying') {
-        this.automationActorsBuffer.push({ x: e.x, y: e.y });
+        setActor(e.x, e.y);
       }
     }
+    this.automationActorsBuffer.length = count;
     this.automationTickContext.droppedItems = this.droppedItems;
     this.automationTickContext.chests = this.chests;
     this.automationTickContext.greatBarrierUnlocked = this.greatBarrierUnlocked;
@@ -3346,10 +3527,20 @@ export class GameEngine {
         if (canAttack) {
           e.state = 'windup';
           e.stateTimer = def.windupSec;
-          e.telegraphX = e.policy === 'boss_slime' ? this.player.x : e.x + nx * Math.min(dist, 2.2);
-          e.telegraphY = e.policy === 'boss_slime' ? this.player.y : e.y + ny * Math.min(dist, 2.2);
-          e.telegraphRadius =
-            e.policy === 'boss_slime' ? 2.8 : e.policy === 'boss_worm' ? 2.1 : e.isBoss ? 2.2 : 1.15;
+          if (e.policy === 'boss_slime') {
+            e.telegraphX = this.player.x;
+            e.telegraphY = this.player.y;
+            e.telegraphRadius = 2.8;
+          } else if (e.policy === 'charger') {
+            e.telegraphX = e.x + nx * Math.min(dist, 3.0);
+            e.telegraphY = e.y + ny * Math.min(dist, 3.0);
+            e.telegraphRadius = 1.45;
+          } else {
+            e.telegraphX = e.x + nx * Math.min(dist, 2.2);
+            e.telegraphY = e.y + ny * Math.min(dist, 2.2);
+            e.telegraphRadius =
+              e.policy === 'boss_worm' ? 2.1 : e.isBoss ? 2.2 : 1.15;
+          }
           activeAttackTokens++;
           continue;
         }
@@ -3373,6 +3564,32 @@ export class GameEngine {
           targetVx = (nx * 0.75 + Math.cos(e.orbitAngle) * 0.45) * e.speed;
           targetVy = (ny * 0.75 + Math.sin(e.orbitAngle) * 0.45) * e.speed;
         }
+
+        // Zero-allocation scalar soft separation force so packs fan out and flank instead of stacking
+        let sepX = 0;
+        let sepY = 0;
+        for (let j = 0; j < this.enemies.length; j++) {
+          if (j === i) continue;
+          const other = this.enemies[j];
+          if (other.state === 'dying') continue;
+          const ox = e.x - other.x;
+          const oy = e.y - other.y;
+          const minDist = e.radius + other.radius + 0.35;
+          const dSq = ox * ox + oy * oy;
+          if (dSq < minDist * minDist) {
+            if (dSq > 1e-6) {
+              const d = Math.sqrt(dSq);
+              const push = ((minDist - d) / minDist) * 2.8;
+              sepX += (ox / d) * push;
+              sepY += (oy / d) * push;
+            } else {
+              sepX += (i & 1 ? 1 : -1) * 1.2;
+              sepY += (i & 2 ? 1 : -1) * 1.2;
+            }
+          }
+        }
+        targetVx += sepX;
+        targetVy += sepY;
 
         e.vx += (targetVx - e.vx) * 0.25;
         e.vy += (targetVy - e.vy) * 0.25;
@@ -3402,7 +3619,41 @@ export class GameEngine {
   private executeEnemyAttack(e: EnemyInstance, def: EnemyDef, nx: number, ny: number): void {
     if (e.policy === 'kiter') {
       e.stateTimer = 0.15;
-      this.spawnProjectile(false, e.x, e.y, nx * 8.5, ny * 8.5, e.damage, 0.26, def.primaryHex);
+      // Predictive lead aiming based on player's current velocity
+      const distToPlayer = Math.hypot(this.player.x - e.x, this.player.y - e.y);
+      const leadSec = Math.min(0.45, distToPlayer / 14);
+      const leadDx = this.player.x + this.player.vx * leadSec - e.x;
+      const leadDy = this.player.y + this.player.vy * leadSec - e.y;
+      const baseAngle = Math.atan2(leadDy, leadDx);
+      if (def.damage >= 55) {
+        // High-tier ranged mobs (desert_scorpion, void_wraith) fire a 3-way spread
+        const projSpeed = 9.0;
+        const offsets = [-0.22, 0, 0.22];
+        for (let k = 0; k < offsets.length; k++) {
+          const a = baseAngle + offsets[k];
+          this.spawnProjectile(
+            false,
+            e.x,
+            e.y,
+            Math.cos(a) * projSpeed,
+            Math.sin(a) * projSpeed,
+            e.damage,
+            0.27,
+            def.primaryHex,
+          );
+        }
+      } else {
+        this.spawnProjectile(
+          false,
+          e.x,
+          e.y,
+          Math.cos(baseAngle) * 8.5,
+          Math.sin(baseAngle) * 8.5,
+          e.damage,
+          0.26,
+          def.primaryHex,
+        );
+      }
     } else if (e.policy === 'boss_mage' || e.policy === 'boss_titan') {
       e.stateTimer = 0.2;
       const baseAngle = Math.atan2(ny, nx);
@@ -3471,17 +3722,17 @@ export class GameEngine {
         this.applyDamageToPlayer(e.damage, false, true);
       }
     } else if (e.policy === 'boss_worm' || e.policy === 'boss_dragon' || e.policy === 'charger') {
-      const burst = e.policy === 'boss_dragon' ? 12.8 : e.isBoss ? 11.5 : 8.5;
+      const burst = e.policy === 'boss_dragon' ? 12.8 : e.isBoss ? 11.5 : 10.2;
       e.vx = nx * burst;
       e.vy = ny * burst;
-      e.stateTimer = e.isBoss ? 0.45 : 0.28;
+      e.stateTimer = e.isBoss ? 0.45 : 0.3;
       if (e.policy === 'boss_dragon') {
         this.spawnProjectile(false, e.x, e.y, nx * 10.5, ny * 10.5, e.damage * 0.85, 0.34, def.accentHex);
       }
     } else {
       // Leaper hop lunge
-      e.vx = nx * 7.8;
-      e.vy = ny * 7.8;
+      e.vx = nx * 9.2;
+      e.vy = ny * 9.2;
       e.stateTimer = 0.24;
     }
   }
@@ -3496,6 +3747,7 @@ export class GameEngine {
     radius: number,
     colorHex: string,
     isCrit = false,
+    skillId?: 'magic' | 'ranged',
   ): void {
     this.projectiles.push({
       uid: this.nextProjectileUid++,
@@ -3509,6 +3761,7 @@ export class GameEngine {
       life: 1.8,
       colorHex,
       isCrit,
+      skillId,
     });
   }
 
@@ -3537,7 +3790,7 @@ export class GameEngine {
           if (e.state === 'dying') continue;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
             this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy);
-            this.grantSkillXp('ranged', 2);
+            this.grantSkillXp(p.skillId ?? 'ranged', 2);
             hit = true;
             break;
           }
@@ -4090,6 +4343,10 @@ export class GameEngine {
         baseDamage: stats.weaponDamage,
         critChance: stats.critChance,
       });
+      const isMagicWeapon =
+        item.damageType === 'magic' ||
+        (!item.damageType &&
+          (item.id.includes('staff') || item.id.includes('wand') || item.id.includes('arcane')));
       this.spawnProjectile(
         true,
         this.player.x + nx * 0.5,
@@ -4100,13 +4357,9 @@ export class GameEngine {
         0.26,
         item.accentHex,
         roll.isCrit,
+        isMagicWeapon ? 'magic' : 'ranged',
       );
       consumeSlotDurability(slot, 1);
-      const isMagicWeapon =
-        item.damageType === 'magic' ||
-        (!item.damageType &&
-          (item.id.includes('staff') || item.id.includes('wand') || item.id.includes('arcane')));
-      this.grantSkillXp(isMagicWeapon ? 'magic' : 'ranged', 2);
       this.audio.playSwordSwing(nx);
       return true;
     }
@@ -4903,13 +5156,17 @@ export class GameEngine {
     }
 
     const rebuildHeavy = force || this.activeModal !== 'none';
-    const nearbyChests = this.getNearbyChestsForCrafting();
-    const availableCounts = countAvailableMaterials(
-      this.player.hotbar,
-      this.player.inventory,
-      nearbyChests,
-      this.pouches,
-    );
+    if (rebuildHeavy || this.cachedNearbyChestCount === null || this.cachedAncientCoins === null) {
+      const nearbyChests = this.getNearbyChestsForCrafting();
+      const availableCounts = countAvailableMaterials(
+        this.player.hotbar,
+        this.player.inventory,
+        nearbyChests,
+        this.pouches,
+      );
+      this.cachedNearbyChestCount = nearbyChests.length;
+      this.cachedAncientCoins = availableCounts.get('ancient_coin') ?? 0;
+    }
 
     if (rebuildHeavy || !this.cachedSkillsSnapshot) {
       const clonedSkills = {} as PlayerState['skills'];
@@ -4938,6 +5195,21 @@ export class GameEngine {
     if (rebuildHeavy || !this.cachedBossSummaries) {
       this.cachedBossSummaries = this.buildBossSummaries();
     }
+    if (rebuildHeavy || !this.cachedCookingCodexSnapshot) {
+      this.cachedCookingCodexSnapshot = this.player.cookingCodex.map((c) => ({ ...c }));
+    }
+    if (rebuildHeavy || !this.cachedCattleSnapshot) {
+      this.cachedCattleSnapshot = this.cattleData.cattle.map((c) => ({ ...c }));
+    }
+    if (rebuildHeavy || !this.cachedTroughsSnapshot) {
+      this.cachedTroughsSnapshot = this.cattleData.troughs.map((t) => ({ ...t }));
+    }
+    if (rebuildHeavy || !this.cachedSapsSnapshot) {
+      this.cachedSapsSnapshot = this.cattleData.saps.map((s) => ({ ...s }));
+    }
+    if (rebuildHeavy || !this.cachedAutomationSummary) {
+      this.cachedAutomationSummary = this.automation.getHudSummary();
+    }
 
     this.cb.onHudUpdate({
       phase: this.phase,
@@ -4946,7 +5218,7 @@ export class GameEngine {
       craftStationKind: this.craftStationKind,
       craftStationTier: this.craftStationTier,
       craftStationCoords: this.craftStationCoords ? { ...this.craftStationCoords } : null,
-      nearbyChestCount: nearbyChests.length,
+      nearbyChestCount: this.cachedNearbyChestCount,
       hp: Math.round(this.player.hp),
       maxHp: Math.round(stats.maxHp),
       armorTotal: stats.armor,
@@ -4959,7 +5231,7 @@ export class GameEngine {
       wellFedThreshold: stats.wellFedThreshold,
       hungerDamagePct: stats.hungerDamagePct,
       permanentMaxHpBonus: this.player.permanentMaxHpBonus,
-      ancientCoins: availableCounts.get('ancient_coin') ?? 0,
+      ancientCoins: this.cachedAncientCoins,
       skills: this.cachedSkillsSnapshot,
       activeFoodBuff: this.player.activeFoodBuff
         ? { ...this.player.activeFoodBuff, buffs: { ...this.player.activeFoodBuff.buffs } }
@@ -4968,7 +5240,7 @@ export class GameEngine {
         ...this.cookingPot,
         outputDish: this.cookingPot.outputDish ? { ...this.cookingPot.outputDish } : null,
       },
-      cookingCodex: this.player.cookingCodex.map((c) => ({ ...c })),
+      cookingCodex: this.cachedCookingCodexSnapshot,
       miningLevel: this.player.miningLevel,
       miningXp: this.player.miningXp,
       miningXpNext: this.player.miningXpNext,
@@ -4989,9 +5261,9 @@ export class GameEngine {
       inventory: this.player.inventory.map((s) => (s ? { ...s } : null)),
       pouches: this.cachedPouchesSnapshot,
       chests: this.cachedChestsSnapshot,
-      cattle: this.cattleData.cattle.map((c) => ({ ...c })),
-      troughs: this.cattleData.troughs.map((t) => ({ ...t })),
-      saps: this.cattleData.saps.map((s) => ({ ...s })),
+      cattle: this.cachedCattleSnapshot,
+      troughs: this.cachedTroughsSnapshot,
+      saps: this.cachedSapsSnapshot,
       unlockedSoulIds: Array.from(this.unlockedSoulIds),
       activeSoulIds: Array.from(this.activeSoulIds),
       hoveredTileName: hoveredName,
@@ -5010,7 +5282,7 @@ export class GameEngine {
       toastMessage: this.toastMessage,
       nearbyInteractKind: this.findNearestInteractableTile()?.kind ?? null,
       placementDir: this.placementDir,
-      automationSummary: this.automation.getHudSummary(),
+      automationSummary: this.cachedAutomationSummary,
     });
   }
 
@@ -5035,6 +5307,8 @@ export class GameEngine {
 
   public dispose(): void {
     this.destroyed = true;
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    window.removeEventListener('pagehide', this.handlePageHide);
     cancelAnimationFrame(this.frameHandle);
     clearTimeout(this.frameHandle);
     this.input.dispose();
