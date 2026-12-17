@@ -137,6 +137,7 @@ export class MobSpawnSystem {
     simTimeSec: number;
     activeRegularMobCount: number;
     maxRegularMobs?: number;
+    maxRadiusTiles?: number;
     getBiomeId: (tx: number, ty: number) => BiomeId;
     isWalkable: (tx: number, ty: number) => boolean;
     rng?: () => number;
@@ -154,7 +155,7 @@ export class MobSpawnSystem {
     if (params.activeRegularMobCount >= maxMobs) return [];
 
     const rng = params.rng ?? Math.random;
-    const radius = MINING_CONFIG.mobSpawnRadiusTiles; // 208 tiles
+    const radius = Math.max(16, params.maxRadiusTiles ?? MINING_CONFIG.mobSpawnRadiusTiles);
 
     const pCell = MobSpawnSystem.getMobCellCoords(Math.floor(params.playerX), Math.floor(params.playerY));
     const maxCellOffset = Math.ceil(radius / MOB_CELL_SIZE);

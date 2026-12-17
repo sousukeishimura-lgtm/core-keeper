@@ -2,5 +2,7 @@
   "name": "Abyssal Core",
   "description": "Core Keeper型 2.5D地下探索・採掘・建築・自動化サンドボックスWebゲーム",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

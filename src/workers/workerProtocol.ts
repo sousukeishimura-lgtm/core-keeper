@@ -50,6 +50,7 @@ export type WorkerResponse =
       type: 'CHUNK_SAVED';
       cx: number;
       cy: number;
+      persistedToOpfs: boolean;
     }
   | {
       type: 'ALL_CHUNKS_EXPORTED';

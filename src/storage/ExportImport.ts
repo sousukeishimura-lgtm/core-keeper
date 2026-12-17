@@ -1,3 +1,4 @@
+import { getItemDef } from '../data/registry';
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
 
@@ -131,8 +132,156 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
   }
 
   return {
-    meta: parsed.meta,
+    meta: normalizeSavedWorldMeta(parsed.meta),
     chunks: decodedChunks,
+  };
+}
+
+const EQUIP_KEYS = ['helmet', 'chest', 'legs', 'offhand', 'ring1', 'ring2'] as const;
+
+function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.itemId !== 'string' || obj.itemId.length === 0) return null;
+  const hasCookedData = Boolean(obj.cookedData && typeof obj.cookedData === 'object');
+  if (!hasCookedData && !getItemDef(obj.itemId)) return null;
+  const count = typeof obj.count === 'number' && Number.isFinite(obj.count)
+    ? Math.max(1, Math.floor(obj.count))
+    : 1;
+  const slot: NonNullable<SavedWorldMeta['player']['hotbar'][number]> = {
+    itemId: obj.itemId,
+    count,
+  };
+  if (typeof obj.durability === 'number' && Number.isFinite(obj.durability)) {
+    slot.durability = Math.max(0, Math.round(obj.durability));
+  }
+  if (typeof obj.maxDurability === 'number' && Number.isFinite(obj.maxDurability)) {
+    slot.maxDurability = Math.max(1, Math.round(obj.maxDurability));
+  }
+  if (typeof obj.reinforced === 'boolean') {
+    slot.reinforced = obj.reinforced;
+  }
+  if (obj.cookedData && typeof obj.cookedData === 'object') {
+    slot.cookedData = obj.cookedData as NonNullable<typeof slot.cookedData>;
+  }
+  return slot;
+}
+
+function normalizeSlotArray(raw: unknown, exactLength: number): SavedWorldMeta['player']['hotbar'] {
+  const src = Array.isArray(raw) ? raw : [];
+  const out: SavedWorldMeta['player']['hotbar'] = new Array(exactLength).fill(null);
+  const limit = Math.min(src.length, exactLength);
+  for (let i = 0; i < limit; i++) {
+    out[i] = sanitizeSlot(src[i]);
+  }
+  return out;
+}
+
+function createNormalizedLoadout(raw: unknown): NonNullable<SavedWorldMeta['player']['loadouts']>[number] {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const loadout: NonNullable<SavedWorldMeta['player']['loadouts']>[number] = {
+    helmet: null,
+    chest: null,
+    legs: null,
+    offhand: null,
+    ring1: null,
+    ring2: null,
+  };
+  for (const key of EQUIP_KEYS) {
+    loadout[key] = sanitizeSlot(src[key]);
+  }
+  return loadout;
+}
+
+function finiteOr(val: unknown, fallback: number, min?: number, max?: number): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  const low = min !== undefined ? Math.max(min, n) : n;
+  return max !== undefined ? Math.min(max, low) : low;
+}
+
+/**
+ * Pure defensive normalizer for imported or loaded SavedWorldMeta:
+ * - Enforces exact array lengths: hotbar (10), inventory (30), loadouts (3), chest slots (18)
+ * - Clamps activeLoadoutIndex (0..2) and selectedHotbarIndex (0..9)
+ * - Sanitizes player coordinates, HP, hunger, playTimeSec against NaN/Infinity
+ * - Drops malformed chests and guards automation sub-arrays
+ */
+export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
+  const p = meta.player;
+  const rawMaxHp = typeof p.maxHp === 'number' && Number.isFinite(p.maxHp) && p.maxHp >= 1 ? p.maxHp : 100;
+  const maxHp = Math.round(finiteOr(rawMaxHp, 100, 1, 100000));
+  const rawHp = typeof p.hp === 'number' && Number.isFinite(p.hp) && p.hp >= 0 ? p.hp : maxHp;
+  const hp = Math.round(finiteOr(rawHp, maxHp, 0, maxHp));
+  const rawMaxHunger =
+    typeof p.maxHunger === 'number' && Number.isFinite(p.maxHunger) && p.maxHunger >= 1 ? p.maxHunger : 100;
+  const maxHunger = Math.round(finiteOr(rawMaxHunger, 100, 1, 1000));
+  const hunger = finiteOr(p.hunger, maxHunger, 0, maxHunger);
+
+  const rawLoadouts = Array.isArray(p.loadouts) ? p.loadouts : [];
+  const loadouts: [
+    ReturnType<typeof createNormalizedLoadout>,
+    ReturnType<typeof createNormalizedLoadout>,
+    ReturnType<typeof createNormalizedLoadout>,
+  ] = [
+    createNormalizedLoadout(rawLoadouts[0]),
+    createNormalizedLoadout(rawLoadouts[1]),
+    createNormalizedLoadout(rawLoadouts[2]),
+  ];
+
+  const normalizedPlayer: SavedWorldMeta['player'] = {
+    ...p,
+    x: finiteOr(p.x, 0.5, -100000, 100000),
+    y: finiteOr(p.y, 3.5, -100000, 100000),
+    hp,
+    maxHp,
+    hunger,
+    maxHunger,
+    miningLevel: Math.round(finiteOr(p.miningLevel, 1, 1, 100)),
+    miningXp: Math.round(finiteOr(p.miningXp, 0, 0)),
+    miningXpNext: Math.round(finiteOr(p.miningXpNext, 60, 1)),
+    selectedHotbarIndex: Math.floor(finiteOr(p.selectedHotbarIndex, 0, 0, 9)),
+    activeLoadoutIndex: Math.floor(finiteOr(p.activeLoadoutIndex, 0, 0, 2)),
+    loadouts,
+    hotbar: normalizeSlotArray(p.hotbar, 10),
+    inventory: normalizeSlotArray(p.inventory, 30),
+    tilesMined: Math.round(finiteOr(p.tilesMined, 0, 0)),
+    blocksPlaced: Math.round(finiteOr(p.blocksPlaced, 0, 0)),
+    enemiesDefeated: Math.round(finiteOr(p.enemiesDefeated, 0, 0)),
+  };
+
+  const rawChests = Array.isArray(meta.chests) ? meta.chests : [];
+  const normalizedChests: NonNullable<SavedWorldMeta['chests']> = [];
+  for (const c of rawChests) {
+    if (!c || typeof c !== 'object') continue;
+    const tx = finiteOr(c.tx, NaN);
+    const ty = finiteOr(c.ty, NaN);
+    if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+    normalizedChests.push({
+      id: typeof c.id === 'string' && c.id.length > 0 ? c.id : `chest_${tx}_${ty}`,
+      tx,
+      ty,
+      label: typeof c.label === 'string' && c.label.length > 0 ? c.label : '木製チェスト',
+      slots: normalizeSlotArray(c.slots, 18),
+    });
+  }
+
+  let normalizedAutomation = meta.automation;
+  if (normalizedAutomation && typeof normalizedAutomation === 'object') {
+    normalizedAutomation = {
+      ...normalizedAutomation,
+      devices: Array.isArray(normalizedAutomation.devices) ? normalizedAutomation.devices : [],
+      boulders: Array.isArray(normalizedAutomation.boulders) ? normalizedAutomation.boulders : [],
+      furnaces: Array.isArray(normalizedAutomation.furnaces) ? normalizedAutomation.furnaces : [],
+    };
+  }
+
+  return {
+    ...meta,
+    playTimeSec: finiteOr(meta.playTimeSec, 0, 0),
+    savedAt: finiteOr(meta.savedAt, Date.now(), 0),
+    player: normalizedPlayer,
+    chests: normalizedChests,
+    automation: normalizedAutomation,
   };
 }
 

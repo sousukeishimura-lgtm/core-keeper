@@ -125,7 +125,7 @@ export class WorldWorkerRuntime {
     return null;
   }
 
-  private async writeChunk(cx: number, cy: number, buffer: ArrayBuffer): Promise<void> {
+  private async writeChunk(cx: number, cy: number, buffer: ArrayBuffer): Promise<boolean> {
     const fileName = chunkFilename(cx, cy);
     if (this.opfsDir) {
       try {
@@ -140,20 +140,21 @@ export class WorldWorkerRuntime {
             access.close();
           }
           this.memoryChunks.delete(fileName);
-          return;
+          return true;
         }
         if (typeof fileHandle.createWritable === 'function') {
           const writable = await fileHandle.createWritable();
           await writable.write(buffer);
           await writable.close();
           this.memoryChunks.delete(fileName);
-          return;
+          return true;
         }
       } catch {
         // Degrade to fallback in-memory cache when OPFS write fails
       }
     }
     this.memoryChunks.set(fileName, new Uint8Array(buffer.slice(0)));
+    return false;
   }
 
   private async exportAllChunks(): Promise<{ cx: number; cy: number; buffer: ArrayBuffer }[]> {
@@ -266,8 +267,8 @@ export class WorldWorkerRuntime {
       }
 
       if (msg.type === 'SAVE_CHUNK') {
-        await this.writeChunk(msg.cx, msg.cy, msg.buffer);
-        this.deps.postResponse({ type: 'CHUNK_SAVED', cx: msg.cx, cy: msg.cy });
+        const persistedToOpfs = await this.writeChunk(msg.cx, msg.cy, msg.buffer);
+        this.deps.postResponse({ type: 'CHUNK_SAVED', cx: msg.cx, cy: msg.cy, persistedToOpfs });
         return;
       }
 

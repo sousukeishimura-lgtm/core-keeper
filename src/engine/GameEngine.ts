@@ -1,5 +1,4 @@
 import {
-  ALL_BOSSES,
   CATTLE_CONFIG,
   MINING_CONFIG,
   RECIPE_DEFS,
@@ -8,9 +7,7 @@ import {
   createEmptyLoadout,
   createStarterHotbar,
   createStarterInventory,
-  getBiomeDef,
   getCattleSpeciesDef,
-  getEnemyDef,
   getGroundDef,
   getItemDef,
   getOverlayDef,
@@ -34,14 +31,6 @@ import {
   stepCattleSimulation,
   tryStockTrough,
 } from '../simulation/CattleSystem';
-import {
-  computeIncomingDamage,
-  computeOutgoingDamage,
-  getScaledEnemyStats,
-  rescaleEnemyForHardMode,
-  rollEnemyDrops,
-  shouldBossLeash,
-} from '../simulation/CombatSystem';
 import {
   POUCH_KINDS,
   POUCH_LABELS,
@@ -78,7 +67,6 @@ import {
   tileDamageKey,
   tryPlaceItemAt,
 } from '../simulation/MiningSystem';
-import { MobSpawnSystem } from '../simulation/MobSpawnSystem';
 import {
   addSkillXp,
   allocateTalentPoint,
@@ -102,24 +90,18 @@ import {
   doesTileBlockLight,
   generateChunkCells,
   getBiomeAt,
-  getBossSpawnAnchorForConfig,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
-import { triggerFileDownload } from '../storage/ExportImport';
+import { normalizeSavedWorldMeta, triggerFileDownload } from '../storage/ExportImport';
 import {
-  ActiveBomb,
-  ActiveBossHud,
   ActiveModal,
   BossStatusSummary,
   CookingPotState,
   DebugMetrics,
   DroppedItem,
-  EnemyDef,
-  EnemyInstance,
   GamePhase,
   HudSnapshot,
   PlayerState,
-  ProjectileInstance,
   SavedCattleData,
   SkillId,
 } from '../types/entity';
@@ -156,6 +138,7 @@ import {
 } from '../types/world';
 import { WorkerRequest, WorkerResponse } from '../workers/workerProtocol';
 import { AudioEngine } from './AudioEngine';
+import { CombatController } from './CombatController';
 import { InputManager } from './InputManager';
 import { PersistenceCoordinator, WorkerPersistenceBridge } from './PersistenceCoordinator';
 import { WorldMapDataPayload, WorldMapManager } from './WorldMapManager';
@@ -164,7 +147,6 @@ const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = 5.4;
 const PLAYER_RADIUS = 0.28;
 const WORLD_ID = 'default';
-const MAX_ATTACK_TOKENS = 6;
 
 export type SlotLocationRef =
   | { container: 'hotbar'; index: number }
@@ -179,12 +161,6 @@ export interface EngineCallbacks {
   onToggleDebug: () => void;
   onIconsReady: (icons: Map<string, string>) => void;
 }
-
-const BOSS_CORE_BY_ID: Record<string, string> = {
-  boss_glurch_slime: 'core_slime',
-  boss_ghorm_worm: 'core_worm',
-  boss_malugaz_mage: 'core_mage',
-};
 
 const MAX_VISIBLE_LIGHTS = 28;
 
@@ -201,7 +177,7 @@ export class GameEngine {
   private persistence: PersistenceCoordinator;
   private worldMap: WorldMapManager;
   private workerBridge: WorkerPersistenceBridge;
-  private mobSpawner: MobSpawnSystem;
+  private combat: CombatController;
   private cb: EngineCallbacks;
 
   private worker: Worker | null = null;
@@ -212,6 +188,7 @@ export class GameEngine {
     cy: number;
     cells: Uint32Array;
     dirtySave: boolean;
+    awaitingPersistedLoad?: boolean;
   }> = [];
   private pendingInstallKeys = new Set<string>();
   private pendingWorkerRequests = new Map<
@@ -223,7 +200,9 @@ export class GameEngine {
   private bootstrapDone = false;
   private bootstrapGeneration = 0;
   private userRequestedStart = false;
+  private hasUnsavedChanges = false;
   private lastPageLeaveSaveMs = 0;
+  private lastOpfsWarningMs = 0;
   private readonly handleVisibilityChange: () => void;
   private readonly handlePageHide: () => void;
 
@@ -240,15 +219,11 @@ export class GameEngine {
   private wallDamage = new Map<string, ActiveWallDamage>();
   private chests = new Map<string, ChestEntity>();
   private droppedItems: DroppedItem[] = [];
-  private enemies: EnemyInstance[] = [];
-  private projectiles: ProjectileInstance[] = [];
   private defeatedBossIds = new Set<string>();
   private socketedCoreIds = new Set<string>();
   private greatBarrierUnlocked = false;
 
   private nextDropId = 1;
-  private nextEnemyUid = 1;
-  private nextProjectileUid = 1;
 
   private player: PlayerState;
 
@@ -263,7 +238,6 @@ export class GameEngine {
   private timeScale = 1;
   private actionCooldownSec = 0;
   private footstepAccum = 0;
-  private lastSpawnEvalSec = -5;
   private envDamageAccum = 0;
 
   private hoveredTile: { x: number; y: number } | null = null;
@@ -306,7 +280,6 @@ export class GameEngine {
   private lastPlayerTileX = Number.NaN;
   private lastPlayerTileY = Number.NaN;
   private lastMinimapRenderMs = 0;
-  private enemyPrevPos = new Map<number, { x: number; y: number }>();
   private hasExistingSave = false;
 
   // Phase 3: 2-Slot Cooking Pot
@@ -344,8 +317,6 @@ export class GameEngine {
   // Phase 5: 7-Species Cattle Ranching, 4 Scrollable Pouches, Bombs & Toggleable Boss Souls
   private pouches: PlayerPouchesState = createInitialPouches('small');
   private cattleData: SavedCattleData = { cattle: [], troughs: [], saps: [] };
-  private activeBombs: ActiveBomb[] = [];
-  private nextBombUid = 1;
   private unlockedSoulIds = new Set<string>();
   private activeSoulIds = new Set<string>();
 
@@ -360,9 +331,47 @@ export class GameEngine {
       postWorker: (req, transfer) => this.postWorker(req, transfer),
       sendWorkerRequest: (req, transfer, timeoutMs) => this.sendWorkerRequest(req, transfer, timeoutMs),
     };
-    this.mobSpawner = new MobSpawnSystem();
     this.audio = new AudioEngine();
     this.renderer = new SceneRenderer(container);
+    this.combat = new CombatController({
+      getPlayer: () => this.player,
+      getPlayerStats: () => this.getPlayerStats(),
+      getWorldConfig: () => this.worldConfig,
+      getSimTimeSec: () => this.simTimeSec,
+      getGreatBarrierUnlocked: () => this.greatBarrierUnlocked,
+      getDefeatedBossIds: () => this.defeatedBossIds,
+      getSocketedCoreIds: () => this.socketedCoreIds,
+      getUnlockedSoulIds: () => this.unlockedSoulIds,
+      getActiveSoulIds: () => this.activeSoulIds,
+      getWallDamageMap: () => this.wallDamage,
+      getTile: (tx, ty) => this.getTile(tx, ty),
+      getLoadedTileFast: (tx, ty) => this.getLoadedTileFast(tx, ty),
+      setTile: (tx, ty, cell) => this.setTile(tx, ty, cell),
+      canEntityOccupy: (wx, wy, r) => this.canEntityOccupy(wx, wy, r),
+      consumeSelectedHotbar: (amount) => this.consumeSelectedHotbar(amount),
+      setActionCooldown: (sec) => {
+        this.actionCooldownSec = sec;
+      },
+      setHitstop: (sec) => {
+        this.hitstopSec = sec;
+      },
+      spawnDrop: (drop) => {
+        this.droppedItems.push({ ...drop, id: this.nextDropId++ });
+      },
+      grantSkillXp: (skillId, amount) => this.grantSkillXp(skillId, amount),
+      onPlayerDeath: () => this.setPhase('gameover'),
+      onStateMutated: () => {
+        this.hasUnsavedChanges = true;
+      },
+      markMinimapDirty: () => {
+        this.worldMap.minimapDirty = true;
+      },
+      showToast: (msg) => this.showToast(msg),
+      emitHud: (force) => this.emitHud(force),
+      flushPendingChunksSync: (minAgeMs) => this.flushPendingChunksSync(minAgeMs),
+      audio: this.audio,
+      renderer: this.renderer,
+    });
 
     const settings = this.persistence.loadSettings();
     this.audio.setMuted(settings.muted);
@@ -398,9 +407,9 @@ export class GameEngine {
 
     const triggerBackgroundSave = () => {
       if (this.destroyed || !this.bootstrapDone) return;
+      if (!this.hasUnsavedChanges && !this.hasDirtyChunks()) return;
       const now = Date.now();
-      if (now - this.lastPageLeaveSaveMs < 3000) return;
-      if (this.lastSavedAt !== null && now - this.lastSavedAt < 3000) return;
+      if (now - this.lastPageLeaveSaveMs < 1000) return;
       this.lastPageLeaveSaveMs = now;
       void this.saveAll(false);
     };
@@ -483,6 +492,24 @@ export class GameEngine {
         const msg = e.data;
         if (msg.type === 'READY') {
           this.opfsAvailable = msg.opfsAvailable;
+        } else if (msg.type === 'CHUNK_SAVED') {
+          if (!msg.persistedToOpfs) {
+            const chunk = this.chunks.get(chunkKey(msg.cx, msg.cy));
+            if (chunk) {
+              void this.persistence
+                .saveChunkFallback(WORLD_ID, msg.cx, msg.cy, chunk.cells.slice())
+                .then((ok) => {
+                  if (ok && !this.destroyed) {
+                    chunk.dirtySave = false;
+                  }
+                });
+            }
+            const nowMs = performance.now();
+            if (nowMs - this.lastOpfsWarningMs > 15000) {
+              this.lastOpfsWarningMs = nowMs;
+              this.showToast('OPFS書き込み縮退を検知: IndexedDBへ自動退避しました');
+            }
+          }
         } else if (msg.type === 'CHUNK_DATA') {
           const key = chunkKey(msg.cx, msg.cy);
           this.pendingChunks.delete(key);
@@ -502,18 +529,26 @@ export class GameEngine {
             } else {
               const myGen = this.bootstrapGeneration;
               void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
-                if (!idbCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
-                this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+                if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+                if (idbCells) {
+                  this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+                } else {
+                  this.clearProvisionalLoadState(msg.cx, msg.cy);
+                }
               });
             }
             return;
           }
-          this.enqueueChunkInstall(msg.cx, msg.cy, cells, false);
+          this.enqueueChunkInstall(msg.cx, msg.cy, cells, false, !msg.fromStorage);
           if (!msg.fromStorage) {
             const myGen = this.bootstrapGeneration;
             void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
-              if (!idbCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
-              this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+              if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+              if (idbCells) {
+                this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+              } else {
+                this.clearProvisionalLoadState(msg.cx, msg.cy);
+              }
             });
           }
           return;
@@ -564,11 +599,34 @@ export class GameEngine {
     }
   }
 
-  private enqueueChunkInstall(cx: number, cy: number, cells: Uint32Array, dirtySave: boolean): void {
+  private enqueueChunkInstall(
+    cx: number,
+    cy: number,
+    cells: Uint32Array,
+    dirtySave: boolean,
+    awaitingPersistedLoad = false,
+  ): void {
     const key = chunkKey(cx, cy);
     if (this.chunks.has(key) || this.pendingInstallKeys.has(key)) return;
     this.pendingInstallKeys.add(key);
-    this.pendingChunkInstallQueue.push({ cx, cy, cells, dirtySave });
+    this.pendingChunkInstallQueue.push({ cx, cy, cells, dirtySave, awaitingPersistedLoad });
+  }
+
+  private clearProvisionalLoadState(cx: number, cy: number): void {
+    const key = chunkKey(cx, cy);
+    const current = this.chunks.get(key);
+    if (current) {
+      current.awaitingPersistedLoad = false;
+      current.pendingEditIndices = undefined;
+      return;
+    }
+    for (let q = 0; q < this.pendingChunkInstallQueue.length; q++) {
+      const entry = this.pendingChunkInstallQueue[q];
+      if (entry.cx === cx && entry.cy === cy) {
+        entry.awaitingPersistedLoad = false;
+        break;
+      }
+    }
   }
 
   private drainOnePendingChunkInstall(): void {
@@ -595,7 +653,7 @@ export class GameEngine {
     if (this.chunks.has(key)) return;
     // Skip installing chunks that are already far out of streaming range
     if (Math.abs(item.cx - pcx) > 3 || Math.abs(item.cy - pcy) > 3) return;
-    this.installChunk(item.cx, item.cy, item.cells, item.dirtySave);
+    this.installChunk(item.cx, item.cy, item.cells, item.dirtySave, Boolean(item.awaitingPersistedLoad));
   }
 
   private flushPendingChunksSync(minAgeMs = 0): void {
@@ -607,8 +665,12 @@ export class GameEngine {
       if (this.chunks.has(key)) {
         const myGen = this.bootstrapGeneration;
         void this.persistence.loadChunkFallback(WORLD_ID, req.cx, req.cy).then((savedCells) => {
-          if (!savedCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
-          this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
+          if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+          if (savedCells) {
+            this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
+          } else {
+            this.clearProvisionalLoadState(req.cx, req.cy);
+          }
         });
         continue;
       }
@@ -639,6 +701,7 @@ export class GameEngine {
       const entry = this.pendingChunkInstallQueue[q];
       if (entry.cx === cx && entry.cy === cy) {
         entry.cells = savedCells.slice();
+        entry.awaitingPersistedLoad = false;
         break;
       }
     }
@@ -649,17 +712,21 @@ export class GameEngine {
     if (this.chunks.has(key)) return;
     const cells = generateChunkCells(cx, cy, this.worldConfig);
     if (immediate) {
-      this.installChunk(cx, cy, cells, false);
+      this.installChunk(cx, cy, cells, false, true);
     } else {
-      this.enqueueChunkInstall(cx, cy, cells, false);
+      this.enqueueChunkInstall(cx, cy, cells, false, true);
     }
     // Query OPFS worker first when available, falling back to IndexedDB on miss/timeout/error
     const myGen = this.bootstrapGeneration;
     void this.persistence
       .loadPersistedChunk(WORLD_ID, cx, cy, this.workerBridge)
       .then((savedCells) => {
-        if (!savedCells || this.destroyed || myGen !== this.bootstrapGeneration) return;
-        this.applyOrQueuePersistedChunk(cx, cy, savedCells);
+        if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+        if (savedCells) {
+          this.applyOrQueuePersistedChunk(cx, cy, savedCells);
+        } else {
+          this.clearProvisionalLoadState(cx, cy);
+        }
       });
   }
 
@@ -704,8 +771,9 @@ export class GameEngine {
     if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.storageUsedKb = info.usedKb;
 
-    const saved = await this.persistence.loadWorldMeta(WORLD_ID);
+    const rawSaved = await this.persistence.loadWorldMeta(WORLD_ID);
     if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+    const saved = rawSaved ? normalizeSavedWorldMeta(rawSaved) : null;
     if (saved) {
       this.hasExistingSave = true;
       this.worldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false, ...saved.config };
@@ -798,7 +866,7 @@ export class GameEngine {
       this.seedStarterOreBoulders();
     }
     this.revealExplorationAround(this.player.x, this.player.y, 9);
-    this.seedInitialCavernSlimes();
+    this.combat.seedInitialCavernSlimes();
 
     this.bootstrapDone = true;
     if (autoStart || this.userRequestedStart) {
@@ -824,45 +892,6 @@ export class GameEngine {
         this.setTile(b.tx, b.ty, packCell(gId, WallId.None, oreToBoulderOverlay(b.oreId), 0, flags));
       }
       this.automation.addBoulder(b.tx, b.ty, b.oreId);
-    }
-  }
-
-  private seedInitialCavernSlimes(): void {
-    const slimeDef = getEnemyDef('slime_ling');
-    const bruteDef = getEnemyDef('cavern_brute') ?? slimeDef;
-    if (!slimeDef) return;
-    // 7 initial regular mobs (6 slime_ling + 1 cavern_brute), strictly outside sanctuary radius (> 12 tiles)
-    const spots: { x: number; y: number; def: EnemyDef }[] = [
-      { x: 14, y: 10, def: slimeDef },
-      { x: -14, y: 12, def: slimeDef },
-      { x: 8, y: -16, def: slimeDef },
-      { x: -16, y: -12, def: slimeDef },
-      { x: 18, y: -6, def: slimeDef },
-      { x: -8, y: 17, def: slimeDef },
-      { x: 15, y: -14, def: bruteDef ?? slimeDef },
-    ];
-    const searchOffsets: readonly [number, number][] = [
-      [0, 0],
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1],
-      [2, 0],
-      [-2, 0],
-      [0, 2],
-      [0, -2],
-    ];
-    for (const spot of spots) {
-      for (const [ox, oy] of searchOffsets) {
-        const tx = spot.x + ox;
-        const ty = spot.y + oy;
-        // Never spawn inside sanctuary safe radius (<= 12 tiles from core center)
-        if (Math.hypot(tx + 0.5, ty + 0.5) <= 12) continue;
-        if (isTileWalkable(this.getTile(tx, ty))) {
-          this.spawnEnemy(spot.def, tx + 0.5, ty + 0.5);
-          break;
-        }
-      }
     }
   }
 
@@ -949,7 +978,13 @@ export class GameEngine {
     }
   }
 
-  private installChunk(cx: number, cy: number, cells: Uint32Array, dirtySave: boolean): void {
+  private installChunk(
+    cx: number,
+    cy: number,
+    cells: Uint32Array,
+    dirtySave: boolean,
+    awaitingPersistedLoad = false,
+  ): void {
     const key = chunkKey(cx, cy);
     const chunk: ChunkData = {
       cx,
@@ -960,6 +995,8 @@ export class GameEngine {
       dirtySave,
       dirtyTerrain: false,
       dirtySectorMask: 0xffff,
+      awaitingPersistedLoad,
+      pendingEditIndices: awaitingPersistedLoad ? new Set<number>() : undefined,
       generatedAt: performance.now(),
     };
     this.applyDepletedBouldersToChunk(chunk);
@@ -972,7 +1009,7 @@ export class GameEngine {
 
   public setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
     this.worldMap.setMinimapCanvas(canvas);
-    this.worldMap.renderMinimap(this.player.x, this.player.y, this.enemies);
+    this.worldMap.renderMinimap(this.player.x, this.player.y, this.combat.enemies);
   }
 
   public getHasExistingSave(): boolean {
@@ -1041,7 +1078,7 @@ export class GameEngine {
       aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
       miningReach: MINING_CONFIG.baseMiningReachTiles,
       preferCombat: heldItem?.category === 'weapon',
-      enemies: this.enemies
+      enemies: this.combat.enemies
         .filter((e) => e.state !== 'dying')
         .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
       isMineableWallAt: (mx, my) => {
@@ -1170,8 +1207,6 @@ export class GameEngine {
     this.wallDamage.clear();
     this.chests.clear();
     this.droppedItems = [];
-    this.enemies = [];
-    this.projectiles = [];
     this.defeatedBossIds.clear();
     this.socketedCoreIds.clear();
     this.unlockedSoulIds.clear();
@@ -1181,12 +1216,12 @@ export class GameEngine {
     this.automation.clear();
     this.pouches = createInitialPouches('small');
     this.cattleData = { cattle: [], troughs: [], saps: [] };
-    this.activeBombs = [];
-    this.mobSpawner.reset();
+    this.combat.reset();
     this.renderer.clearChunks();
     this.player = this.createDefaultPlayer();
     this.playTimeSec = 0;
     this.hasExistingSave = false;
+    this.hasUnsavedChanges = true;
     this.activeModal = 'none';
     this.openChestId = null;
     this.input.setModalOpen(false);
@@ -1195,7 +1230,7 @@ export class GameEngine {
     if (this.destroyed || myGen !== this.bootstrapGeneration) return;
     this.seedStarterOreBoulders();
     this.revealExplorationAround(this.player.x, this.player.y, 9);
-    this.seedInitialCavernSlimes();
+    this.combat.seedInitialCavernSlimes();
     this.bootstrapDone = true;
     await this.saveAll(false);
     if (this.destroyed || myGen !== this.bootstrapGeneration) return;
@@ -1218,9 +1253,8 @@ export class GameEngine {
     this.player.maxHp = nextStats.maxHp || stats.maxHp;
     this.player.hp = this.player.maxHp;
     this.player.invulnTimer = 2.0;
-    this.projectiles = [];
-    // Despawn non-boss enemies crowding the sanctuary
-    this.enemies = this.enemies.filter((e) => e.isBoss || Math.hypot(e.x, e.y) > 14);
+    this.combat.clearSanctuaryOnRespawn();
+    this.hasUnsavedChanges = true;
     await this.ensureSurroundingChunksImmediate();
     this.ensureChunksAround(this.player.x, this.player.y, false);
     this.setPhase('playing');
@@ -1245,13 +1279,8 @@ export class GameEngine {
   public toggleHardMode(): void {
     this.worldConfig.hardMode = !this.worldConfig.hardMode;
     const isHard = Boolean(this.worldConfig.hardMode);
-    for (const e of this.enemies) {
-      if (e.state === 'dying') continue;
-      const def = getEnemyDef(e.defId);
-      if (def) {
-        rescaleEnemyForHardMode(e, def, isHard);
-      }
-    }
+    this.combat.rescaleForHardMode(isHard);
+    this.hasUnsavedChanges = true;
     this.showToast(
       isHard
         ? 'ハードモード有効化 (敵HP/攻撃 2.0x · ボスドロップ 1.5x)'
@@ -1434,6 +1463,7 @@ export class GameEngine {
 
   private grantSkillXp(skillId: SkillId, amount: number): void {
     if (amount <= 0) return;
+    this.hasUnsavedChanges = true;
     const res = addSkillXp(this.player.skills, skillId, amount);
     // Sync legacy mining/melee mirrors for HUD & saves
     this.player.miningLevel = this.player.skills.mining.level;
@@ -1656,7 +1686,7 @@ export class GameEngine {
     return this.worldMap.getWorldMapData({
       playerX: this.player.x,
       playerY: this.player.y,
-      bossSummaries: this.buildBossSummaries(),
+      bossSummaries: this.combat.buildBossSummaries(),
       seed: this.worldConfig.seed,
       worldConfig: this.worldConfig,
     });
@@ -2360,10 +2390,17 @@ export class GameEngine {
       }
     }
     this.revealExplorationAround(this.player.x, this.player.y, 9);
-    this.ensureNearbyBossesSpawned();
+    this.combat.ensureNearbyBossesSpawned();
     const biome = getBiomeAt(tx, ty, this.worldConfig);
     this.showToast(`${biome.name} (${tx}, ${ty}) へ移動`);
     this.emitHud(true);
+  }
+
+  private hasDirtyChunks(): boolean {
+    for (const chunk of this.chunks.values()) {
+      if (chunk.dirtySave) return true;
+    }
+    return false;
   }
 
   public async saveAll(notify = true): Promise<void> {
@@ -2432,8 +2469,11 @@ export class GameEngine {
     this.storageUsedKb = storageUsedKb;
     if (!metaSaved || chunkSaveFailures > 0) {
       this.showToast('一部データの保存に失敗しました（ストレージ容量を確認してください）');
-    } else if (notify) {
-      this.showToast('ワールドを保存しました');
+    } else {
+      this.hasUnsavedChanges = false;
+      if (notify) {
+        this.showToast('ワールドを保存しました');
+      }
     }
     this.emitHud(true);
   }
@@ -2543,13 +2583,13 @@ export class GameEngine {
       this.greatBarrierUnlocked = nextGreatBarrierUnlocked;
       this.pouches = nextPouches;
       this.cattleData = nextCattleData;
-      this.activeBombs = [];
       this.cookingPot = nextCookingPot;
       this.automation = nextAutomation;
       this.depletedBoulderTiles = nextDepletedBoulderTiles;
-      this.mobSpawner.reset();
+      this.combat.reset();
       this.playTimeSec = meta.playTimeSec ?? 0;
       this.hasExistingSave = true;
+      this.hasUnsavedChanges = false;
       this.lastSavedAt = meta.savedAt;
       this.activeModal = 'none';
       this.openChestId = null;
@@ -2570,8 +2610,6 @@ export class GameEngine {
       this.pendingInstallKeys.clear();
       this.wallDamage.clear();
       this.droppedItems = [];
-      this.enemies = [];
-      this.projectiles = [];
       this.renderer.clearChunks();
 
       await this.persistence.persistImportedChunks(
@@ -2631,11 +2669,17 @@ export class GameEngine {
     }
     const lx = worldToLocalCoord(tx);
     const ly = worldToLocalCoord(ty);
-    chunk.cells[localIndex(lx, ly)] = cell;
+    const idx = localIndex(lx, ly);
+    chunk.cells[idx] = cell;
+    if (chunk.awaitingPersistedLoad) {
+      if (!chunk.pendingEditIndices) chunk.pendingEditIndices = new Set<number>();
+      chunk.pendingEditIndices.add(idx);
+    }
     chunk.dirtyMesh = true;
     chunk.dirtySave = true;
     chunk.dirtyTerrain = true;
     chunk.dirtySectorMask = (chunk.dirtySectorMask ?? 0) | (1 << ((ly >> 4) * 4 + (lx >> 4)));
+    this.hasUnsavedChanges = true;
     this.worldMap.updateTile(tx, ty, cell, true, this.resolveChestLabel);
     this.staticLightsDirty = true;
     this.renderer.lighting.markDirty();
@@ -2662,7 +2706,7 @@ export class GameEngine {
             // Worker request is already in flight; install temporary generated chunk so
             // current tile collision is immediate without issuing a duplicate Worker query.
             const cells = generateChunkCells(cx, cy, this.worldConfig);
-            this.installChunk(cx, cy, cells, false);
+            this.installChunk(cx, cy, cells, false, true);
           } else {
             this.generateAndInstallChunkWithFallback(cx, cy, true);
           }
@@ -2719,6 +2763,7 @@ export class GameEngine {
       }
     }
     if (changed) {
+      this.hasUnsavedChanges = true;
       this.worldMap.bumpRevision();
       this.worldMap.minimapDirty = true;
     }
@@ -2731,55 +2776,7 @@ export class GameEngine {
     if (slot.count <= 0) {
       this.player.hotbar[this.player.selectedHotbarIndex] = null;
     }
-  }
-
-  private spawnEnemy(def: EnemyDef, x: number, y: number): EnemyInstance {
-    const scaled = getScaledEnemyStats(def, Boolean(this.worldConfig.hardMode));
-    const inst: EnemyInstance = {
-      uid: this.nextEnemyUid++,
-      defId: def.id,
-      name: def.name,
-      isBoss: def.isBoss,
-      policy: def.policy,
-      x,
-      y,
-      homeX: x,
-      homeY: y,
-      vx: 0,
-      vy: 0,
-      hp: scaled.maxHp,
-      maxHp: scaled.maxHp,
-      damage: scaled.damage,
-      armor: def.armor,
-      speed: def.speed,
-      radius: def.radius,
-      state: 'idle',
-      stateTimer: 0,
-      cooldownTimer: 0.6,
-      hitFlashTimer: 0,
-      dyingTimer: 0,
-      telegraphX: x,
-      telegraphY: y,
-      telegraphRadius: 0,
-      orbitAngle: Math.random() * Math.PI * 2,
-    };
-    this.enemies.push(inst);
-    return inst;
-  }
-
-  private ensureNearbyBossesSpawned(): void {
-    for (const bossDef of ALL_BOSSES) {
-      if (this.defeatedBossIds.has(bossDef.id)) continue;
-      if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
-      const anchor = getBossSpawnAnchorForConfig(bossDef.id, this.worldConfig) ?? bossDef.spawnAnchor;
-      if (!anchor) continue;
-      const dist = Math.hypot(this.player.x - anchor.x, this.player.y - anchor.y);
-      if (dist <= 28) {
-        this.spawnEnemy(bossDef, anchor.x + 0.5, anchor.y + 0.5);
-        this.audio.playBossRoar();
-        this.showToast(`強敵出現: ${bossDef.name}!`);
-      }
-    }
+    this.hasUnsavedChanges = true;
   }
 
   private scheduleNextFrame(): void {
@@ -2836,7 +2833,7 @@ export class GameEngine {
         const maxSteps = this.timeScale > 1 ? Math.min(20, Math.ceil(this.timeScale)) : 6;
         let steps = 0;
         while (this.logicAccum >= LOGIC_DT && steps < maxSteps) {
-          this.snapshotEnemyPositions();
+          this.combat.snapshotEnemyPositions();
           this.stepSimulation(LOGIC_DT);
           this.logicAccum -= LOGIC_DT;
           steps++;
@@ -2869,13 +2866,13 @@ export class GameEngine {
     const interpAlpha = Math.max(0, Math.min(1, this.logicAccum / LOGIC_DT));
     this.renderer.updateDroppedItems(this.droppedItems, this.elapsedRealSec, interpAlpha);
     this.renderer.updateEnemies(
-      this.enemies,
+      this.combat.enemies,
       this.elapsedRealSec,
       dt,
-      this.enemyPrevPos,
+      this.combat.enemyPrevPos,
       interpAlpha,
     );
-    this.renderer.updateProjectiles(this.projectiles, interpAlpha);
+    this.renderer.updateProjectiles(this.combat.projectiles, interpAlpha);
     this.renderer.updateAutomation(
       this.automation.devices,
       this.automation.boulders,
@@ -2884,7 +2881,7 @@ export class GameEngine {
     );
     this.renderer.updateCattleAndBombs(
       this.cattleData.cattle,
-      this.activeBombs,
+      this.combat.activeBombs,
       this.elapsedRealSec,
     );
     this.renderer.updateCoreRelics(
@@ -2903,7 +2900,7 @@ export class GameEngine {
     );
 
     if (this.worldMap.minimapDirty && now - this.lastMinimapRenderMs > 180) {
-      this.worldMap.renderMinimap(this.player.x, this.player.y, this.enemies);
+      this.worldMap.renderMinimap(this.player.x, this.player.y, this.combat.enemies);
       this.worldMap.minimapDirty = false;
       this.lastMinimapRenderMs = now;
     }
@@ -2918,13 +2915,6 @@ export class GameEngine {
     }
 
     this.scheduleNextFrame();
-  }
-
-  private snapshotEnemyPositions(): void {
-    this.enemyPrevPos.clear();
-    for (const e of this.enemies) {
-      this.enemyPrevPos.set(e.uid, { x: e.x, y: e.y });
-    }
   }
 
   private stepPlayerMovement(dt: number): void {
@@ -2968,6 +2958,7 @@ export class GameEngine {
 
     const movedDist = Math.hypot(this.player.x - prevX, this.player.y - prevY);
     if (movedDist > 0.0005) {
+      this.hasUnsavedChanges = true;
       if (Math.hypot(move.x, move.y) > 0.1) {
         this.player.facingX = move.x;
         this.player.facingY = move.y;
@@ -3042,7 +3033,7 @@ export class GameEngine {
       this.envDamageAccum += dt;
       if (this.envDamageAccum >= 0.8) {
         this.envDamageAccum = 0;
-        this.applyDamageToPlayer(14, true, false);
+        this.combat.applyDamageToPlayer(14, true, false);
       }
     } else {
       this.envDamageAccum = 0;
@@ -3057,36 +3048,18 @@ export class GameEngine {
       }
     }
 
-    // 3. Mob Spawn Grid (16x16 cells within 208 tiles, 1200s cycle) & Arc 1 Boss check
-    if (this.simTimeSec - this.lastSpawnEvalSec >= 1.8) {
-      this.lastSpawnEvalSec = this.simTimeSec;
-      this.flushPendingChunksSync(600);
-      this.ensureNearbyBossesSpawned();
-      const regularCount = this.enemies.filter((e) => !e.isBoss && e.state !== 'dying').length;
-      const candidates = this.mobSpawner.evaluateSpawns({
-        playerX: this.player.x,
-        playerY: this.player.y,
-        simTimeSec: this.simTimeSec,
-        activeRegularMobCount: regularCount,
-        maxRegularMobs: 28,
-        getBiomeId: (tx, ty) => getBiomeAt(tx, ty, this.worldConfig).id,
-        isWalkable: (tx, ty) => isTileWalkable(this.getTile(tx, ty)),
-      });
-      for (const c of candidates) {
-        const def = getEnemyDef(c.enemyDefId);
-        if (def) this.spawnEnemy(def, c.tx + 0.5, c.ty + 0.5);
-      }
-    }
+    // 3. Mob Spawn Grid (loaded-chunk-safe 56-tile radius, 1200s cycle) & Boss check
+    this.combat.evaluateSpawnsIfDue();
 
     // 4. Step Enemies & Projectiles
-    this.stepEnemies(dt);
-    this.stepProjectiles(dt);
+    this.combat.stepEnemies(dt);
+    this.combat.stepProjectiles(dt);
 
     // 4.5 Step Phase 4 Electrical Automation, Drills, Conveyors, Auto-Furnaces & Robot Arms
     this.automation.tick(dt, this.getAutomationTickContext());
 
     // 4.6 Step Phase 5 Cattle Ranching & Active Bombs
-    this.stepActiveBombs(dt);
+    this.combat.stepActiveBombs(dt);
     if (this.cattleData.cattle.length > 0) {
       const ranchRes = stepCattleSimulation(this.cattleData, dt, {
         consumeGroundFood: (cx, cy, acceptedIds, radius) => {
@@ -3213,97 +3186,6 @@ export class GameEngine {
     }
   }
 
-  private stepActiveBombs(dt: number): void {
-    for (let i = this.activeBombs.length - 1; i >= 0; i--) {
-      const b = this.activeBombs[i];
-      b.fuseRemainingSec -= dt;
-      if (b.fuseRemainingSec <= 0) {
-        this.detonateBomb(b);
-        this.activeBombs.splice(i, 1);
-      }
-    }
-  }
-
-  private detonateBomb(bomb: ActiveBomb): void {
-    const cx = Math.floor(bomb.x);
-    const cy = Math.floor(bomb.y);
-    const rCeil = Math.ceil(bomb.radius);
-    let brokenWalls = 0;
-
-    const skillBonuses = computeSkillBonuses(this.player.skills);
-    const expMult = 1 + skillBonuses.explosiveDamagePct;
-    const effectiveWallDamage = Math.round(bomb.wallDamage * expMult);
-    const effectiveEntityDamage = Math.round(bomb.entityDamage * expMult);
-
-    for (let dy = -rCeil; dy <= rCeil; dy++) {
-      for (let dx = -rCeil; dx <= rCeil; dx++) {
-        const tx = cx + dx;
-        const ty = cy + dy;
-        const dist = Math.hypot(tx + 0.5 - bomb.x, ty + 0.5 - bomb.y);
-        if (dist > bomb.radius) continue;
-        const cell = this.getTile(tx, ty);
-        const wId = getWallId(cell);
-        if (wId === WallId.None) continue;
-        const wDef = getWallDef(wId);
-        if (!wDef || wDef.indestructible) continue;
-        if (wId === WallId.GreatBarrier && !this.greatBarrierUnlocked) continue;
-        const hitRes = applyMiningHit(
-          tx,
-          ty,
-          cell,
-          this.wallDamage,
-          effectiveWallDamage,
-          false,
-          this.simTimeSec,
-          this.greatBarrierUnlocked,
-        );
-        if (hitRes.hit) {
-          this.setTile(tx, ty, hitRes.newCell);
-          if (hitRes.destroyed) {
-            brokenWalls += 1;
-            this.player.tilesMined += 1;
-            const extraOres = rollExtraOreDrops(hitRes.drops, skillBonuses.extraOreChance);
-            for (const drop of [...hitRes.drops, ...extraOres]) {
-              this.droppedItems.push({
-                id: this.nextDropId++,
-                itemId: drop.itemId,
-                count: drop.count,
-                x: tx + 0.5,
-                y: ty + 0.5,
-                vx: (Math.random() - 0.5) * 2.4,
-                vy: (Math.random() - 0.5) * 2.4,
-                age: 0.1,
-              });
-            }
-          }
-        }
-      }
-    }
-
-    let hitEnemies = 0;
-    for (const e of this.enemies) {
-      if (e.state === 'dying') continue;
-      const dist = Math.hypot(e.x - bomb.x, e.y - bomb.y);
-      if (dist <= bomb.radius + e.radius) {
-        hitEnemies += 1;
-        this.damageEnemy(e, effectiveEntityDamage, false, e.x - bomb.x, e.y - bomb.y);
-      }
-    }
-
-    const playerDist = Math.hypot(this.player.x - bomb.x, this.player.y - bomb.y);
-    if (playerDist <= bomb.radius + PLAYER_RADIUS) {
-      this.applyDamageToPlayer(Math.max(1, Math.round(bomb.entityDamage * 0.5)), false, false);
-    }
-
-    const expXp = Math.max(3, brokenWalls * 2 + hitEnemies * 6);
-    this.grantSkillXp('explosives', expXp);
-    this.audio.playWallBreak(0.65, bomb.x - this.player.x);
-    this.renderer.spawnParticles(bomb.x, 0.55, bomb.y, bomb.colorHex, 28, 5.2);
-    this.renderer.addCameraTrauma(0.55);
-    this.worldMap.minimapDirty = true;
-    this.emitHud(true);
-  }
-
   private createReusableAutomationTickContext(): AutomationTickContext {
     return {
       droppedItems: this.droppedItems,
@@ -3416,8 +3298,8 @@ export class GameEngine {
       count++;
     };
     setActor(this.player.x, this.player.y);
-    for (let i = 0; i < this.enemies.length; i++) {
-      const e = this.enemies[i];
+    for (let i = 0; i < this.combat.enemies.length; i++) {
+      const e = this.combat.enemies[i];
       if (e.state !== 'dying') {
         setActor(e.x, e.y);
       }
@@ -3427,505 +3309,6 @@ export class GameEngine {
     this.automationTickContext.chests = this.chests;
     this.automationTickContext.greatBarrierUnlocked = this.greatBarrierUnlocked;
     return this.automationTickContext;
-  }
-
-  private stepEnemies(dt: number): void {
-    let activeAttackTokens = this.enemies.filter(
-      (e) => e.state === 'windup' || e.state === 'attack',
-    ).length;
-
-    for (let i = this.enemies.length - 1; i >= 0; i--) {
-      const e = this.enemies[i];
-      if (e.hitFlashTimer > 0) e.hitFlashTimer = Math.max(0, e.hitFlashTimer - dt);
-      if (e.cooldownTimer > 0) e.cooldownTimer = Math.max(0, e.cooldownTimer - dt);
-
-      if (e.state === 'dying') {
-        e.dyingTimer -= dt;
-        if (e.dyingTimer <= 0) {
-          this.enemies.splice(i, 1);
-        }
-        continue;
-      }
-
-      const def = getEnemyDef(e.defId);
-      if (!def) continue;
-
-      const dx = this.player.x - e.x;
-      const dy = this.player.y - e.y;
-      const dist = Math.hypot(dx, dy);
-
-      // Boss leash: prevent terrain-phasing bosses from drifting infinitely away
-      if (e.isBoss && shouldBossLeash(e, this.player.x, this.player.y)) {
-        e.x = e.homeX;
-        e.y = e.homeY;
-        e.vx = 0;
-        e.vy = 0;
-        e.hp = e.maxHp;
-        e.state = 'idle';
-        e.stateTimer = 0;
-        e.telegraphRadius = 0;
-        continue;
-      }
-
-      // Despawn far-away regular mobs
-      if (!e.isBoss && dist > 68) {
-        this.enemies.splice(i, 1);
-        continue;
-      }
-
-      const nx = dist > 0.01 ? dx / dist : 0;
-      const ny = dist > 0.01 ? dy / dist : 1;
-
-      if (e.state === 'windup') {
-        e.vx *= 0.8;
-        e.vy *= 0.8;
-        e.stateTimer -= dt;
-        if (e.stateTimer <= 0) {
-          e.state = 'attack';
-          this.executeEnemyAttack(e, def, nx, ny);
-        }
-        continue;
-      }
-
-      if (e.state === 'attack') {
-        e.stateTimer -= dt;
-        const nextX = e.x + e.vx * dt;
-        const nextY = e.y + e.vy * dt;
-        if (e.policy === 'boss_worm' || this.canEntityOccupy(nextX, nextY, e.radius * 0.7)) {
-          e.x = nextX;
-          e.y = nextY;
-        }
-        if (dist <= e.radius + PLAYER_RADIUS + 0.35 && this.player.invulnTimer <= 0) {
-          this.applyDamageToPlayer(e.damage, false, e.isBoss);
-        }
-        if (e.stateTimer <= 0) {
-          e.state = 'recover';
-          e.stateTimer = 0.35;
-          e.cooldownTimer = def.attackCooldownSec;
-        }
-        continue;
-      }
-
-      if (e.state === 'recover') {
-        e.vx *= 0.78;
-        e.vy *= 0.78;
-        e.stateTimer -= dt;
-        if (e.stateTimer <= 0) e.state = 'move';
-        continue;
-      }
-
-      // Idle or Move toward/around player
-      if (dist <= def.aggroRange) {
-        e.state = 'move';
-
-        // Trigger telegraphed attack if in range & token available
-        const canAttack =
-          dist <= def.attackRange &&
-          e.cooldownTimer <= 0 &&
-          (e.isBoss || activeAttackTokens < MAX_ATTACK_TOKENS);
-
-        if (canAttack) {
-          e.state = 'windup';
-          e.stateTimer = def.windupSec;
-          if (e.policy === 'boss_slime') {
-            e.telegraphX = this.player.x;
-            e.telegraphY = this.player.y;
-            e.telegraphRadius = 2.8;
-          } else if (e.policy === 'charger') {
-            e.telegraphX = e.x + nx * Math.min(dist, 3.0);
-            e.telegraphY = e.y + ny * Math.min(dist, 3.0);
-            e.telegraphRadius = 1.45;
-          } else {
-            e.telegraphX = e.x + nx * Math.min(dist, 2.2);
-            e.telegraphY = e.y + ny * Math.min(dist, 2.2);
-            e.telegraphRadius =
-              e.policy === 'boss_worm' ? 2.1 : e.isBoss ? 2.2 : 1.15;
-          }
-          activeAttackTokens++;
-          continue;
-        }
-
-        // Distinct movement policies per archetype
-        let targetVx = nx * e.speed;
-        let targetVy = ny * e.speed;
-
-        if (e.policy === 'kiter' || e.policy === 'boss_mage') {
-          const desiredDist = e.isBoss ? 6.5 : 5.2;
-          if (dist < desiredDist - 1.0) {
-            targetVx = -nx * e.speed * 0.9;
-            targetVy = -ny * e.speed * 0.9;
-          } else {
-            // Orbit strafe
-            targetVx = -ny * e.speed * 0.85;
-            targetVy = nx * e.speed * 0.85;
-          }
-        } else if (e.policy === 'boss_worm') {
-          e.orbitAngle += dt * 1.4;
-          targetVx = (nx * 0.75 + Math.cos(e.orbitAngle) * 0.45) * e.speed;
-          targetVy = (ny * 0.75 + Math.sin(e.orbitAngle) * 0.45) * e.speed;
-        }
-
-        // Zero-allocation scalar soft separation force so packs fan out and flank instead of stacking
-        let sepX = 0;
-        let sepY = 0;
-        for (let j = 0; j < this.enemies.length; j++) {
-          if (j === i) continue;
-          const other = this.enemies[j];
-          if (other.state === 'dying') continue;
-          const ox = e.x - other.x;
-          const oy = e.y - other.y;
-          const minDist = e.radius + other.radius + 0.35;
-          const dSq = ox * ox + oy * oy;
-          if (dSq < minDist * minDist) {
-            if (dSq > 1e-6) {
-              const d = Math.sqrt(dSq);
-              const push = ((minDist - d) / minDist) * 2.8;
-              sepX += (ox / d) * push;
-              sepY += (oy / d) * push;
-            } else {
-              sepX += (i & 1 ? 1 : -1) * 1.2;
-              sepY += (i & 2 ? 1 : -1) * 1.2;
-            }
-          }
-        }
-        targetVx += sepX;
-        targetVy += sepY;
-
-        e.vx += (targetVx - e.vx) * 0.25;
-        e.vy += (targetVy - e.vy) * 0.25;
-
-        const mx = e.x + e.vx * dt;
-        const my = e.y + e.vy * dt;
-        if (e.policy === 'boss_worm') {
-          e.x = mx;
-          e.y = my;
-        } else {
-          if (this.canEntityOccupy(mx, e.y, e.radius * 0.65)) e.x = mx;
-          if (this.canEntityOccupy(e.x, my, e.radius * 0.65)) e.y = my;
-        }
-
-        // Contact damage if colliding closely
-        if (dist <= e.radius + PLAYER_RADIUS + 0.12 && this.player.invulnTimer <= 0) {
-          this.applyDamageToPlayer(Math.round(e.damage * 0.75), false, e.isBoss);
-        }
-      } else {
-        e.state = 'idle';
-        e.vx *= 0.8;
-        e.vy *= 0.8;
-      }
-    }
-  }
-
-  private executeEnemyAttack(e: EnemyInstance, def: EnemyDef, nx: number, ny: number): void {
-    if (e.policy === 'kiter') {
-      e.stateTimer = 0.15;
-      // Predictive lead aiming based on player's current velocity
-      const distToPlayer = Math.hypot(this.player.x - e.x, this.player.y - e.y);
-      const leadSec = Math.min(0.45, distToPlayer / 14);
-      const leadDx = this.player.x + this.player.vx * leadSec - e.x;
-      const leadDy = this.player.y + this.player.vy * leadSec - e.y;
-      const baseAngle = Math.atan2(leadDy, leadDx);
-      if (def.damage >= 55) {
-        // High-tier ranged mobs (desert_scorpion, void_wraith) fire a 3-way spread
-        const projSpeed = 9.0;
-        const offsets = [-0.22, 0, 0.22];
-        for (let k = 0; k < offsets.length; k++) {
-          const a = baseAngle + offsets[k];
-          this.spawnProjectile(
-            false,
-            e.x,
-            e.y,
-            Math.cos(a) * projSpeed,
-            Math.sin(a) * projSpeed,
-            e.damage,
-            0.27,
-            def.primaryHex,
-          );
-        }
-      } else {
-        this.spawnProjectile(
-          false,
-          e.x,
-          e.y,
-          Math.cos(baseAngle) * 8.5,
-          Math.sin(baseAngle) * 8.5,
-          e.damage,
-          0.26,
-          def.primaryHex,
-        );
-      }
-    } else if (e.policy === 'boss_mage' || e.policy === 'boss_titan') {
-      e.stateTimer = 0.2;
-      const baseAngle = Math.atan2(ny, nx);
-      const offsets = e.policy === 'boss_titan' ? [-0.52, -0.26, 0, 0.26, 0.52] : [-0.36, 0, 0.36];
-      for (const offset of offsets) {
-        const a = baseAngle + offset;
-        this.spawnProjectile(
-          false,
-          e.x,
-          e.y,
-          Math.cos(a) * 9.4,
-          Math.sin(a) * 9.4,
-          e.damage,
-          0.32,
-          def.primaryHex,
-        );
-      }
-    } else if (e.policy === 'boss_commander' || e.policy === 'boss_void') {
-      e.stateTimer = 0.25;
-      const bolts = e.policy === 'boss_void' ? 8 : 6;
-      const baseAngle = Math.atan2(ny, nx) + this.simTimeSec * 0.4;
-      for (let k = 0; k < bolts; k++) {
-        const a = baseAngle + (k * Math.PI * 2) / bolts;
-        this.spawnProjectile(
-          false,
-          e.x,
-          e.y,
-          Math.cos(a) * 9.8,
-          Math.sin(a) * 9.8,
-          e.damage,
-          0.34,
-          def.accentHex,
-        );
-      }
-    } else if (e.policy === 'boss_slime') {
-      // Leap slam onto telegraph target, clamped to last walkable position so boss never clips into walls/chasm
-      const occR = e.radius * 0.65;
-      let landX = e.x;
-      let landY = e.y;
-      if (this.canEntityOccupy(e.telegraphX, e.telegraphY, occR)) {
-        landX = e.telegraphX;
-        landY = e.telegraphY;
-      } else {
-        const steps = 8;
-        for (let s = 1; s <= steps; s++) {
-          const t = s / steps;
-          const cx = e.x + (e.telegraphX - e.x) * t;
-          const cy = e.y + (e.telegraphY - e.y) * t;
-          if (this.canEntityOccupy(cx, cy, occR)) {
-            landX = cx;
-            landY = cy;
-          } else {
-            break;
-          }
-        }
-      }
-      e.x = landX;
-      e.y = landY;
-      e.vx = 0;
-      e.vy = 0;
-      e.stateTimer = 0.22;
-      this.renderer.spawnParticles(e.x, 0.3, e.y, def.primaryHex, 18, 4.2);
-      this.renderer.addCameraTrauma(0.36);
-      const d = Math.hypot(this.player.x - e.x, this.player.y - e.y);
-      if (d <= e.telegraphRadius) {
-        this.applyDamageToPlayer(e.damage, false, true);
-      }
-    } else if (e.policy === 'boss_worm' || e.policy === 'boss_dragon' || e.policy === 'charger') {
-      const burst = e.policy === 'boss_dragon' ? 12.8 : e.isBoss ? 11.5 : 10.2;
-      e.vx = nx * burst;
-      e.vy = ny * burst;
-      e.stateTimer = e.isBoss ? 0.45 : 0.3;
-      if (e.policy === 'boss_dragon') {
-        this.spawnProjectile(false, e.x, e.y, nx * 10.5, ny * 10.5, e.damage * 0.85, 0.34, def.accentHex);
-      }
-    } else {
-      // Leaper hop lunge
-      e.vx = nx * 9.2;
-      e.vy = ny * 9.2;
-      e.stateTimer = 0.24;
-    }
-  }
-
-  private spawnProjectile(
-    fromPlayer: boolean,
-    x: number,
-    y: number,
-    vx: number,
-    vy: number,
-    damage: number,
-    radius: number,
-    colorHex: string,
-    isCrit = false,
-    skillId?: 'magic' | 'ranged',
-  ): void {
-    this.projectiles.push({
-      uid: this.nextProjectileUid++,
-      fromPlayer,
-      x,
-      y,
-      vx,
-      vy,
-      damage,
-      radius,
-      life: 1.8,
-      colorHex,
-      isCrit,
-      skillId,
-    });
-  }
-
-  private stepProjectiles(dt: number): void {
-    for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const p = this.projectiles[i];
-      p.life -= dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-
-      if (p.life <= 0) {
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      // Wall impact
-      if (getWallId(this.getTile(Math.floor(p.x), Math.floor(p.y))) !== WallId.None) {
-        this.renderer.spawnParticles(p.x, 0.45, p.y, p.colorHex, 6, 2.0);
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      if (p.fromPlayer) {
-        let hit = false;
-        for (const e of this.enemies) {
-          if (e.state === 'dying') continue;
-          if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
-            this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy);
-            this.grantSkillXp(p.skillId ?? 'ranged', 2);
-            hit = true;
-            break;
-          }
-        }
-        if (hit) this.projectiles.splice(i, 1);
-      } else {
-        if (Math.hypot(this.player.x - p.x, this.player.y - p.y) <= PLAYER_RADIUS + p.radius) {
-          this.applyDamageToPlayer(p.damage, Boolean(p.armorIgnoring), true);
-          this.projectiles.splice(i, 1);
-        }
-      }
-    }
-  }
-
-  private applyDamageToPlayer(rawDamage: number, armorIgnoring: boolean, _isBossSource: boolean): void {
-    if (this.player.invulnTimer > 0 && !armorIgnoring) return;
-    const stats = this.getPlayerStats();
-    const res = computeIncomingDamage({
-      rawDamage,
-      armor: stats.armor,
-      isBlocking: this.player.blocking,
-      shieldBlockReduction: stats.blockReduction,
-      bossDamageReduction: 0,
-      armorIgnoring,
-    });
-
-    this.player.hp = Math.max(0, this.player.hp - res.finalDamage);
-    if (!armorIgnoring) {
-      this.player.invulnTimer = 0.55;
-    }
-
-    if (res.blocked) {
-      // Exact Section 5.2 rule: Shield durability consumed ONLY on actual block
-      const shieldSlot = getActiveLoadout(this.player).offhand;
-      consumeSlotDurability(shieldSlot, 1);
-      this.grantSkillXp('vitality', 2);
-      this.audio.playShieldBlock();
-      this.renderer.spawnParticles(this.player.x, 0.65, this.player.y, '#7dd3fc', 10, 2.8);
-      this.showToast(`360° ガード成功! (被ダメ ${res.finalDamage})`);
-    } else {
-      // Armor durability wear on hit
-      const loadout = getActiveLoadout(this.player);
-      consumeSlotDurability(loadout.helmet, 1);
-      consumeSlotDurability(loadout.chest, 1);
-      consumeSlotDurability(loadout.legs, 1);
-      this.grantSkillXp('vitality', 1);
-      this.audio.playPlayerHurt();
-      this.renderer.spawnParticles(this.player.x, 0.55, this.player.y, '#ef4444', 10, 2.6);
-      this.renderer.addCameraTrauma(0.32);
-    }
-
-    if (this.player.hp <= 0) {
-      this.setPhase('gameover');
-    } else {
-      this.emitHud(true);
-    }
-  }
-
-  private damageEnemy(
-    e: EnemyInstance,
-    rawDmg: number,
-    isCrit: boolean,
-    dirX: number,
-    dirY: number,
-  ): void {
-    const mitigation = computeIncomingDamage({ rawDamage: rawDmg, armor: e.armor });
-    e.hp = Math.max(0, e.hp - mitigation.finalDamage);
-    e.hitFlashTimer = 0.14;
-    const len = Math.max(0.01, Math.hypot(dirX, dirY));
-    const kb = e.isBoss ? 1.2 : 3.4;
-    e.vx += (dirX / len) * kb;
-    e.vy += (dirY / len) * kb;
-
-    this.audio.playEnemyHit(isCrit, e.x - this.player.x);
-    this.renderer.spawnParticles(
-      e.x,
-      0.55,
-      e.y,
-      isCrit ? '#fef08a' : '#f87171',
-      isCrit ? 14 : 8,
-      3.2,
-    );
-    this.renderer.addCameraTrauma(isCrit ? 0.25 : 0.12);
-
-    if (e.hp <= 0 && e.state !== 'dying') {
-      e.state = 'dying';
-      e.dyingTimer = 0.35;
-      this.player.enemiesDefeated += 1;
-      this.hitstopSec = e.isBoss ? 0.065 : 0.025;
-
-      const def = getEnemyDef(e.defId);
-      if (def) {
-        if (def.isBoss) {
-          this.defeatedBossIds.add(def.id);
-          this.audio.playCoreAwaken();
-          if (def.soulId && !this.unlockedSoulIds.has(def.soulId)) {
-            this.unlockedSoulIds.add(def.soulId);
-            this.activeSoulIds.add(def.soulId);
-            this.showToast(`${def.name}を撃破! 「${def.soulName ?? '巨人の魂'}」を解放・有効化!`);
-          } else {
-            this.showToast(`${def.name} を撃破! 戦利品を回収しました!`);
-          }
-        }
-        const drops = rollEnemyDrops(def, Boolean(this.worldConfig.hardMode));
-        // Ancient Coin & Phase 3 ingredient drops
-        drops.push({
-          itemId: 'ancient_coin',
-          count: def.isBoss ? 120 : 8 + Math.floor(Math.random() * 14),
-        });
-        if (Math.random() < (def.isBoss ? 1.0 : 0.45)) {
-          drops.push({
-            itemId: def.id.includes('slime') ? 'slime_meat' : 'cave_berry',
-            count: def.isBoss ? 3 : 1,
-          });
-        }
-        this.grantSkillXp('vitality', def.isBoss ? 12 : 4);
-        if (this.activeSoulIds.size > 0) {
-          this.grantSkillXp('summoning', def.isBoss ? 10 : 3);
-        }
-        for (const d of drops) {
-          const ang = Math.random() * Math.PI * 2;
-          this.droppedItems.push({
-            id: this.nextDropId++,
-            itemId: d.itemId,
-            count: d.count,
-            x: e.x,
-            y: e.y,
-            vx: Math.cos(ang) * 1.8,
-            vy: Math.sin(ang) * 1.8,
-            age: 0,
-          });
-        }
-      }
-      this.emitHud(true);
-    }
   }
 
   private canEntityOccupy(wx: number, wy: number, r: number): boolean {
@@ -4057,7 +3440,7 @@ export class GameEngine {
       }
 
       if (this.actionCooldownSec <= 0) {
-        const attacked = this.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
+        const attacked = this.combat.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
         if (!attacked && tapInReach) {
           this.performMiningAt(tapPt.tx, tapPt.ty);
         }
@@ -4089,7 +3472,7 @@ export class GameEngine {
         aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
         miningReach: MINING_CONFIG.baseMiningReachTiles,
         preferCombat: isWeapon,
-        enemies: this.enemies
+        enemies: this.combat.enemies
           .filter((e) => e.state !== 'dying')
           .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
         isMineableWallAt: isMineableTarget,
@@ -4186,7 +3569,7 @@ export class GameEngine {
       this.input.worldTouchHolding;
 
     if (wantsPrimary && this.actionCooldownSec <= 0) {
-      const attacked = this.tryPerformCombatAttack(wx, wz);
+      const attacked = this.combat.tryPerformCombatAttack(wx, wz);
       if (!attacked && inReach) {
         this.performMiningAt(tx, ty);
       }
@@ -4269,148 +3652,6 @@ export class GameEngine {
     } else if (edges.right && inReach) {
       this.performInteractOrPlaceAt(tx, ty);
     }
-  }
-
-  private tryPerformCombatAttack(aimX: number, aimZ: number): boolean {
-    const slot = this.player.hotbar[this.player.selectedHotbarIndex];
-    const item = slot ? getItemDef(slot.itemId) : undefined;
-    const isWeapon = item?.category === 'weapon';
-
-    // Phase 5 Bomb deployment on primary click/button (prevent placement inside solid walls)
-    if (item?.category === 'bomb' && item.bombRadius) {
-      const dxB = aimX - this.player.x;
-      const dyB = aimZ - this.player.y;
-      const distB = Math.hypot(dxB, dyB);
-      const throwDist = Math.min(3.5, Math.max(0.8, distB));
-      const dirX = dxB / Math.max(0.05, distB);
-      const dirY = dyB / Math.max(0.05, distB);
-      let bx = this.player.x + dirX * throwDist;
-      let by = this.player.y + dirY * throwDist;
-      if (getWallId(this.getTile(Math.floor(bx), Math.floor(by))) !== WallId.None) {
-        let validFound = false;
-        for (let step = 7; step >= 0; step--) {
-          const candX = this.player.x + dirX * (throwDist * (step / 8));
-          const candY = this.player.y + dirY * (throwDist * (step / 8));
-          if (getWallId(this.getTile(Math.floor(candX), Math.floor(candY))) === WallId.None) {
-            bx = candX;
-            by = candY;
-            validFound = true;
-            break;
-          }
-        }
-        if (!validFound) {
-          this.showToast('壁の中には爆弾を設置できません');
-          return true;
-        }
-      }
-      this.activeBombs.push({
-        uid: this.nextBombUid++,
-        itemId: item.id,
-        x: bx,
-        y: by,
-        fuseRemainingSec: item.bombFuseSec ?? 1.4,
-        maxFuseSec: item.bombFuseSec ?? 1.4,
-        radius: item.bombRadius,
-        wallDamage: item.bombWallDamage ?? 240,
-        entityDamage: item.bombEntityDamage ?? 85,
-        colorHex: item.accentHex,
-      });
-      this.consumeSelectedHotbar(1);
-      this.actionCooldownSec = 0.45;
-      this.audio.playPlaceBlock(true, bx - this.player.x);
-      this.showToast(`${item.name}を設置! 退避してください!`);
-      this.emitHud(true);
-      return true;
-    }
-
-    const dx = aimX - this.player.x;
-    const dy = aimZ - this.player.y;
-    const len = Math.max(0.01, Math.hypot(dx, dy));
-    const nx = dx / len;
-    const ny = dy / len;
-
-    // Ranged weapon (Arcane Staff) fires projectile even without melee enemy in range
-    if (isWeapon && item?.isRanged) {
-      const cooldownSec = (item.attackCooldownMs ?? 380) / 1000;
-      this.actionCooldownSec = cooldownSec;
-      this.player.facingX = nx;
-      this.player.facingY = ny;
-      this.player.swingDuration = cooldownSec * 0.75;
-      this.player.swingTimer = this.player.swingDuration;
-
-      const stats = this.getPlayerStats();
-      const roll = computeOutgoingDamage({
-        baseDamage: stats.weaponDamage,
-        critChance: stats.critChance,
-      });
-      const isMagicWeapon =
-        item.damageType === 'magic' ||
-        (!item.damageType &&
-          (item.id.includes('staff') || item.id.includes('wand') || item.id.includes('arcane')));
-      this.spawnProjectile(
-        true,
-        this.player.x + nx * 0.5,
-        this.player.y + ny * 0.5,
-        nx * 13.5,
-        ny * 13.5,
-        roll.damage,
-        0.26,
-        item.accentHex,
-        roll.isCrit,
-        isMagicWeapon ? 'magic' : 'ranged',
-      );
-      consumeSlotDurability(slot, 1);
-      this.audio.playSwordSwing(nx);
-      return true;
-    }
-
-    // Check melee cone for enemies
-    const reach = item?.attackRange ?? 2.15;
-    const targets: EnemyInstance[] = [];
-    for (const e of this.enemies) {
-      if (e.state === 'dying') continue;
-      const ex = e.x - this.player.x;
-      const ey = e.y - this.player.y;
-      const d = Math.hypot(ex, ey);
-      if (d <= reach + e.radius) {
-        const dot = (ex * nx + ey * ny) / Math.max(0.01, d);
-        if (dot >= 0.15 || d < 1.3) {
-          targets.push(e);
-        }
-      }
-    }
-
-    if (targets.length === 0 && !isWeapon) return false;
-
-    const cooldownSec = (item?.attackCooldownMs ?? 320) / 1000;
-    this.actionCooldownSec = cooldownSec;
-    this.player.facingX = nx;
-    this.player.facingY = ny;
-    this.player.swingDuration = cooldownSec * 0.8;
-    this.player.swingTimer = this.player.swingDuration;
-
-    const yaw = Math.atan2(nx, ny);
-    this.renderer.spawnSlashArc(
-      this.player.x + nx * 0.55,
-      this.player.y + ny * 0.55,
-      yaw,
-      item?.accentHex ?? '#f59e0b',
-    );
-    this.audio.playSwordSwing(nx);
-
-    if (targets.length > 0) {
-      const stats = this.getPlayerStats();
-      for (const e of targets) {
-        const roll = computeOutgoingDamage({
-          baseDamage: stats.weaponDamage,
-          critChance: stats.critChance,
-        });
-        this.damageEnemy(e, roll.damage, roll.isCrit, e.x - this.player.x, e.y - this.player.y);
-      }
-      consumeSlotDurability(slot, 1);
-      this.grantSkillXp('melee', 2 * targets.length);
-    }
-    return true;
   }
 
   private performMiningAt(tx: number, ty: number): void {
@@ -4787,18 +4028,7 @@ export class GameEngine {
         this.showToast('壁の中には爆弾を設置できません');
         return;
       }
-      this.activeBombs.push({
-        uid: this.nextBombUid++,
-        itemId: item.id,
-        x: tx + 0.5,
-        y: ty + 0.5,
-        fuseRemainingSec: item.bombFuseSec ?? 1.4,
-        maxFuseSec: item.bombFuseSec ?? 1.4,
-        radius: item.bombRadius,
-        wallDamage: item.bombWallDamage ?? 240,
-        entityDamage: item.bombEntityDamage ?? 85,
-        colorHex: item.accentHex,
-      });
+      this.combat.deployBomb(item, tx + 0.5, ty + 0.5);
       this.consumeSelectedHotbar(1);
       this.audio.playPlaceBlock(true, tx + 0.5 - this.player.x);
       this.showToast(`${item.name}を設置! 退避してください!`);
@@ -5047,53 +4277,6 @@ export class GameEngine {
     }
   }
 
-  private buildBossSummaries(): BossStatusSummary[] {
-    return ALL_BOSSES.map((b) => {
-      const anchor = getBossSpawnAnchorForConfig(b.id, this.worldConfig) ?? b.spawnAnchor;
-      const ax = anchor?.x ?? 0;
-      const ay = anchor?.y ?? 0;
-      const coreItemId = BOSS_CORE_BY_ID[b.id] ?? '';
-      return {
-        id: b.id,
-        name: b.name,
-        arc: b.arc ?? 5,
-        biomeName: getBiomeDef(b.biomeId).name,
-        anchorX: ax,
-        anchorY: ay,
-        distance: Math.round(Math.hypot(ax - this.player.x, ay - this.player.y)),
-        defeated: this.defeatedBossIds.has(b.id),
-        coreItemId,
-        coreSocketed: coreItemId ? this.socketedCoreIds.has(coreItemId) : false,
-        maxHp: b.maxHp,
-        primaryHex: b.primaryHex,
-        soulId: b.soulId,
-        soulName: b.soulName,
-        soulDescription: b.soulDescription,
-        soulUnlocked: b.soulId ? this.unlockedSoulIds.has(b.soulId) : false,
-        soulActive: b.soulId ? this.activeSoulIds.has(b.soulId) : false,
-      };
-    });
-  }
-
-  private getActiveBossHud(): ActiveBossHud | null {
-    let nearest: EnemyInstance | null = null;
-    let bestDist = 28;
-    for (const e of this.enemies) {
-      if (!e.isBoss || e.state === 'dying') continue;
-      const d = Math.hypot(e.x - this.player.x, e.y - this.player.y);
-      if (d < bestDist) {
-        bestDist = d;
-        nearest = e;
-      }
-    }
-    if (!nearest) return null;
-    return {
-      name: nearest.name,
-      hp: Math.ceil(nearest.hp),
-      maxHp: Math.ceil(nearest.maxHp),
-    };
-  }
-
   private emitHud(force: boolean): void {
     const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
     const stats = this.getPlayerStats();
@@ -5193,7 +4376,7 @@ export class GameEngine {
       }));
     }
     if (rebuildHeavy || !this.cachedBossSummaries) {
-      this.cachedBossSummaries = this.buildBossSummaries();
+      this.cachedBossSummaries = this.combat.buildBossSummaries();
     }
     if (rebuildHeavy || !this.cachedCookingCodexSnapshot) {
       this.cachedCookingCodexSnapshot = this.player.cookingCodex.map((c) => ({ ...c }));
@@ -5269,7 +4452,7 @@ export class GameEngine {
       hoveredTileName: hoveredName,
       hoveredTileHp: hoveredHp,
       hoveredTileCoords: this.hoveredTile ? { ...this.hoveredTile } : null,
-      activeBoss: this.getActiveBossHud(),
+      activeBoss: this.combat.getActiveBossHud(),
       bossSummaries: this.cachedBossSummaries,
       socketedCores: Array.from(this.socketedCoreIds),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
@@ -5301,7 +4484,7 @@ export class GameEngine {
       workerQueueMs: Number(this.lastWorkerMs.toFixed(1)),
       timeScale: this.timeScale,
       isSoftwareGl: this.renderer.isSoftwareGl,
-      activeEnemies: this.enemies.filter((e) => e.state !== 'dying').length,
+      activeEnemies: this.combat.getActiveEnemyCount(),
     });
   }
 

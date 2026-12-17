@@ -81,6 +81,15 @@ export class PersistenceCoordinator {
     return this.saveManager.clearWorld(worldId);
   }
 
+  public saveChunkFallback(
+    worldId: string,
+    cx: number,
+    cy: number,
+    cells: Uint32Array,
+  ): Promise<boolean> {
+    return this.saveManager.saveChunkFallback(worldId, cx, cy, cells);
+  }
+
   /**
    * Deduplicates concurrent IndexedDB fallback loads for the same chunk coordinate
    * and guarantees in-flight entry cleanup in `finally`.
@@ -149,24 +158,41 @@ export class PersistenceCoordinator {
 
   /**
    * Safely merges asynchronously restored chunk cells into an active in-memory chunk:
-   * skips overwrite if terrain was already edited locally (`dirtyTerrain`), otherwise
-   * preserves current exploration bits via bitwise OR and marks the chunk for mesh rebuild.
+   * - If provisional terrain edits were tracked in `pendingEditIndices`, restores all
+   *   unmodified cells from `savedCells` (OR-ing explored bits) while preserving only
+   *   the locally edited cell indices, and keeps `dirtySave = true`.
+   * - If `dirtyTerrain` is set without `pendingEditIndices`, skips overwrite to protect
+   *   post-load local terrain changes.
+   * - Always preserves current exploration bits via bitwise OR and marks the chunk for mesh rebuild.
    */
   public static mergeFallbackChunkIntoActive(
     current: ChunkData,
     savedCells: Uint32Array,
   ): boolean {
-    if (current.dirtyTerrain) {
+    const pendingEdits = current.pendingEditIndices;
+    const hasTrackedPendingEdits = Boolean(pendingEdits && pendingEdits.size > 0);
+    if (current.dirtyTerrain && !hasTrackedPendingEdits) {
+      current.awaitingPersistedLoad = false;
+      current.pendingEditIndices = undefined;
       return false;
     }
     const merged = savedCells.slice();
     const len = Math.min(merged.length, current.cells.length);
     for (let i = 0; i < len; i++) {
-      merged[i] = (merged[i] | (current.cells[i] & EXPLORED_BIT_MASK)) >>> 0;
+      if (hasTrackedPendingEdits && pendingEdits!.has(i)) {
+        merged[i] = current.cells[i];
+      } else {
+        merged[i] = (merged[i] | (current.cells[i] & EXPLORED_BIT_MASK)) >>> 0;
+      }
     }
     current.cells = merged;
     current.dirtyMesh = true;
     current.dirtySectorMask = 0xffff;
+    current.awaitingPersistedLoad = false;
+    current.pendingEditIndices = undefined;
+    if (hasTrackedPendingEdits) {
+      current.dirtySave = true;
+    }
     return true;
   }
 

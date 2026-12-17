@@ -86,6 +86,19 @@ function ensureMapColorLuts(): void {
   OVERLAY_MAP_COLOR_LUT[OverlayId.FeedingTrough] = hexToPackedAbgr('#d9a841');
   OVERLAY_MAP_COLOR_LUT[OverlayId.HardenedSap] = hexToPackedAbgr('#f59e0b');
   OVERLAY_MAP_COLOR_LUT[OverlayId.Generator] = hexToPackedAbgr('#0ea5e9');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.Wire] = hexToPackedAbgr('#38bdf8');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.Lever] = hexToPackedAbgr('#f59e0b');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.PressurePlate] = hexToPackedAbgr('#94a3b8');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.KineticDynamo] = hexToPackedAbgr('#eab308');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.LogicCircuit] = hexToPackedAbgr('#a855f7');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.CrossCircuit] = hexToPackedAbgr('#06b6d4');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.DelayCircuit] = hexToPackedAbgr('#f97316');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.ElectricLamp] = hexToPackedAbgr('#fde047');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.ElectricDoor] = hexToPackedAbgr('#64748b');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.Conveyor] = hexToPackedAbgr('#94a3b8');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.Drill] = hexToPackedAbgr('#d97706');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.RobotArm] = hexToPackedAbgr('#10b981');
+  OVERLAY_MAP_COLOR_LUT[OverlayId.FishTrap] = hexToPackedAbgr('#0891b2');
   for (let ov = OverlayId.Furnace; ov <= OverlayId.WorkbenchSolar; ov++) {
     OVERLAY_MAP_COLOR_LUT[ov] = hexToPackedAbgr('#34d399');
   }

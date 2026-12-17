@@ -183,7 +183,7 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
                 ['tool', 'ツール'],
                 ['weapon', '武器'],
                 ['armor', '防具・盾'],
-                ['build', '建築・回復'],
+                ['build', '建築・回復・素材'],
               ].map(([key, label]) => (
                 <button
                   key={key}

@@ -382,6 +382,69 @@
       "ingredients": [{ "itemId": "azure_ore", "count": 10 }]
     },
     {
+      "id": "t6_azure_blade",
+      "outputItemId": "azure_blade",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "azure_ore", "count": 10 },
+        { "itemId": "crimson_ingot", "count": 4 }
+      ]
+    },
+    {
+      "id": "t6_azure_staff",
+      "outputItemId": "azure_staff",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "azure_ore", "count": 8 },
+        { "itemId": "ancient_shard", "count": 6 }
+      ]
+    },
+    {
+      "id": "t6_azure_shield",
+      "outputItemId": "azure_shield",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "armor",
+      "ingredients": [
+        { "itemId": "azure_ore", "count": 10 },
+        { "itemId": "iron_ingot", "count": 6 }
+      ]
+    },
+    {
+      "id": "t6_azure_helm",
+      "outputItemId": "azure_helm",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "armor",
+      "ingredients": [{ "itemId": "azure_ore", "count": 8 }]
+    },
+    {
+      "id": "t6_azure_chest",
+      "outputItemId": "azure_chest",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "armor",
+      "ingredients": [{ "itemId": "azure_ore", "count": 12 }]
+    },
+    {
+      "id": "t6_azure_legs",
+      "outputItemId": "azure_legs",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 6,
+      "category": "armor",
+      "ingredients": [{ "itemId": "azure_ore", "count": 10 }]
+    },
+    {
       "id": "t6_workbench_stardust",
       "outputItemId": "workbench_stardust",
       "outputCount": 1,
@@ -403,6 +466,57 @@
       "ingredients": [{ "itemId": "stardust_ore", "count": 10 }]
     },
     {
+      "id": "t7_stardust_blade",
+      "outputItemId": "stardust_blade",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "stardust_ore", "count": 10 },
+        { "itemId": "azure_ore", "count": 6 }
+      ]
+    },
+    {
+      "id": "t7_stardust_staff",
+      "outputItemId": "stardust_staff",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "stardust_ore", "count": 10 },
+        { "itemId": "ancient_shard", "count": 8 }
+      ]
+    },
+    {
+      "id": "t7_stardust_helm",
+      "outputItemId": "stardust_helm",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "armor",
+      "ingredients": [{ "itemId": "stardust_ore", "count": 9 }]
+    },
+    {
+      "id": "t7_stardust_chest",
+      "outputItemId": "stardust_chest",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "armor",
+      "ingredients": [{ "itemId": "stardust_ore", "count": 13 }]
+    },
+    {
+      "id": "t7_stardust_legs",
+      "outputItemId": "stardust_legs",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 7,
+      "category": "armor",
+      "ingredients": [{ "itemId": "stardust_ore", "count": 11 }]
+    },
+    {
       "id": "t7_workbench_solar",
       "outputItemId": "workbench_solar",
       "outputCount": 1,
@@ -421,6 +535,72 @@
       "station": "workbench",
       "minTier": 8,
       "category": "tool",
+      "ingredients": [{ "itemId": "solar_ore", "count": 12 }]
+    },
+    {
+      "id": "t8_solar_greatsword",
+      "outputItemId": "solar_greatsword",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "solar_ore", "count": 12 },
+        { "itemId": "void_ore", "count": 6 }
+      ]
+    },
+    {
+      "id": "t8_void_arc_staff",
+      "outputItemId": "void_arc_staff",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "weapon",
+      "ingredients": [
+        { "itemId": "void_ore", "count": 10 },
+        { "itemId": "solar_ore", "count": 6 }
+      ]
+    },
+    {
+      "id": "t8_solar_aegis",
+      "outputItemId": "solar_aegis",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "armor",
+      "ingredients": [
+        { "itemId": "solar_ore", "count": 10 },
+        { "itemId": "void_ore", "count": 4 }
+      ]
+    },
+    {
+      "id": "t8_solar_helm",
+      "outputItemId": "solar_helm",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "armor",
+      "ingredients": [{ "itemId": "solar_ore", "count": 10 }]
+    },
+    {
+      "id": "t8_solar_chest",
+      "outputItemId": "solar_chest",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "armor",
+      "ingredients": [
+        { "itemId": "solar_ore", "count": 14 },
+        { "itemId": "void_ore", "count": 4 }
+      ]
+    },
+    {
+      "id": "t8_solar_legs",
+      "outputItemId": "solar_legs",
+      "outputCount": 1,
+      "station": "workbench",
+      "minTier": 8,
+      "category": "armor",
       "ingredients": [{ "itemId": "solar_ore", "count": 12 }]
     },
     {

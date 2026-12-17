@@ -57,7 +57,7 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
       { key: 'core', label: 'コア聖域 (0, 3)', x: 0, y: 3 },
       ...bossButtons,
       { key: 'barrier', label: '大障壁 (460, 0)', x: 460, y: 0 },
-      { key: 'void', label: '虚無領域 (1420, 0)', x: 1420, y: 0 },
+      { key: 'void', label: '虚無領域 (1380, 0)', x: 1380, y: 0 },
     ];
   }, [bossSummaries]);
 

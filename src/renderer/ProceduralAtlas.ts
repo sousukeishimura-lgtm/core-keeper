@@ -322,36 +322,46 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillRect(ox + 9, oy + 3, 1, 2);
   }
 
-  // 7. Weapons (96..99)
-  const swords: [number, string, string][] = [
-    [96, '#e07a3c', '#9c481c'], // Copper Sword
-    [97, '#e2e8f0', '#64748b'], // Iron Sword
+  // 7. Weapons (96..99, 185..190)
+  const swords: [number, string, string, string][] = [
+    [96, '#e07a3c', '#9c481c', '#c29346'], // Copper Sword
+    [97, '#e2e8f0', '#64748b', '#c29346'], // Iron Sword
+    [185, '#38bdf8', '#0284c7', '#7dd3fc'], // Azure Blade
+    [187, '#c084fc', '#7e22ce', '#f0abfc'], // Stardust Blade
+    [189, '#fde047', '#ca8a04', '#fef08a'], // Solar Greatsword
   ];
-  for (const [tileIdx, bladeHex, shadeHex] of swords) {
+  for (const [tileIdx, bladeHex, shadeHex, guardHex] of swords) {
     const [ox, oy] = tileOrigin(tileIdx);
-    for (let i = 0; i < 8; i++) {
+    const isHeavy = tileIdx === 189;
+    for (let i = 0; i < (isHeavy ? 9 : 8); i++) {
       ctx.fillStyle = shadeHex;
-      ctx.fillRect(ox + 5 + i, oy + 10 - i, 2, 2);
+      ctx.fillRect(ox + (isHeavy ? 4 : 5) + i, oy + 10 - i, isHeavy ? 3 : 2, 2);
       ctx.fillStyle = bladeHex;
-      ctx.fillRect(ox + 5 + i, oy + 9 - i, 2, 2);
+      ctx.fillRect(ox + (isHeavy ? 4 : 5) + i, oy + 9 - i, isHeavy ? 3 : 2, 2);
     }
-    ctx.fillStyle = '#c29346';
+    ctx.fillStyle = guardHex;
     ctx.fillRect(ox + 3, oy + 9, 5, 2);
     ctx.fillStyle = '#6b4423';
     ctx.fillRect(ox + 2, oy + 11, 3, 3);
   }
-  // 98: Arcane Staff
-  {
-    const [ox, oy] = tileOrigin(98);
+  // 98, 186, 188, 190: Magic Staves (Arcane, Azure, Stardust, Void Arc)
+  const staves: [number, string, string, string, string][] = [
+    [98, '#6b4423', '#0284c7', '#38bdf8', '#e0f2fe'], // Arcane Staff
+    [186, '#334155', '#0369a1', '#38bdf8', '#f0f9ff'], // Azure Staff
+    [188, '#4c1d95', '#7e22ce', '#c084fc', '#fae8ff'], // Stardust Staff
+    [190, '#1e1b4b', '#6b21a8', '#a855f7', '#fde047'], // Void Arc Staff
+  ];
+  for (const [tileIdx, shaftHex, darkGemHex, gemHex, gleamHex] of staves) {
+    const [ox, oy] = tileOrigin(tileIdx);
     for (let i = 0; i < 9; i++) {
-      ctx.fillStyle = '#6b4423';
+      ctx.fillStyle = shaftHex;
       ctx.fillRect(ox + 3 + i, oy + 12 - i, 2, 2);
     }
-    ctx.fillStyle = '#0284c7';
+    ctx.fillStyle = darkGemHex;
     ctx.fillRect(ox + 9, oy + 2, 5, 5);
-    ctx.fillStyle = '#38bdf8';
+    ctx.fillStyle = gemHex;
     ctx.fillRect(ox + 10, oy + 3, 3, 3);
-    ctx.fillStyle = '#e0f2fe';
+    ctx.fillStyle = gleamHex;
     ctx.fillRect(ox + 11, oy + 3, 1, 1);
   }
   // 99: Crimson Axe
@@ -369,10 +379,12 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillRect(ox + 11, oy + 3, 2, 4);
   }
 
-  // 8. Shields (100..101)
+  // 8. Shields (100..101, 183..184)
   const shields: [number, string, string][] = [
     [100, '#a6703d', '#c29346'], // Wood Shield
     [101, '#94a3b8', '#e2e8f0'], // Iron Shield
+    [183, '#0284c7', '#7dd3fc'], // Azure Shield
+    [184, '#ca8a04', '#fef08a'], // Solar Aegis
   ];
   for (const [tileIdx, bodyHex, rimHex] of shields) {
     const [ox, oy] = tileOrigin(tileIdx);
@@ -387,10 +399,13 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillRect(ox + 7, oy + 5, 2, 4);
   }
 
-  // 9. Armor (102..107) & Rings (108..109)
+  // 9. Armor (102..107, 174..182) & Rings (108..109)
   const armorSets: [number, string, string][] = [
     [102, '#e07a3c', '#9c481c'], // Copper
     [105, '#cbd5e1', '#64748b'], // Iron
+    [174, '#38bdf8', '#0284c7'], // Azure (T6)
+    [177, '#c084fc', '#7e22ce'], // Stardust (T7)
+    [180, '#fde047', '#ca8a04'], // Solar (T8)
   ];
   for (const [baseTile, mainHex, darkHex] of armorSets) {
     // Helmet

@@ -189,6 +189,8 @@ export interface ChunkData {
   dirtySectorMask?: number;
   dirtySave: boolean;
   dirtyTerrain?: boolean;
+  awaitingPersistedLoad?: boolean;
+  pendingEditIndices?: Set<number>;
   generatedAt: number;
 }
 
