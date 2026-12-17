@@ -209,12 +209,16 @@ export default function App() {
     engineRef.current?.setTouchPrimary(down, aimX, aimY);
   }, []);
 
-  const handleTouchSecondary = useCallback(() => {
-    engineRef.current?.triggerTouchSecondary();
+  const handleTouchSecondary = useCallback((down: boolean, aimX?: number, aimY?: number) => {
+    engineRef.current?.setTouchSecondary(down, aimX, aimY);
   }, []);
 
   const handleTouchBlock = useCallback((down: boolean) => {
     engineRef.current?.setTouchBlock(down);
+  }, []);
+
+  const handleCycleHotbar = useCallback((delta: 1 | -1) => {
+    engineRef.current?.cycleHotbarOccupied(delta);
   }, []);
 
   const handleCycleLoadout = useCallback(() => {
@@ -279,10 +283,12 @@ export default function App() {
       {hud.phase === 'playing' && hud.activeModal === 'none' && showTouchControls && (
         <MobileTouchControls
           hud={hud}
+          iconUrls={iconUrls}
           onMove={handleTouchMove}
           onPrimaryChange={handleTouchPrimary}
-          onSecondaryTap={handleTouchSecondary}
+          onSecondaryChange={handleTouchSecondary}
           onBlockChange={handleTouchBlock}
+          onCycleHotbar={handleCycleHotbar}
           onCycleLoadout={handleCycleLoadout}
           onRotatePlacement={handleRotatePlacement}
         />

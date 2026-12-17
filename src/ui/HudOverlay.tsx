@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { getItemDef } from '../data/registry';
 import { DIR_LABELS } from '../simulation/AutomationSystem';
 import { evaluateBeginnerGuide } from '../simulation/BeginnerGuide';
+import { computeHotbarIndexFromClientX } from '../simulation/TouchControlMath';
 import { HudSnapshot } from '../types/entity';
 
 interface HudOverlayProps {
@@ -44,8 +45,13 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onMinimapCanvasRef,
 }) => {
   const minimapRef = useRef<HTMLCanvasElement>(null);
+  const hotbarRef = useRef<HTMLDivElement>(null);
+  const hotbarPointerIdRef = useRef<number | null>(null);
+  const lastHotbarScrubIdxRef = useRef<number>(-1);
+  const prevSelectedHotbarRef = useRef<number>(hud.selectedHotbarIndex);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [goalMinimized, setGoalMinimized] = useState(false);
+  const [mobileItemBannerVisible, setMobileItemBannerVisible] = useState(false);
   const guideState = evaluateBeginnerGuide(hud);
 
   useEffect(() => {
@@ -59,6 +65,54 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       setMobileMenuOpen(false);
     }
   }, [hud.activeModal]);
+
+  // Briefly display selected item name above the mobile hotbar when switching items while running
+  useEffect(() => {
+    if (!isTouchActive) return;
+    if (prevSelectedHotbarRef.current === hud.selectedHotbarIndex) return;
+    prevSelectedHotbarRef.current = hud.selectedHotbarIndex;
+    setMobileItemBannerVisible(true);
+    const timer = window.setTimeout(() => setMobileItemBannerVisible(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [hud.selectedHotbarIndex, isTouchActive]);
+
+  const selectHotbarFromClientX = (clientX: number) => {
+    const bar = hotbarRef.current;
+    if (!bar) return;
+    const rect = bar.getBoundingClientRect();
+    const idx = computeHotbarIndexFromClientX(clientX, rect.left, rect.width, hud.hotbar.length);
+    if (idx !== lastHotbarScrubIdxRef.current) {
+      lastHotbarScrubIdxRef.current = idx;
+      onSelectHotbar(idx);
+    }
+  };
+
+  const handleHotbarPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isTouchActive) return;
+    if (hotbarPointerIdRef.current !== null) return;
+    e.stopPropagation();
+    hotbarPointerIdRef.current = e.pointerId;
+    lastHotbarScrubIdxRef.current = -1;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture
+    }
+    selectHotbarFromClientX(e.clientX);
+  };
+
+  const handleHotbarPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isTouchActive || hotbarPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    selectHotbarFromClientX(e.clientX);
+  };
+
+  const handleHotbarPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (hotbarPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    hotbarPointerIdRef.current = null;
+    lastHotbarScrubIdxRef.current = -1;
+  };
 
   const selectedSlot = hud.hotbar[hud.selectedHotbarIndex];
   const selectedItem = selectedSlot ? getItemDef(selectedSlot.itemId) : undefined;
@@ -771,10 +825,44 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
           </div>
         )}
 
-        {/* 10-Slot Hotbar (Responsive sizing: fits 390px portrait & 844px landscape between twin sticks) */}
+        {/* Brief Non-Blocking Selected Item Badge on Mobile (confirms item name when switching on the run) */}
+        {isTouchActive && mobileItemBannerVisible && (
+          <div
+            data-testid="mobile-selected-item-banner"
+            className="pointer-events-none bg-[#0c0e13]/90 border border-[#c89a4b]/50 px-2.5 py-0.5 rounded text-[11px] text-[#f5e7c9] shadow-lg max-w-[85vw] truncate"
+          >
+            <strong className="font-semibold">
+              {selectedSlot?.cookedData
+                ? selectedSlot.cookedData.dishName
+                : selectedItem
+                  ? selectedItem.name
+                  : '素手'}
+            </strong>
+            {selectedSlot && selectedSlot.count > 1 && (
+              <span className="font-mono-num ml-1 text-[#e2be76]">×{selectedSlot.count}</span>
+            )}
+            {selectedItem &&
+              (selectedItem.category === 'block' ||
+                selectedItem.category === 'light' ||
+                selectedItem.category === 'bridge' ||
+                selectedItem.category === 'automation' ||
+                selectedItem.category === 'ranch' ||
+                selectedItem.category === 'station' ||
+                selectedItem.category === 'chest') && (
+                <span className="ml-1.5 text-[10px] text-[#bdb4a0]">· 長押し連続設置</span>
+              )}
+          </div>
+        )}
+
+        {/* 10-Slot Hotbar (Touch supports instant pointerDown + smooth horizontal slide-to-scrub while running) */}
         <div
+          ref={hotbarRef}
+          onPointerDown={handleHotbarPointerDown}
+          onPointerMove={handleHotbarPointerMove}
+          onPointerUp={handleHotbarPointerUp}
+          onPointerCancel={handleHotbarPointerUp}
           className={`abyss-panel rounded-md flex items-center pointer-events-auto ${
-            isTouchActive ? 'p-1 gap-0.5' : 'p-1.5 gap-1'
+            isTouchActive ? 'p-1 gap-0.5 touch-none-strict' : 'p-1.5 gap-1'
           }`}
           role="toolbar"
           aria-label="ホットバー"
@@ -797,11 +885,13 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 aria-label={`スロット ${keyLabel}${item ? `: ${item.name}` : ': 空'}`}
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  onSelectHotbar(index);
+                  if (!isTouchActive) {
+                    onSelectHotbar(index);
+                  }
                 }}
                 className={`relative rounded-sm flex items-center justify-center transition-transform cursor-pointer ${
                   isTouchActive
-                    ? 'w-[34px] h-[40px] sm:w-[37px] sm:h-[40px]'
+                    ? 'w-[34px] h-[42px] sm:w-[38px] sm:h-[42px] touch-none-strict'
                     : 'w-12 h-12'
                 } ${
                   active ? 'abyss-slot-active -translate-y-0.5' : 'abyss-slot hover:border-[#c89a4b]/65'

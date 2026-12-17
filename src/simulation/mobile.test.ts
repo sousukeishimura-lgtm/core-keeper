@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeHotbarIndexFromClientX,
   computePinchZoom,
   computeTapHoldMoveVector,
   computeVirtualStickVector,
+  cycleHotbarSlot,
   resolveMobileContextAction,
+  resolveMobilePlacementTarget,
   selectSmartMobileTarget,
+  shouldAutoPlaceDuringHold,
 } from './TouchControlMath';
 
 test('Virtual joystick enforces deadzone, smooth analog ramp, and circular clamping', () => {
@@ -135,3 +139,154 @@ test('Left pad tap-and-hold immediately moves toward middle-left or bottom-left 
   assert.equal(bottomLeftTap.active, true);
   assert.ok(bottomLeftTap.x < -0.6 && bottomLeftTap.y > 0.6);
 });
+
+test('resolveMobilePlacementTarget trails solid walls behind runner, looks ahead for bridges, and honors drag-aim', () => {
+  // 1. Running east while holding block on walkable ground -> places behind player at (4, 5) instead of blocking ahead
+  const trailingWall = resolveMobilePlacementTarget({
+    playerX: 5.5,
+    playerY: 5.5,
+    facingX: 1,
+    facingY: 0,
+    moveX: 1,
+    moveY: 0,
+    aimActive: false,
+    aimX: 0,
+    aimY: 0,
+    mode: 'hold',
+    placeKind: 'block',
+    isTileValid: (tx, ty) => !(tx === 5 && ty === 5),
+    isTileChasmOrWater: () => false,
+    isPlayerOnTile: (tx, ty) => tx === 5 && ty === 5,
+  });
+  assert.equal(trailingWall.valid, true);
+  assert.equal(trailingWall.tx, 4);
+  assert.equal(trailingWall.ty, 5);
+
+  // 2. Running east toward chasm/water with bridge -> looks ahead at (6, 5) so player sprints seamlessly across
+  const bridgeAhead = resolveMobilePlacementTarget({
+    playerX: 5.5,
+    playerY: 5.5,
+    facingX: 1,
+    facingY: 0,
+    moveX: 1,
+    moveY: 0,
+    aimActive: false,
+    aimX: 0,
+    aimY: 0,
+    mode: 'hold',
+    placeKind: 'bridge',
+    isTileValid: (tx, ty) => tx >= 6 && ty === 5,
+    isTileChasmOrWater: (tx, ty) => tx >= 6 && ty === 5,
+    isPlayerOnTile: (tx, ty) => tx === 5 && ty === 5,
+  });
+  assert.equal(bridgeAhead.valid, true);
+  assert.equal(bridgeAhead.tx, 6);
+  assert.equal(bridgeAhead.ty, 5);
+
+  // 3. Running north while dragging Place button east -> places strictly to the east at (6, 5)
+  const sideAim = resolveMobilePlacementTarget({
+    playerX: 5.5,
+    playerY: 5.5,
+    facingX: 0,
+    facingY: -1,
+    moveX: 0,
+    moveY: -1,
+    aimActive: true,
+    aimX: 1,
+    aimY: 0,
+    mode: 'hold',
+    placeKind: 'block',
+    isTileValid: (tx, ty) => !(tx === 5 && ty === 5),
+    isTileChasmOrWater: () => false,
+    isPlayerOnTile: (tx, ty) => tx === 5 && ty === 5,
+  });
+  assert.equal(sideAim.valid, true);
+  assert.equal(sideAim.tx, 6);
+  assert.equal(sideAim.ty, 5);
+});
+
+test('shouldAutoPlaceDuringHold paces continuous blocks, spaces torches, and blocks bomb spam', () => {
+  // Bomb never auto-repeats on hold
+  assert.equal(
+    shouldAutoPlaceDuringHold({
+      placeKind: 'bomb',
+      targetTx: 7,
+      targetTy: 5,
+      itemId: 'bomb',
+      nowSec: 10,
+      lastPlaced: null,
+    }),
+    false,
+  );
+
+  // Torch auto-spaces >= 4.2 tiles during continuous hold
+  assert.equal(
+    shouldAutoPlaceDuringHold({
+      placeKind: 'light',
+      targetTx: 7,
+      targetTy: 5,
+      itemId: 'torch',
+      nowSec: 10.5,
+      lastPlaced: { tx: 5, ty: 5, timeSec: 10.0, itemId: 'torch' },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoPlaceDuringHold({
+      placeKind: 'light',
+      targetTx: 10,
+      targetTy: 5,
+      itemId: 'torch',
+      nowSec: 10.5,
+      lastPlaced: { tx: 5, ty: 5, timeSec: 10.0, itemId: 'torch' },
+    }),
+    true,
+  );
+
+  // Bridge/block repeats swiftly on new tile once 0.08s elapsed
+  assert.equal(
+    shouldAutoPlaceDuringHold({
+      placeKind: 'bridge',
+      targetTx: 6,
+      targetTy: 5,
+      itemId: 'wood_bridge',
+      nowSec: 10.1,
+      lastPlaced: { tx: 5, ty: 5, timeSec: 10.0, itemId: 'wood_bridge' },
+    }),
+    true,
+  );
+  // Same tile never double-places
+  assert.equal(
+    shouldAutoPlaceDuringHold({
+      placeKind: 'bridge',
+      targetTx: 5,
+      targetTy: 5,
+      itemId: 'wood_bridge',
+      nowSec: 10.5,
+      lastPlaced: { tx: 5, ty: 5, timeSec: 10.0, itemId: 'wood_bridge' },
+    }),
+    false,
+  );
+});
+
+test('cycleHotbarSlot skips empty slots smoothly and wraps around in both directions', () => {
+  const slots = ['pickaxe', 'sword', null, 'torch', null, null, 'dirt', null, null, null];
+  assert.equal(cycleHotbarSlot(slots, 0, 1), 1);
+  assert.equal(cycleHotbarSlot(slots, 1, 1), 3);
+  assert.equal(cycleHotbarSlot(slots, 3, 1), 6);
+  assert.equal(cycleHotbarSlot(slots, 6, 1), 0);
+  assert.equal(cycleHotbarSlot(slots, 0, -1), 6);
+  assert.equal(cycleHotbarSlot(slots, 3, -1), 1);
+  // Starting from an empty slot jumps straight to the next occupied slot
+  assert.equal(cycleHotbarSlot(slots, 4, 1), 6);
+  assert.equal(cycleHotbarSlot(slots, 4, -1), 3);
+});
+
+test('computeHotbarIndexFromClientX maps horizontal finger scrub cleanly across 10 slots', () => {
+  assert.equal(computeHotbarIndexFromClientX(0, 10, 360, 10), 0);
+  assert.equal(computeHotbarIndexFromClientX(10, 10, 360, 10), 0);
+  assert.equal(computeHotbarIndexFromClientX(190, 10, 360, 10), 5);
+  assert.equal(computeHotbarIndexFromClientX(369, 10, 360, 10), 9);
+  assert.equal(computeHotbarIndexFromClientX(500, 10, 360, 10), 9);
+});
+

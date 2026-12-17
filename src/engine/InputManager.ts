@@ -49,7 +49,11 @@ export class InputManager {
   public touchAimY = 0;
   public touchPrimaryDown = false;
   public touchPrimaryJustPressed = false;
+  public touchSecondaryDown = false;
   public touchSecondaryJustPressed = false;
+  public touchSecondaryAimActive = false;
+  public touchSecondaryAimX = 0;
+  public touchSecondaryAimY = 0;
   public touchBlockDown = false;
 
   // Direct canvas touch interaction (Stardew / Core Keeper tap-to-interact/place & hold-to-mine)
@@ -104,7 +108,9 @@ export class InputManager {
     this.touchAimActive = false;
     this.touchPrimaryDown = false;
     this.touchPrimaryJustPressed = false;
+    this.touchSecondaryDown = false;
     this.touchSecondaryJustPressed = false;
+    this.touchSecondaryAimActive = false;
     this.touchBlockDown = false;
     this.resetWorldTouch();
   };
@@ -139,6 +145,22 @@ export class InputManager {
       this.touchAimY = aimY / len;
     } else if (!down) {
       this.touchAimActive = false;
+    }
+  }
+
+  public setTouchSecondary(down: boolean, aimX?: number, aimY?: number): void {
+    this.cb.onUserGesture();
+    if (down && !this.touchSecondaryDown) {
+      this.touchSecondaryJustPressed = true;
+    }
+    this.touchSecondaryDown = down;
+    if (down && aimX !== undefined && aimY !== undefined && Math.hypot(aimX, aimY) > 0.1) {
+      const len = Math.hypot(aimX, aimY);
+      this.touchSecondaryAimActive = true;
+      this.touchSecondaryAimX = aimX / len;
+      this.touchSecondaryAimY = aimY / len;
+    } else if (!down) {
+      this.touchSecondaryAimActive = false;
     }
   }
 

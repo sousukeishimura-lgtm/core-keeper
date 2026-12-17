@@ -268,3 +268,283 @@ export function computePinchZoom(
   const next = currentZoom * ratio;
   return Math.max(minZoom, Math.min(maxZoom, Number(next.toFixed(3))));
 }
+
+export type MobilePlaceKind =
+  | 'bridge'
+  | 'block'
+  | 'light'
+  | 'walkable_overlay'
+  | 'blocking_object'
+  | 'bomb';
+
+export interface MobilePlacementTargetInput {
+  playerX: number;
+  playerY: number;
+  facingX: number;
+  facingY: number;
+  moveX: number;
+  moveY: number;
+  aimActive: boolean;
+  aimX: number;
+  aimY: number;
+  mode: 'tap' | 'hold';
+  placeKind: MobilePlaceKind;
+  isTileValid: (tx: number, ty: number) => boolean;
+  isTileChasmOrWater: (tx: number, ty: number) => boolean;
+  isPlayerOnTile: (tx: number, ty: number) => boolean;
+}
+
+export interface MobilePlacementTargetResult {
+  tx: number;
+  ty: number;
+  valid: boolean;
+}
+
+/**
+ * Resolves the smoothest tile to place an item on mobile — especially while running:
+ * - Explicit drag-aim on the Place button places strictly in the aimed direction.
+ * - Bridges (and blocks over chasm/water) look ahead along the run vector so players
+ *   can sprint continuously across water/chasms without bumping edges.
+ * - Solid walls during continuous hold while running trail behind the player so the
+ *   player never gets blocked by their own wall.
+ * - Walkable overlays (torches, wires, belts) lay smoothly along the running path.
+ */
+export function resolveMobilePlacementTarget(
+  input: MobilePlacementTargetInput,
+): MobilePlacementTargetResult {
+  const fLen = Math.hypot(input.facingX, input.facingY);
+  const fx = fLen > 0.01 ? input.facingX / fLen : 0;
+  const fy = fLen > 0.01 ? input.facingY / fLen : 1;
+
+  const mLen = Math.hypot(input.moveX, input.moveY);
+  const isMoving = mLen > 0.2;
+  const mx = isMoving ? input.moveX / mLen : fx;
+  const my = isMoving ? input.moveY / mLen : fy;
+
+  const aLen = Math.hypot(input.aimX, input.aimY);
+  const hasAim = input.aimActive && aLen > 0.1;
+  const ax = hasAim ? input.aimX / aLen : fx;
+  const ay = hasAim ? input.aimY / aLen : fy;
+
+  const tryPoint = (wx: number, wy: number): MobilePlacementTargetResult | null => {
+    const tx = Math.floor(wx);
+    const ty = Math.floor(wy);
+    if (input.isTileValid(tx, ty)) {
+      return { tx, ty, valid: true };
+    }
+    return null;
+  };
+
+  // 1. Explicit drag-to-aim on the Place button
+  if (hasAim) {
+    const primary = tryPoint(input.playerX + ax * 1.25, input.playerY + ay * 1.25);
+    if (primary) return primary;
+    const extended = tryPoint(input.playerX + ax * 1.85, input.playerY + ay * 1.85);
+    if (extended) return extended;
+    return {
+      tx: Math.floor(input.playerX + ax * 1.25),
+      ty: Math.floor(input.playerY + ay * 1.25),
+      valid: false,
+    };
+  }
+
+  // 2. Bridges & Chasm/Water ground filling: look ahead along movement/facing vector
+  if (input.placeKind === 'bridge' || input.placeKind === 'block') {
+    const lookDistances = [0.95, 1.4, 1.85];
+    for (const d of lookDistances) {
+      const tx = Math.floor(input.playerX + mx * d);
+      const ty = Math.floor(input.playerY + my * d);
+      if (input.isTileChasmOrWater(tx, ty) && input.isTileValid(tx, ty)) {
+        return { tx, ty, valid: true };
+      }
+    }
+    if (input.placeKind === 'bridge') {
+      // Scan nearby chasm/water tiles within reach, strongly favoring movement direction
+      const ptx = Math.floor(input.playerX);
+      const pty = Math.floor(input.playerY);
+      let best: { tx: number; ty: number; score: number } | null = null;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const tx = ptx + dx;
+          const ty = pty + dy;
+          const dist = Math.hypot(tx + 0.5 - input.playerX, ty + 0.5 - input.playerY);
+          if (dist > 2.35) continue;
+          if (!input.isTileChasmOrWater(tx, ty) || !input.isTileValid(tx, ty)) continue;
+          const dot = ((tx + 0.5 - input.playerX) * mx + (ty + 0.5 - input.playerY) * my) / Math.max(0.01, dist);
+          if (dot < -0.15) continue;
+          const score = dist - dot * 1.1;
+          if (!best || score < best.score) best = { tx, ty, score };
+        }
+      }
+      if (best) return { tx: best.tx, ty: best.ty, valid: true };
+      return {
+        tx: Math.floor(input.playerX + mx * 1.15),
+        ty: Math.floor(input.playerY + my * 1.15),
+        valid: false,
+      };
+    }
+  }
+
+  // 3. Continuous Hold While Running: avoid self-blocking & lay smooth paths
+  if (input.mode === 'hold' && isMoving) {
+    if (input.placeKind === 'block') {
+      // Trail solid walls cleanly behind the player's movement vector so running never stalls
+      for (const d of [1.05, 1.45]) {
+        const tx = Math.floor(input.playerX - mx * d);
+        const ty = Math.floor(input.playerY - my * d);
+        if (!input.isPlayerOnTile(tx, ty) && input.isTileValid(tx, ty)) {
+          return { tx, ty, valid: true };
+        }
+      }
+      return {
+        tx: Math.floor(input.playerX - mx * 1.1),
+        ty: Math.floor(input.playerY - my * 1.1),
+        valid: false,
+      };
+    }
+
+    if (input.placeKind === 'light' || input.placeKind === 'walkable_overlay') {
+      // Place directly along the running path (current tile or just ahead)
+      const ahead = tryPoint(input.playerX + mx * 0.75, input.playerY + my * 0.75);
+      if (ahead) return ahead;
+      const under = tryPoint(input.playerX, input.playerY);
+      if (under) return under;
+      const behind = tryPoint(input.playerX - mx * 0.85, input.playerY - my * 0.85);
+      if (behind) return behind;
+      return {
+        tx: Math.floor(input.playerX + mx * 0.75),
+        ty: Math.floor(input.playerY + my * 0.75),
+        valid: false,
+      };
+    }
+  }
+
+  // 4. Default Tap / Standing Still: directly ahead of facing, then nearest open floor around player
+  const frontTx = Math.floor(input.playerX + fx * 1.15);
+  const frontTy = Math.floor(input.playerY + fy * 1.15);
+  if (input.isTileValid(frontTx, frontTy)) {
+    return { tx: frontTx, ty: frontTy, valid: true };
+  }
+
+  const ptx = Math.floor(input.playerX);
+  const pty = Math.floor(input.playerY);
+  const candidates = [
+    { tx: ptx + 1, ty: pty },
+    { tx: ptx - 1, ty: pty },
+    { tx: ptx, ty: pty + 1 },
+    { tx: ptx, ty: pty - 1 },
+    { tx: ptx + 1, ty: pty + 1 },
+    { tx: ptx - 1, ty: pty + 1 },
+    { tx: ptx + 1, ty: pty - 1 },
+    { tx: ptx - 1, ty: pty - 1 },
+  ];
+  let bestSpot: { tx: number; ty: number; score: number } | null = null;
+  for (const cand of candidates) {
+    if (!input.isTileValid(cand.tx, cand.ty)) continue;
+    const dx = cand.tx + 0.5 - input.playerX;
+    const dy = cand.ty + 0.5 - input.playerY;
+    const d = Math.hypot(dx, dy);
+    const dot = (dx * fx + dy * fy) / Math.max(0.01, d);
+    const score = d - dot * 0.6;
+    if (!bestSpot || score < bestSpot.score) {
+      bestSpot = { tx: cand.tx, ty: cand.ty, score };
+    }
+  }
+  if (bestSpot) {
+    return { tx: bestSpot.tx, ty: bestSpot.ty, valid: true };
+  }
+
+  return { tx: frontTx, ty: frontTy, valid: false };
+}
+
+export interface HoldPlacementGateInput {
+  placeKind: MobilePlaceKind;
+  targetTx: number;
+  targetTy: number;
+  itemId: string;
+  nowSec: number;
+  lastPlaced: { tx: number; ty: number; timeSec: number; itemId: string } | null;
+}
+
+/**
+ * Determines whether a continuous-hold placement tick should fire now:
+ * - Bombs are tap-only (never auto-spam on hold).
+ * - Torches/lights auto-space by >= 4.2 tiles during hold so running lights up caves evenly.
+ * - Blocks/bridges/wires/belts fire smoothly on every new tile (0.08s debounce).
+ * - Blocking stations/chests use a deliberate 0.28s cadence on new tiles.
+ */
+export function shouldAutoPlaceDuringHold(input: HoldPlacementGateInput): boolean {
+  if (input.placeKind === 'bomb') return false;
+
+  const last = input.lastPlaced;
+  if (!last || last.itemId !== input.itemId) {
+    return true;
+  }
+
+  if (last.tx === input.targetTx && last.ty === input.targetTy) {
+    return false;
+  }
+
+  const elapsed = input.nowSec - last.timeSec;
+  if (input.placeKind === 'light') {
+    const tileDist = Math.hypot(input.targetTx - last.tx, input.targetTy - last.ty);
+    return elapsed >= 0.14 && tileDist >= 4.2;
+  }
+
+  if (input.placeKind === 'blocking_object') {
+    return elapsed >= 0.28;
+  }
+
+  // bridge, block, walkable_overlay (belts/wires/etc.)
+  return elapsed >= 0.08;
+}
+
+/**
+ * Cycles the mobile hotbar cleanly through occupied slots in `delta` (+1 / -1) direction
+ * so players switching tools/placeables while running never waste taps on empty slots.
+ */
+export function cycleHotbarSlot(
+  slots: ReadonlyArray<unknown | null>,
+  currentIndex: number,
+  delta: 1 | -1,
+): number {
+  const len = slots.length;
+  if (len <= 0) return 0;
+  const safeCur = ((currentIndex % len) + len) % len;
+
+  let occupiedCount = 0;
+  for (let i = 0; i < len; i++) {
+    if (slots[i] !== null && slots[i] !== undefined) occupiedCount++;
+  }
+
+  // If 0 or 1 occupied slots, step sequentially so the button still responds predictably
+  if (occupiedCount <= 1) {
+    return (safeCur + delta + len) % len;
+  }
+
+  for (let step = 1; step <= len; step++) {
+    const idx = (safeCur + delta * step + len * 2) % len;
+    if (slots[idx] !== null && slots[idx] !== undefined) {
+      return idx;
+    }
+  }
+  return safeCur;
+}
+
+/**
+ * Maps a touch clientX inside the horizontal hotbar strip to a clamped slot index (0..slotCount-1)
+ * for zero-latency tap and smooth horizontal slide-to-scrub selection while running.
+ */
+export function computeHotbarIndexFromClientX(
+  clientX: number,
+  barLeft: number,
+  barWidth: number,
+  slotCount = 10,
+): number {
+  if (slotCount <= 1 || barWidth <= 0) return 0;
+  const ratio = (clientX - barLeft) / barWidth;
+  const raw = Math.floor(ratio * slotCount);
+  return Math.max(0, Math.min(slotCount - 1, raw));
+}
+

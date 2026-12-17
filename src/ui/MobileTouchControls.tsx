@@ -9,28 +9,34 @@ import { HudSnapshot } from '../types/entity';
 
 interface MobileTouchControlsProps {
   hud: HudSnapshot;
+  iconUrls: Map<string, string>;
   onMove: (x: number, y: number) => void;
   onPrimaryChange: (down: boolean, aimX?: number, aimY?: number) => void;
-  onSecondaryTap: () => void;
+  onSecondaryChange: (down: boolean, aimX?: number, aimY?: number) => void;
   onBlockChange: (down: boolean) => void;
+  onCycleHotbar: (delta: 1 | -1) => void;
   onCycleLoadout: () => void;
   onRotatePlacement: () => void;
 }
 
 const STICK_MAX_RADIUS = 46;
 const AIM_MAX_RADIUS = 38;
+const PLACE_AIM_MAX_RADIUS = 34;
 
 /**
  * Tactile twin-stick mobile touch controls modeled after high-responsiveness
  * top-down action/sandbox games (floating analog left joystick + drag-to-aim
- * right primary button + context-aware secondary + 360° shield hold + loadout switch).
+ * right primary button + press-hold continuous placement with drag-aim +
+ * right-thumb quick item switcher + 360° shield hold + loadout switch).
  */
 export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   hud,
+  iconUrls,
   onMove,
   onPrimaryChange,
-  onSecondaryTap,
+  onSecondaryChange,
   onBlockChange,
+  onCycleHotbar,
   onCycleLoadout,
   onRotatePlacement,
 }) => {
@@ -50,6 +56,17 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const [aimKnob, setAimKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [aimActive, setAimActive] = useState(false);
 
+  // Right Secondary Place (Hold Continuous + Drag-to-Aim) / Interact / Consume state
+  const secondaryPointerIdRef = useRef<number | null>(null);
+  const secondaryCenterRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [secondaryPressed, setSecondaryPressed] = useState(false);
+  const [placeAimKnob, setPlaceAimKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [placeAimActive, setPlaceAimActive] = useState(false);
+
+  // Quick-switch horizontal swipe state
+  const swipePointerIdRef = useRef<number | null>(null);
+  const swipeLastXRef = useRef<number>(0);
+
   // Shield block hold state
   const blockPointerIdRef = useRef<number | null>(null);
   const [blockPressed, setBlockPressed] = useState(false);
@@ -59,12 +76,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     return () => {
       onMove(0, 0);
       onPrimaryChange(false);
+      onSecondaryChange(false);
       onBlockChange(false);
     };
-  }, [onMove, onPrimaryChange, onBlockChange]);
+  }, [onMove, onPrimaryChange, onSecondaryChange, onBlockChange]);
 
   const selectedSlot = hud.hotbar[hud.selectedHotbarIndex];
   const selectedItem = selectedSlot ? getItemDef(selectedSlot.itemId) : undefined;
+  const selectedIcon = selectedSlot ? iconUrls.get(selectedSlot.itemId) : undefined;
   const isPlaceable = Boolean(
     selectedItem &&
       (selectedItem.category === 'block' ||
@@ -73,7 +92,8 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         selectedItem.category === 'station' ||
         selectedItem.category === 'chest' ||
         selectedItem.category === 'automation' ||
-        selectedItem.category === 'ranch'),
+        selectedItem.category === 'ranch' ||
+        selectedItem.category === 'bomb'),
   );
   const isDirectionalHeld = Boolean(selectedItem?.directional);
   const isConsumable = Boolean(
@@ -89,6 +109,14 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     isPlaceable,
     nearbyInteractKind: isPlaceable ? null : hud.nearbyInteractKind,
   });
+
+  const safeSetPointerCapture = (el: Element, pointerId: number) => {
+    try {
+      el.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer is synthetic or already cancelled by browser gesture arbitration
+    }
+  };
 
   // --- Left Movement Pad Handlers (Tap-and-Hold + Smooth 360° Drag in middle-left / bottom-left) ---
   const applyJoyFromClient = (clientX: number, clientY: number) => {
@@ -106,7 +134,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     const zone = joyZoneRef.current;
     const ring = joyRingRef.current;
     if (!zone || !ring) return;
-    zone.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(zone, e.pointerId);
     joyPointerIdRef.current = e.pointerId;
 
     const ringRect = ring.getBoundingClientRect();
@@ -139,7 +167,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   const handlePrimaryDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (primaryPointerIdRef.current !== null) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     primaryPointerIdRef.current = e.pointerId;
     const rect = e.currentTarget.getBoundingClientRect();
     primaryCenterRef.current = {
@@ -178,11 +206,80 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
     onPrimaryChange(false);
   };
 
+  // --- Right Secondary Action (Press-Hold Continuous Place + Drag-to-Aim) Handlers ---
+  const handleSecondaryDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (secondaryPointerIdRef.current !== null) return;
+    e.stopPropagation();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
+    secondaryPointerIdRef.current = e.pointerId;
+    const rect = e.currentTarget.getBoundingClientRect();
+    secondaryCenterRef.current = {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+    };
+    setSecondaryPressed(true);
+    setPlaceAimKnob({ x: 0, y: 0 });
+    setPlaceAimActive(false);
+    onSecondaryChange(true);
+  };
+
+  const handleSecondaryMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (secondaryPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    if (!isPlaceable) return;
+    const dx = e.clientX - secondaryCenterRef.current.x;
+    const dy = e.clientY - secondaryCenterRef.current.y;
+    const vec = computeVirtualStickVector(dx, dy, PLACE_AIM_MAX_RADIUS, 0.34);
+    setPlaceAimKnob({ x: vec.clampedDx, y: vec.clampedDy });
+    if (vec.active) {
+      setPlaceAimActive(true);
+      onSecondaryChange(true, vec.dirX, vec.dirY);
+    } else {
+      setPlaceAimActive(false);
+      onSecondaryChange(true);
+    }
+  };
+
+  const handleSecondaryUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (secondaryPointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    secondaryPointerIdRef.current = null;
+    setSecondaryPressed(false);
+    setPlaceAimKnob({ x: 0, y: 0 });
+    setPlaceAimActive(false);
+    onSecondaryChange(false);
+  };
+
+  // --- Right-Thumb Quick Item Switcher Swipe Handlers ---
+  const handleSwipeDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (swipePointerIdRef.current !== null) return;
+    e.stopPropagation();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
+    swipePointerIdRef.current = e.pointerId;
+    swipeLastXRef.current = e.clientX;
+  };
+
+  const handleSwipeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (swipePointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    const dx = e.clientX - swipeLastXRef.current;
+    if (Math.abs(dx) >= 24) {
+      onCycleHotbar(dx > 0 ? 1 : -1);
+      swipeLastXRef.current = e.clientX;
+    }
+  };
+
+  const handleSwipeUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (swipePointerIdRef.current !== e.pointerId) return;
+    e.stopPropagation();
+    swipePointerIdRef.current = null;
+  };
+
   // --- Shield Hold Handlers ---
   const handleBlockDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (blockPointerIdRef.current !== null) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     blockPointerIdRef.current = e.pointerId;
     setBlockPressed(true);
     onBlockChange(true);
@@ -198,14 +295,27 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
   const secondaryColorClass =
     ctxAction.secondaryAccent === 'interact'
-      ? 'border-[#38bdf8]/80 text-[#bae6fd] bg-[#0e2030]/90'
+      ? secondaryPressed
+        ? 'border-[#7dd3fc] text-[#081520] bg-[#38bdf8]'
+        : 'border-[#38bdf8]/80 text-[#bae6fd] bg-[#0e2030]/90'
       : ctxAction.secondaryAccent === 'place'
-        ? 'border-[#e2a94b]/80 text-[#fde68a] bg-[#241c10]/90'
+        ? secondaryPressed
+          ? 'border-[#fef08a] text-[#1a140b] bg-[#e2a94b]'
+          : 'border-[#e2a94b]/85 text-[#fde68a] bg-[#241c10]/92'
         : ctxAction.secondaryAccent === 'consume'
-          ? 'border-[#34d399]/80 text-[#a7f3d0] bg-[#0e261d]/90'
-          : 'border-[#8c7e66]/65 text-[#ded6c5] bg-[#151821]/85';
+          ? secondaryPressed
+            ? 'border-[#a7f3d0] text-[#072017] bg-[#34d399]'
+            : 'border-[#34d399]/80 text-[#a7f3d0] bg-[#0e261d]/90'
+          : secondaryPressed
+            ? 'border-[#e2c68a] text-[#13110d] bg-[#c8b89a]'
+            : 'border-[#8c7e66]/65 text-[#ded6c5] bg-[#151821]/85';
 
   const hasShield = hud.blockReductionPct > 0;
+  const activeItemLabel = selectedSlot?.cookedData
+    ? selectedSlot.cookedData.dishName
+    : selectedItem
+      ? selectedItem.name
+      : '素手';
 
   return (
     <div
@@ -283,7 +393,75 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         </div>
       </div>
 
-      {/* Right Ergonomic Action Arc (Primary Aim-Stick + Context Secondary + Shield + Loadout) */}
+      {/* Right-Thumb Quick Item Switcher (Switch items seamlessly while running without leaving the right thumb zone) */}
+      <div
+        data-testid="mobile-quick-switch"
+        className="pointer-events-auto touch-none-strict absolute bottom-[248px] [@media(max-height:520px)]:bottom-[184px] right-2 sm:right-4 abyss-panel rounded-full p-0.5 flex items-center gap-0.5 shadow-xl"
+        style={{
+          marginBottom: 'env(safe-area-inset-bottom)',
+          marginRight: 'env(safe-area-inset-right)',
+        }}
+      >
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="mobile-item-prev-btn"
+          aria-label="前のアイテムへ切替"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onCycleHotbar(-1);
+          }}
+          className="touch-none-strict w-8 h-8 rounded-full bg-[#1a1f2b] border border-[#c89a4b]/40 text-[#e2c68a] flex items-center justify-center active:scale-90 active:bg-[#2a2316] transition-transform cursor-pointer"
+        >
+          <span className="text-xs leading-none">◀</span>
+        </button>
+
+        <div
+          onPointerDown={handleSwipeDown}
+          onPointerMove={handleSwipeMove}
+          onPointerUp={handleSwipeUp}
+          onPointerCancel={handleSwipeUp}
+          title="左右スワイプでアイテム切替"
+          className="touch-none-strict flex items-center gap-1.5 px-1.5 h-8 max-w-[106px] cursor-ew-resize"
+        >
+          {selectedIcon ? (
+            <img
+              src={selectedIcon}
+              alt=""
+              className="w-5 h-5 pixelated shrink-0 pointer-events-none"
+              draggable={false}
+            />
+          ) : (
+            <span className="w-5 h-5 rounded-xs bg-[#121620] border border-[#8c7e66]/35 flex items-center justify-center text-[9px] text-[#9e9684] shrink-0">
+              手
+            </span>
+          )}
+          <div className="min-w-0 leading-none">
+            <div className="text-[10px] font-semibold text-[#f5ecd7] truncate">
+              {activeItemLabel}
+            </div>
+            {selectedSlot && selectedSlot.count > 1 && (
+              <div className="font-mono-num text-[9px] text-[#e2be76]">×{selectedSlot.count}</div>
+            )}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="mobile-item-next-btn"
+          aria-label="次のアイテムへ切替"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onCycleHotbar(1);
+          }}
+          className="touch-none-strict w-8 h-8 rounded-full bg-[#1a1f2b] border border-[#c89a4b]/40 text-[#e2c68a] flex items-center justify-center active:scale-90 active:bg-[#2a2316] transition-transform cursor-pointer"
+        >
+          <span className="text-xs leading-none">▶</span>
+        </button>
+      </div>
+
+      {/* Right Ergonomic Action Arc (Primary Aim-Stick + Hold-to-Place Secondary + Shield + Loadout) */}
       <div
         data-testid="mobile-action-pad"
         className="pointer-events-none absolute bottom-[72px] [@media(max-height:520px)]:bottom-2 right-2 sm:right-4 w-[178px] h-[172px]"
@@ -329,38 +507,64 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </button>
         )}
 
-        {/* Upper-Left of Primary: Context-Aware Secondary Action (Interact / Place / Eat) */}
-        <button
-          type="button"
-          tabIndex={-1}
-          data-testid="mobile-secondary-btn"
-          aria-label={`サブ行動: ${ctxAction.secondaryLabel}`}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            onSecondaryTap();
-          }}
-          className={`pointer-events-auto touch-none-strict absolute top-5 left-10 w-[58px] h-[58px] rounded-full border-2 shadow-lg flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer ${secondaryColorClass}`}
-        >
-          <svg viewBox="0 0 24 24" className="w-5 h-5 fill-none stroke-current" strokeWidth="2">
-            {ctxAction.secondaryAccent === 'place' ? (
-              <>
-                <rect x="4" y="4" width="16" height="16" rx="2" />
-                <path d="M12 8v8M8 12h8" />
-              </>
-            ) : ctxAction.secondaryAccent === 'consume' ? (
-              <>
-                <path d="M12 3c4 2 7 6 7 10a7 7 0 1 1-14 0c0-4 3-8 7-10z" />
-                <path d="M12 9v6" />
-              </>
-            ) : (
-              <>
-                <circle cx="12" cy="12" r="8" />
-                <path d="M12 8v4l3 2" />
-              </>
+        {/* Upper-Left of Primary: Context-Aware Secondary Action (Hold Continuous Place + Drag-Aim / Interact / Eat) */}
+        <div className="pointer-events-none absolute top-4 left-9 w-[64px] h-[64px] flex items-center justify-center">
+          {secondaryPressed && isPlaceable && (
+            <div
+              className={`absolute inset-[-10px] rounded-full border-2 pointer-events-none ${
+                placeAimActive ? 'border-[#fde68a]/90 bg-[#e2a94b]/18' : 'border-[#e2a94b]/45'
+              }`}
+            />
+          )}
+
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="mobile-secondary-btn"
+            aria-label={
+              isPlaceable
+                ? `サブ行動: ${ctxAction.secondaryLabel} (長押しで連続設置・ドラッグで方向指定)`
+                : `サブ行動: ${ctxAction.secondaryLabel}`
+            }
+            onPointerDown={handleSecondaryDown}
+            onPointerMove={handleSecondaryMove}
+            onPointerUp={handleSecondaryUp}
+            onPointerCancel={handleSecondaryUp}
+            className={`pointer-events-auto touch-none-strict relative w-[60px] h-[60px] rounded-full border-2 shadow-lg flex flex-col items-center justify-center gap-0.5 cursor-pointer ${secondaryColorClass}`}
+            style={{
+              transform: placeAimActive
+                ? `translate3d(${placeAimKnob.x * 0.4}px, ${placeAimKnob.y * 0.4}px, 0) scale(0.96)`
+                : secondaryPressed
+                  ? 'scale(0.93)'
+                  : 'scale(1)',
+            }}
+          >
+            <svg viewBox="0 0 24 24" className="w-5 h-5 fill-none stroke-current" strokeWidth="2">
+              {ctxAction.secondaryAccent === 'place' ? (
+                <>
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                  <path d="M12 8v8M8 12h8" />
+                </>
+              ) : ctxAction.secondaryAccent === 'consume' ? (
+                <>
+                  <path d="M12 3c4 2 7 6 7 10a7 7 0 1 1-14 0c0-4 3-8 7-10z" />
+                  <path d="M12 9v6" />
+                </>
+              ) : (
+                <>
+                  <circle cx="12" cy="12" r="8" />
+                  <path d="M12 8v4l3 2" />
+                </>
+              )}
+            </svg>
+            <span className="text-[11px] font-bold leading-none">{ctxAction.secondaryLabel}</span>
+            {isPlaceable && (
+              <span className="text-[7px] opacity-85 leading-none">
+                {placeAimActive ? '方向指定' : secondaryPressed ? '連続設置' : '長押/狙う'}
+              </span>
             )}
-          </svg>
-          <span className="text-[11px] font-bold leading-none">{ctxAction.secondaryLabel}</span>
-        </button>
+          </button>
+        </div>
 
         {/* Left of Primary: 360-Degree Shield Guard (Hold) */}
         <button

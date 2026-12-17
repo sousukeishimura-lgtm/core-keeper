@@ -84,7 +84,13 @@ import {
   stepWalkingHungerDrain,
   synthesizeCookedDish,
 } from '../simulation/SurvivalSystem';
-import { selectSmartMobileTarget } from '../simulation/TouchControlMath';
+import {
+  MobilePlaceKind,
+  cycleHotbarSlot,
+  resolveMobilePlacementTarget,
+  selectSmartMobileTarget,
+  shouldAutoPlaceDuringHold,
+} from '../simulation/TouchControlMath';
 import {
   DEFAULT_WORLD_CONFIG,
   doesTileBlockLight,
@@ -300,6 +306,8 @@ export class GameEngine {
   private automationActorPool: Array<{ x: number; y: number }> = [];
   private automationTickContext: AutomationTickContext;
   private touchModeActive = false;
+  private touchHoldLastPlace: { tx: number; ty: number; timeSec: number; itemId: string } | null =
+    null;
 
   // Cached HUD snapshots to reduce GC when modal is closed
   private cachedBossSummaries: BossStatusSummary[] | null = null;
@@ -1291,8 +1299,15 @@ export class GameEngine {
 
   public selectHotbar(index: number): void {
     if (index < 0 || index >= 10) return;
+    if (this.player.selectedHotbarIndex === index) return;
     this.player.selectedHotbarIndex = index;
+    this.touchHoldLastPlace = null;
     this.emitHud(true);
+  }
+
+  public cycleHotbarOccupied(delta: 1 | -1): void {
+    const nextIdx = cycleHotbarSlot(this.player.hotbar, this.player.selectedHotbarIndex, delta);
+    this.selectHotbar(nextIdx);
   }
 
   public switchLoadout(index: number): void {
@@ -3339,6 +3354,13 @@ export class GameEngine {
     this.input.setTouchPrimary(down, aimX, aimY);
   }
 
+  public setTouchSecondary(down: boolean, aimX?: number, aimY?: number): void {
+    this.input.setTouchSecondary(down, aimX, aimY);
+    if (!down) {
+      this.touchHoldLastPlace = null;
+    }
+  }
+
   public triggerTouchSecondary(): void {
     this.input.triggerTouchSecondary();
   }
@@ -3400,6 +3422,85 @@ export class GameEngine {
     const heldSlot = this.player.hotbar[this.player.selectedHotbarIndex];
     const heldItem = heldSlot ? getItemDef(heldSlot.itemId) : undefined;
 
+    const classifyPlaceKind = (
+      item: ReturnType<typeof getItemDef> | undefined,
+    ): MobilePlaceKind | null => {
+      if (!item) return null;
+      if (item.category === 'bomb') return 'bomb';
+      if (item.category === 'bridge') return 'bridge';
+      if (item.category === 'block') return 'block';
+      if (item.category === 'light') return 'light';
+      if (item.category === 'station' || item.category === 'chest') return 'blocking_object';
+      if (item.category === 'automation' || item.category === 'ranch') {
+        const ovDef = item.placeOverlayId ? getOverlayDef(item.placeOverlayId) : undefined;
+        return ovDef?.blocksMovement ? 'blocking_object' : 'walkable_overlay';
+      }
+      return null;
+    };
+
+    const heldPlaceKind = classifyPlaceKind(heldItem);
+    const moveVec = this.input.getMoveVector();
+
+    const isPlayerOccupyingTile = (cx: number, cy: number): boolean =>
+      Math.floor(this.player.x - PLAYER_RADIUS) <= cx &&
+      Math.floor(this.player.x + PLAYER_RADIUS) >= cx &&
+      Math.floor(this.player.y - PLAYER_RADIUS) <= cy &&
+      Math.floor(this.player.y + PLAYER_RADIUS) >= cy;
+
+    const isTileValidForHeldPlace = (cx: number, cy: number): boolean => {
+      if (!heldItem) return false;
+      const c = this.getTile(cx, cy);
+      const gDef = getGroundDef(getGroundId(c));
+      if (heldItem.category === 'bomb') {
+        return getWallId(c) === WallId.None && Boolean(gDef.walkable);
+      }
+      if (getWallId(c) !== WallId.None || getOverlayId(c) !== OverlayId.None) return false;
+      if (heldItem.category === 'bridge') {
+        return Boolean(gDef.isChasm || gDef.isWater);
+      }
+      if (heldItem.category === 'block') {
+        if (gDef.isChasm || gDef.isWater) return true;
+        return Boolean(gDef.walkable) && !isPlayerOccupyingTile(cx, cy);
+      }
+      if (heldItem.placeOverlayId === OverlayId.FishTrap) {
+        return Boolean(gDef.walkable || gDef.isWater);
+      }
+      const ovDef = heldItem.placeOverlayId ? getOverlayDef(heldItem.placeOverlayId) : undefined;
+      if (ovDef?.blocksMovement && isPlayerOccupyingTile(cx, cy)) return false;
+      return Boolean(gDef.walkable);
+    };
+
+    const isTileChasmOrWater = (cx: number, cy: number): boolean => {
+      const gDef = getGroundDef(getGroundId(this.getTile(cx, cy)));
+      return Boolean(gDef.isChasm || gDef.isWater);
+    };
+
+    const resolveMobilePlace = (mode: 'tap' | 'hold') => {
+      if (!heldPlaceKind) {
+        return {
+          tx: Math.floor(this.player.x + this.player.facingX * 1.15),
+          ty: Math.floor(this.player.y + this.player.facingY * 1.15),
+          valid: false,
+        };
+      }
+      return resolveMobilePlacementTarget({
+        playerX: this.player.x,
+        playerY: this.player.y,
+        facingX: this.player.facingX,
+        facingY: this.player.facingY,
+        moveX: moveVec.x,
+        moveY: moveVec.y,
+        aimActive: this.input.touchSecondaryAimActive,
+        aimX: this.input.touchSecondaryAimX,
+        aimY: this.input.touchSecondaryAimY,
+        mode,
+        placeKind: heldPlaceKind,
+        isTileValid: isTileValidForHeldPlace,
+        isTileChasmOrWater,
+        isPlayerOnTile: isPlayerOccupyingTile,
+      });
+    };
+
     // 1. Direct canvas short tap (Stardew / Core Keeper Touch style)
     if (edges.worldTouchTap) {
       const tapPt = this.renderer.screenToWorldTile(edges.worldTouchTap.x, edges.worldTouchTap.y);
@@ -3423,18 +3524,7 @@ export class GameEngine {
         return;
       }
 
-      const isTapPlaceable =
-        heldItem &&
-        (heldItem.category === 'block' ||
-          heldItem.category === 'light' ||
-          heldItem.category === 'bridge' ||
-          heldItem.category === 'station' ||
-          heldItem.category === 'chest' ||
-          heldItem.category === 'automation' ||
-          heldItem.category === 'ranch');
-      const isTapEmptyTile = getWallId(tapCell) === WallId.None && tapOvId === OverlayId.None;
-
-      if (tapInReach && isTapPlaceable && isTapEmptyTile) {
+      if (tapInReach && heldPlaceKind && isTileValidForHeldPlace(tapPt.tx, tapPt.ty)) {
         this.performInteractOrPlaceAt(tapPt.tx, tapPt.ty);
         return;
       }
@@ -3544,6 +3634,19 @@ export class GameEngine {
         tx = worldPt.tx;
         ty = worldPt.ty;
       }
+    } else if (
+      this.touchModeActive &&
+      heldPlaceKind &&
+      !this.input.touchPrimaryDown &&
+      !edges.touchPrimary
+    ) {
+      // On mobile while holding a placeable item (and not actively mining),
+      // show the live placement preview cursor on the exact tile where it will be placed!
+      const preview = resolveMobilePlace(this.input.touchSecondaryDown ? 'hold' : 'tap');
+      tx = preview.tx;
+      ty = preview.ty;
+      wx = tx + 0.5;
+      wz = ty + 0.5;
     } else {
       const smart = resolveSmartAim(this.player.facingX, this.player.facingY);
       wx = smart.wx;
@@ -3560,13 +3663,49 @@ export class GameEngine {
 
     this.renderer.updateHoverCursor(tx, ty, inReach, hasWall);
 
-    // 3. Primary action: Left-click / hold, Touch Primary button, or Direct canvas hold
+    // 2.5 Direct canvas drag-to-place while holding a placeable item over valid empty/water/chasm tiles
+    let worldTouchConsumedByPlacement = false;
+    if (
+      this.input.worldTouchHolding &&
+      this.input.worldTouchActive &&
+      heldPlaceKind &&
+      heldItem &&
+      inReach &&
+      isTileValidForHeldPlace(tx, ty)
+    ) {
+      worldTouchConsumedByPlacement = true;
+      if (
+        shouldAutoPlaceDuringHold({
+          placeKind: heldPlaceKind,
+          targetTx: tx,
+          targetTy: ty,
+          itemId: heldItem.id,
+          nowSec: this.simTimeSec,
+          lastPlaced: this.touchHoldLastPlace,
+        })
+      ) {
+        const placed = this.performInteractOrPlaceAt(tx, ty, {
+          silentFail: true,
+          placeOnly: true,
+        });
+        if (placed) {
+          this.touchHoldLastPlace = { tx, ty, timeSec: this.simTimeSec, itemId: heldItem.id };
+        }
+      }
+    }
+
+    // Reset continuous hold memory when neither secondary button nor canvas drag is held
+    if (!this.input.touchSecondaryDown && !this.input.worldTouchHolding) {
+      this.touchHoldLastPlace = null;
+    }
+
+    // 3. Primary action: Left-click / hold, Touch Primary button, or Direct canvas hold (when not placing)
     const wantsPrimary =
       this.input.leftDown ||
       edges.left ||
       this.input.touchPrimaryDown ||
       edges.touchPrimary ||
-      this.input.worldTouchHolding;
+      (this.input.worldTouchHolding && !worldTouchConsumedByPlacement);
 
     if (wantsPrimary && this.actionCooldownSec <= 0) {
       const attacked = this.combat.tryPerformCombatAttack(wx, wz);
@@ -3575,78 +3714,54 @@ export class GameEngine {
       }
     }
 
-    // 4. Secondary action: Right-click / E key or Mobile Secondary button
+    // 4. Secondary action: Mobile Secondary Tap/Hold-to-Place, or Desktop Right-click / E key
     if (edges.touchSecondary) {
-      const isHeldPlaceable =
-        heldItem &&
-        (heldItem.category === 'block' ||
-          heldItem.category === 'light' ||
-          heldItem.category === 'bridge' ||
-          heldItem.category === 'station' ||
-          heldItem.category === 'chest' ||
-          heldItem.category === 'automation' ||
-          heldItem.category === 'ranch' ||
-          heldItem.category === 'bomb');
-      const placeTx = Math.floor(this.player.x + this.player.facingX * 1.15);
-      const placeTy = Math.floor(this.player.y + this.player.facingY * 1.15);
-
-      const isOpenPlacementTile = (cx: number, cy: number): boolean => {
-        const c = this.getTile(cx, cy);
-        const gDef = getGroundDef(getGroundId(c));
-        if (heldItem?.category === 'bomb') {
-          return getWallId(c) === WallId.None && Boolean(gDef.walkable);
-        }
-        if (getWallId(c) !== WallId.None || getOverlayId(c) !== OverlayId.None) return false;
-        if (heldItem?.category === 'bridge') {
-          return Boolean(gDef.isChasm || gDef.isWater);
-        }
-        if (heldItem?.placeOverlayId === OverlayId.FishTrap) {
-          return Boolean(gDef.walkable || gDef.isWater);
-        }
-        return Boolean(gDef.walkable);
-      };
-
-      if (isHeldPlaceable) {
-        if (isOpenPlacementTile(placeTx, placeTy)) {
-          this.performInteractOrPlaceAt(placeTx, placeTy);
-        } else {
-          // Find nearest open floor tile around the player (favoring front direction) so chests/stations always place cleanly
-          const ptx = Math.floor(this.player.x);
-          const pty = Math.floor(this.player.y);
-          const candidates = [
-            { tx: ptx + 1, ty: pty },
-            { tx: ptx - 1, ty: pty },
-            { tx: ptx, ty: pty + 1 },
-            { tx: ptx, ty: pty - 1 },
-            { tx: ptx + 1, ty: pty + 1 },
-            { tx: ptx - 1, ty: pty + 1 },
-            { tx: ptx + 1, ty: pty - 1 },
-            { tx: ptx - 1, ty: pty - 1 },
-          ];
-          let bestSpot: { tx: number; ty: number; score: number } | null = null;
-          for (const cand of candidates) {
-            if (!isOpenPlacementTile(cand.tx, cand.ty)) continue;
-            const dx = cand.tx + 0.5 - this.player.x;
-            const dy = cand.ty + 0.5 - this.player.y;
-            const d = Math.hypot(dx, dy);
-            const dot = (dx * this.player.facingX + dy * this.player.facingY) / Math.max(0.01, d);
-            const score = d - dot * 0.6;
-            if (!bestSpot || score < bestSpot.score) {
-              bestSpot = { tx: cand.tx, ty: cand.ty, score };
-            }
-          }
-          if (bestSpot) {
-            this.performInteractOrPlaceAt(bestSpot.tx, bestSpot.ty);
-          } else {
-            this.performInteractOrPlaceAt(placeTx, placeTy);
-          }
+      if (heldPlaceKind && heldItem) {
+        const target = resolveMobilePlace('tap');
+        const placed = this.performInteractOrPlaceAt(target.tx, target.ty);
+        if (placed) {
+          this.touchHoldLastPlace = {
+            tx: target.tx,
+            ty: target.ty,
+            timeSec: this.simTimeSec,
+            itemId: heldItem.id,
+          };
         }
       } else {
         const nearby = this.findNearestInteractableTile();
         if (nearby) {
           this.performInteractOrPlaceAt(nearby.tx, nearby.ty);
         } else {
+          const placeTx = Math.floor(this.player.x + this.player.facingX * 1.15);
+          const placeTy = Math.floor(this.player.y + this.player.facingY * 1.15);
           this.performInteractOrPlaceAt(placeTx, placeTy);
+        }
+      }
+    } else if (this.input.touchSecondaryDown && heldPlaceKind && heldItem) {
+      // Continuous smooth placement while holding the mobile "設置" button (even while sprinting!)
+      const target = resolveMobilePlace('hold');
+      if (
+        target.valid &&
+        shouldAutoPlaceDuringHold({
+          placeKind: heldPlaceKind,
+          targetTx: target.tx,
+          targetTy: target.ty,
+          itemId: heldItem.id,
+          nowSec: this.simTimeSec,
+          lastPlaced: this.touchHoldLastPlace,
+        })
+      ) {
+        const placed = this.performInteractOrPlaceAt(target.tx, target.ty, {
+          silentFail: true,
+          placeOnly: true,
+        });
+        if (placed) {
+          this.touchHoldLastPlace = {
+            tx: target.tx,
+            ty: target.ty,
+            timeSec: this.simTimeSec,
+            itemId: heldItem.id,
+          };
         }
       }
     } else if (edges.right && inReach) {
@@ -3900,140 +4015,150 @@ export class GameEngine {
     }
   }
 
-  private performInteractOrPlaceAt(tx: number, ty: number): void {
+  private performInteractOrPlaceAt(
+    tx: number,
+    ty: number,
+    options: { silentFail?: boolean; placeOnly?: boolean } = {},
+  ): boolean {
     const cell = this.getTile(tx, ty);
     const ovId = getOverlayId(cell);
     const ovDef = getOverlayDef(ovId);
 
-    // 1. Interact with Core Pedestal
-    if (ovId === OverlayId.CorePedestal) {
-      this.setActiveModal('core');
-      return;
-    }
-
-    // 2. Interact with placed Chest
-    if (ovId === OverlayId.WoodenChest) {
-      const chestId = `chest_${tx}_${ty}`;
-      if (!this.chests.has(chestId)) {
-        this.chests.set(chestId, createChestEntity(tx, ty));
+    if (!options.placeOnly) {
+      // 1. Interact with Core Pedestal
+      if (ovId === OverlayId.CorePedestal) {
+        this.setActiveModal('core');
+        return true;
       }
-      this.openChest(chestId);
-      return;
-    }
 
-    // 2.5 Interact with Cooking Pot (Phase 3)
-    if (ovId === OverlayId.CookingPot) {
-      this.setActiveModal('cooking');
-      return;
-    }
-
-    // 2.6 Interact with Phase 4 Automation devices (Lever toggle / Kinetic Dynamo pulse / Robot Arm filter)
-    if (ovId === OverlayId.Lever) {
-      const isOn = this.automation.toggleLever(tx, ty);
-      if (isOn !== null) {
-        this.audio.playPlaceBlock(false, tx + 0.5 - this.player.x);
-        this.renderer.lighting.markDirty();
-        this.showToast(`レバー: ${isOn ? 'ON (信号強度 11)' : 'OFF'}`);
-        this.emitHud(true);
-        return;
-      }
-    }
-    if (ovId === OverlayId.KineticDynamo) {
-      if (this.automation.triggerKineticDynamo(tx, ty)) {
-        this.audio.playCraftChime();
-        this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 10, 2.6);
-        this.showToast('キネティック・ダイナモ起動! (1.0秒パルス · 強度15)');
-        this.emitHud(true);
-        return;
-      }
-    }
-    if (ovId === OverlayId.RobotArm) {
-      this.setActiveModal('automation');
-      return;
-    }
-
-    // 2.65 Interact with Fish Trap -> harvest stored catches + roll rare fish + award fishing XP
-    if (ovId === OverlayId.FishTrap) {
-      const dev = this.automation.getDevice(tx, ty);
-      if (dev?.kind === 'fish_trap' && dev.trapStorage) {
-        const entries = Object.entries(dev.trapStorage).filter(([, qty]) => qty > 0);
-        if (entries.length === 0) {
-          this.showToast('魚トラップは空です（水辺に設置すると自動で捕獲します）');
-          return;
+      // 2. Interact with placed Chest
+      if (ovId === OverlayId.WoodenChest) {
+        const chestId = `chest_${tx}_${ty}`;
+        if (!this.chests.has(chestId)) {
+          this.chests.set(chestId, createChestEntity(tx, ty));
         }
-        const skillBonuses = computeSkillBonuses(this.player.skills);
-        let totalCaught = 0;
-        let rareBonusCount = 0;
-        const collectItem = (itemId: string, count: number) => {
-          const remPouch = addItemToPouches(this.pouches, itemId, count);
-          if (remPouch > 0) {
-            const invRes = addItemToPlayerDetailed(this.player, itemId, remPouch);
-            if (invRes.remaining > 0) {
-              this.droppedItems.push({
-                id: this.nextDropId++,
-                itemId,
-                count: invRes.remaining,
-                x: tx + 0.5,
-                y: ty + 0.5,
-                vx: (Math.random() - 0.5) * 1.4,
-                vy: (Math.random() - 0.5) * 1.4,
-                age: 0.15,
-              });
+        this.openChest(chestId);
+        return true;
+      }
+
+      // 2.5 Interact with Cooking Pot (Phase 3)
+      if (ovId === OverlayId.CookingPot) {
+        this.setActiveModal('cooking');
+        return true;
+      }
+
+      // 2.6 Interact with Phase 4 Automation devices (Lever toggle / Kinetic Dynamo pulse / Robot Arm filter)
+      if (ovId === OverlayId.Lever) {
+        const isOn = this.automation.toggleLever(tx, ty);
+        if (isOn !== null) {
+          this.audio.playPlaceBlock(false, tx + 0.5 - this.player.x);
+          this.renderer.lighting.markDirty();
+          this.showToast(`レバー: ${isOn ? 'ON (信号強度 11)' : 'OFF'}`);
+          this.emitHud(true);
+          return true;
+        }
+      }
+      if (ovId === OverlayId.KineticDynamo) {
+        if (this.automation.triggerKineticDynamo(tx, ty)) {
+          this.audio.playCraftChime();
+          this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 10, 2.6);
+          this.showToast('キネティック・ダイナモ起動! (1.0秒パルス · 強度15)');
+          this.emitHud(true);
+          return true;
+        }
+      }
+      if (ovId === OverlayId.RobotArm) {
+        this.setActiveModal('automation');
+        return true;
+      }
+
+      // 2.65 Interact with Fish Trap -> harvest stored catches + roll rare fish + award fishing XP
+      if (ovId === OverlayId.FishTrap) {
+        const dev = this.automation.getDevice(tx, ty);
+        if (dev?.kind === 'fish_trap' && dev.trapStorage) {
+          const entries = Object.entries(dev.trapStorage).filter(([, qty]) => qty > 0);
+          if (entries.length === 0) {
+            if (!options.silentFail) {
+              this.showToast('魚トラップは空です（水辺に設置すると自動で捕獲します）');
+            }
+            return false;
+          }
+          const skillBonuses = computeSkillBonuses(this.player.skills);
+          let totalCaught = 0;
+          let rareBonusCount = 0;
+          const collectItem = (itemId: string, count: number) => {
+            const remPouch = addItemToPouches(this.pouches, itemId, count);
+            if (remPouch > 0) {
+              const invRes = addItemToPlayerDetailed(this.player, itemId, remPouch);
+              if (invRes.remaining > 0) {
+                this.droppedItems.push({
+                  id: this.nextDropId++,
+                  itemId,
+                  count: invRes.remaining,
+                  x: tx + 0.5,
+                  y: ty + 0.5,
+                  vx: (Math.random() - 0.5) * 1.4,
+                  vy: (Math.random() - 0.5) * 1.4,
+                  age: 0.15,
+                });
+              }
+            }
+          };
+          for (const [caughtId, qty] of entries) {
+            totalCaught += qty;
+            collectItem(caughtId, qty);
+            for (let k = 0; k < qty; k++) {
+              const rare = rollRareFishBonus(skillBonuses.rareFishChance);
+              if (rare) {
+                rareBonusCount += rare.count;
+                collectItem(rare.itemId, rare.count);
+              }
             }
           }
-        };
-        for (const [caughtId, qty] of entries) {
-          totalCaught += qty;
-          collectItem(caughtId, qty);
-          for (let k = 0; k < qty; k++) {
-            const rare = rollRareFishBonus(skillBonuses.rareFishChance);
-            if (rare) {
-              rareBonusCount += rare.count;
-              collectItem(rare.itemId, rare.count);
-            }
-          }
+          dev.trapStorage = {};
+          this.grantSkillXp('fishing', totalCaught * 4);
+          this.audio.playPickup();
+          this.renderer.spawnParticles(tx + 0.5, 0.5, ty + 0.5, '#38bdf8', 10, 2.4);
+          const rareMsg = rareBonusCount > 0 ? ` (+希少魚 ×${rareBonusCount}!)` : '';
+          this.showToast(`魚トラップから ×${totalCaught} を回収しました${rareMsg}`);
+          this.emitHud(true);
+          return true;
         }
-        dev.trapStorage = {};
-        this.grantSkillXp('fishing', totalCaught * 4);
-        this.audio.playPickup();
-        this.renderer.spawnParticles(tx + 0.5, 0.5, ty + 0.5, '#38bdf8', 10, 2.4);
-        const rareMsg = rareBonusCount > 0 ? ` (+希少魚 ×${rareBonusCount}!)` : '';
-        this.showToast(`魚トラップから ×${totalCaught} を回収しました${rareMsg}`);
-        this.emitHud(true);
-        return;
       }
-    }
 
-    // 2.7 Interact with Phase 5 Feeding Trough -> open Ranching Hub
-    if (ovId === OverlayId.FeedingTrough) {
-      this.setActiveModal('ranch');
-      return;
-    }
+      // 2.7 Interact with Phase 5 Feeding Trough -> open Ranching Hub
+      if (ovId === OverlayId.FeedingTrough) {
+        this.setActiveModal('ranch');
+        return true;
+      }
 
-    // 3. Interact with placed Station (Workbench Tier 1..8, Furnace, Reinforce Bench)
-    if (ovDef?.isStation && ovDef.stationKind && ovDef.stationKind !== 'cooking') {
-      this.openStationCrafting(ovDef.stationKind, ovDef.workbenchTier ?? 0, { x: tx, y: ty });
-      return;
+      // 3. Interact with placed Station (Workbench Tier 1..8, Furnace, Reinforce Bench)
+      if (ovDef?.isStation && ovDef.stationKind && ovDef.stationKind !== 'cooking') {
+        this.openStationCrafting(ovDef.stationKind, ovDef.workbenchTier ?? 0, { x: tx, y: ty });
+        return true;
+      }
     }
 
     // 4. Otherwise place or consume held hotbar item
     const slot = this.player.hotbar[this.player.selectedHotbarIndex];
-    if (!slot) return;
+    if (!slot) return false;
     const item = getItemDef(slot.itemId);
-    if (!item) return;
+    if (!item) return false;
 
     // Bomb deployment via right-click / secondary button as well (blocked inside solid walls)
     if (item.category === 'bomb' && item.bombRadius) {
       if (getWallId(cell) !== WallId.None) {
-        this.showToast('壁の中には爆弾を設置できません');
-        return;
+        if (!options.silentFail) {
+          this.showToast('壁の中には爆弾を設置できません');
+        }
+        return false;
       }
       this.combat.deployBomb(item, tx + 0.5, ty + 0.5);
       this.consumeSelectedHotbar(1);
       this.audio.playPlaceBlock(true, tx + 0.5 - this.player.x);
       this.showToast(`${item.name}を設置! 退避してください!`);
       this.emitHud(true);
-      return;
+      return true;
     }
 
     const isPlayerOnTile =
@@ -4079,20 +4204,23 @@ export class GameEngine {
       this.renderer.spawnParticles(tx + 0.5, 0.28, ty + 0.5, item.accentHex, 8, 1.8);
       this.worldMap.minimapDirty = true;
       this.emitHud(true);
-      return;
+      return true;
     }
 
     // Consume food / cooked meal / healing potion / permanent HP fruit if holding consumable
     if (
-      slot.cookedData ||
-      item.permanentMaxHpOnce ||
-      (item.hpRestore && this.player.hp < this.player.maxHp) ||
-      (item.hungerRestore && this.player.hunger < this.player.maxHunger)
+      !options.placeOnly &&
+      (slot.cookedData ||
+        item.permanentMaxHpOnce ||
+        (item.hpRestore && this.player.hp < this.player.maxHp) ||
+        (item.hungerRestore && this.player.hunger < this.player.maxHunger))
     ) {
       this.consumeItemSlot({ container: 'hotbar', index: this.player.selectedHotbarIndex }, item);
-    } else if (res.reason) {
+      return true;
+    } else if (res.reason && !options.silentFail) {
       this.showToast(res.reason);
     }
+    return false;
   }
 
   private getLoadedTileFast(tx: number, ty: number): number {
