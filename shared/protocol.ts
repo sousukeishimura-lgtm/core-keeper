@@ -212,6 +212,8 @@ export type ClientToServerMessage =
   | { type: 'respawn' }
   | { type: 'chat'; text: string }
   | { type: 'warp_home' }
+  | { type: 'warp_arena'; bossId: string }
+  | { type: 'warp_ally'; targetPlayerId: string }
   | {
       type: 'ping';
       clientTime: number;

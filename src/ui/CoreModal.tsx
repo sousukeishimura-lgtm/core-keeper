@@ -8,7 +8,7 @@ interface CoreModalProps {
   onClose: () => void;
   onSocketCore: (coreItemId: string) => void;
   onToggleSoul: (soulId: string) => void;
-  onTeleportBoss: (tx: number, ty: number) => void;
+  onTeleportBoss: (bossId: string, tx: number, ty: number) => void;
 }
 
 const ARC_TABS: { arc: number; label: string; subtitle: string }[] = [
@@ -265,7 +265,7 @@ export const CoreModal: React.FC<CoreModalProps> = ({
                         data-testid={`boss-teleport-${boss.id}`}
                         onClick={() => {
                           if (barrierLocked) return;
-                          onTeleportBoss(boss.anchorX, boss.anchorY + 8);
+                          onTeleportBoss(boss.id, boss.anchorX, boss.anchorY + 8);
                           onClose();
                         }}
                         className={`px-2.5 py-1.5 text-xs font-semibold rounded border transition-colors ${

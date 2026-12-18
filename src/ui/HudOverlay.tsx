@@ -23,6 +23,7 @@ interface HudOverlayProps {
   onTogglePause: () => void;
   onQuickSave: () => void;
   onWarpHome?: () => void;
+  onWarpAlly?: (playerId: string) => void;
   onMinimapCanvasRef: (el: HTMLCanvasElement | null) => void;
 }
 
@@ -44,6 +45,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onTogglePause,
   onQuickSave,
   onWarpHome,
+  onWarpAlly,
   onMinimapCanvasRef,
 }) => {
   const minimapRef = useRef<HTMLCanvasElement>(null);
@@ -52,21 +54,30 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   const lastHotbarScrubIdxRef = useRef<number>(-1);
   const prevSelectedHotbarRef = useRef<number>(hud.selectedHotbarIndex);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [allyMenuOpen, setAllyMenuOpen] = useState(false);
   const [goalMinimized, setGoalMinimized] = useState(false);
   const [mobileItemBannerVisible, setMobileItemBannerVisible] = useState(false);
   const guideState = evaluateBeginnerGuide(hud);
+  const onlineAllies = hud.playMode === 'online' ? (hud.onlineAllies ?? []) : [];
 
   useEffect(() => {
     onMinimapCanvasRef(minimapRef.current);
     return () => onMinimapCanvasRef(null);
   }, [onMinimapCanvasRef]);
 
-  // Close mobile utility drawer when a modal opens
+  // Close utility drawers when a modal opens
   useEffect(() => {
     if (hud.activeModal !== 'none') {
       setMobileMenuOpen(false);
+      setAllyMenuOpen(false);
     }
   }, [hud.activeModal]);
+
+  useEffect(() => {
+    if (onlineAllies.length === 0 && allyMenuOpen) {
+      setAllyMenuOpen(false);
+    }
+  }, [onlineAllies.length, allyMenuOpen]);
 
   // Briefly display selected item name above the mobile hotbar when switching items while running
   useEffect(() => {
@@ -560,6 +571,18 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   <span className="font-display text-xs font-bold leading-none">V</span>
                   <span className="text-[9px] leading-tight">牧場</span>
                 </button>
+                <button
+                  type="button"
+                  data-testid="hud-arena-btn"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onToggleCoreModal();
+                  }}
+                  className="w-11 h-11 rounded bg-[#231622] border border-[#f43f5e]/50 flex flex-col items-center justify-center text-[#fda4af] cursor-pointer"
+                >
+                  <span className="font-display text-xs font-bold leading-none">B</span>
+                  <span className="text-[9px] leading-tight">アリーナ</span>
+                </button>
                 {onWarpHome && (
                   <button
                     type="button"
@@ -572,6 +595,39 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   >
                     <span className="text-[10px] font-bold">帰還</span>
                   </button>
+                )}
+                {onWarpAlly && onlineAllies.length > 0 && (
+                  <div className="col-span-3 flex flex-col gap-1 pt-1 border-t border-[#8c7e66]/25">
+                    <div className="text-[9px] font-semibold text-[#94a3b8]">味方へワープ</div>
+                    {onlineAllies.map((ally) => {
+                      const dist = Math.round(
+                        Math.hypot(ally.x - hud.playerX, ally.y - hud.playerY),
+                      );
+                      return (
+                        <button
+                          key={ally.playerId}
+                          type="button"
+                          data-testid={`mobile-warp-ally-${ally.playerId}`}
+                          onClick={() => {
+                            setMobileMenuOpen(false);
+                            onWarpAlly(ally.playerId);
+                          }}
+                          className="w-full h-8 px-2 rounded bg-[#102430] border border-[#38bdf8]/40 flex items-center justify-between gap-2 text-[10px] text-[#e0f2fe] cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: ally.dead ? '#ef4444' : ally.color || '#38bdf8' }}
+                            />
+                            <span className="truncate font-semibold">{ally.nickname}</span>
+                          </span>
+                          <span className="font-mono-num text-[#7dd3fc] shrink-0">
+                            {dist}m
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
                 <button
                   type="button"
@@ -832,23 +888,117 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 </svg>
               </button>
             </div>
-            {onWarpHome && (
+            <div className="flex items-center gap-1.5 relative">
               <button
                 type="button"
                 tabIndex={-1}
-                data-testid="hud-warp-home-btn"
-                aria-label="コア聖域へ帰還 (Home)"
-                title="初期地点（コア聖域）へワープ (Home)"
+                data-testid="hud-arena-btn"
+                aria-label="ボスアリーナ一覧を開く (B)"
+                title="ボスアリーナへ移動 (B)"
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  onWarpHome();
+                  setAllyMenuOpen(false);
+                  onToggleCoreModal();
                 }}
-                className="abyss-panel px-2.5 h-8 rounded flex items-center gap-1.5 text-[11px] font-semibold text-[#7dd3fc] hover:text-[#bae6fd] hover:border-[#38bdf8]/75 transition-colors cursor-pointer"
+                className="abyss-panel px-2 h-8 rounded flex items-center gap-1 text-[11px] font-semibold text-[#fda4af] hover:text-[#ffe4e6] hover:border-[#f43f5e]/75 transition-colors cursor-pointer"
               >
-                <span>帰還</span>
-                <span className="font-mono-num text-[10px] text-[#94a3b8]">Home</span>
+                <span>アリーナ</span>
               </button>
-            )}
+              {hud.playMode === 'online' && onWarpAlly && onlineAllies.length > 0 && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-ally-warp-btn"
+                  aria-label="味方の位置へワープ"
+                  aria-expanded={allyMenuOpen}
+                  title="オンライン味方の位置へワープ"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setAllyMenuOpen((v) => !v);
+                  }}
+                  className={`abyss-panel px-2 h-8 rounded flex items-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    allyMenuOpen
+                      ? 'text-[#e0f2fe] border-[#38bdf8]/85'
+                      : 'text-[#67e8f9] hover:text-[#cffafe] hover:border-[#22d3ee]/75'
+                  }`}
+                >
+                  <span>味方</span>
+                  <span className="font-mono-num text-[10px] text-[#94a3b8]">
+                    {onlineAllies.length}
+                  </span>
+                </button>
+              )}
+              {onWarpHome && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-warp-home-btn"
+                  aria-label="コア聖域へ帰還 (Home)"
+                  title="初期地点（コア聖域）へワープ (Home)"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    setAllyMenuOpen(false);
+                    onWarpHome();
+                  }}
+                  className="abyss-panel px-2.5 h-8 rounded flex items-center gap-1.5 text-[11px] font-semibold text-[#7dd3fc] hover:text-[#bae6fd] hover:border-[#38bdf8]/75 transition-colors cursor-pointer"
+                >
+                  <span>帰還</span>
+                  <span className="font-mono-num text-[10px] text-[#94a3b8]">Home</span>
+                </button>
+              )}
+
+              {allyMenuOpen && onWarpAlly && onlineAllies.length > 0 && (
+                <div
+                  data-testid="hud-ally-warp-menu"
+                  className="abyss-panel absolute top-9 right-0 z-30 w-56 rounded p-2 space-y-1.5 shadow-2xl border border-[#38bdf8]/45"
+                >
+                  <div className="flex items-center justify-between text-[10px] font-semibold text-[#94a3b8] px-1">
+                    <span>味方へワープ</span>
+                    <button
+                      type="button"
+                      onClick={() => setAllyMenuOpen(false)}
+                      className="text-[#cbd5e1] hover:text-white cursor-pointer"
+                      aria-label="閉じる"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-48 overflow-y-auto">
+                    {onlineAllies.map((ally) => {
+                      const dist = Math.round(
+                        Math.hypot(ally.x - hud.playerX, ally.y - hud.playerY),
+                      );
+                      return (
+                        <button
+                          key={ally.playerId}
+                          type="button"
+                          data-testid={`hud-warp-ally-${ally.playerId}`}
+                          onClick={() => {
+                            setAllyMenuOpen(false);
+                            onWarpAlly(ally.playerId);
+                          }}
+                          className="w-full px-2 py-1.5 rounded bg-[#101c28] hover:bg-[#173047] border border-[#38bdf8]/30 flex items-center justify-between gap-2 text-xs text-[#e0f2fe] transition-colors cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: ally.dead ? '#ef4444' : ally.color || '#38bdf8' }}
+                            />
+                            <span className="truncate font-semibold">{ally.nickname}</span>
+                            {ally.dead && (
+                              <span className="text-[9px] text-[#fca5a5] shrink-0">ダウン</span>
+                            )}
+                          </span>
+                          <span className="font-mono-num text-[10px] text-[#7dd3fc] shrink-0">
+                            {dist}m
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>

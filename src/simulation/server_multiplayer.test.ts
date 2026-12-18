@@ -29,6 +29,7 @@ import { ServerToClientMessage, sanitizeChatText, sanitizeNickname } from '../..
 import { getEnemyDef } from '../data/registry';
 import { PredictionBuffer } from '../net/PredictionBuffer';
 import { computeStagedEnemyMultipliers, getScaledEnemyStats } from './CombatSystem';
+import { DEFAULT_WORLD_CONFIG, getBossSpawnAnchorForConfig } from './WorldGenerator';
 import {
   GroundId,
   OverlayId,
@@ -1191,4 +1192,88 @@ test('Fix Batch 1: shieldless block, alive respawn, dead action guards, and stag
     cleanupSqliteFiles(dbPath);
   }
 });
+
+test('Warp Arena & Warp Ally: barrier lock, unknown target, cooldown, dead guard, and safe landing', () => {
+  const dbPath = tempDbPath('warp-arena-ally');
+  const repo = new WorldRepository({ dbPath });
+  const sim = new WorldSimulation(repo);
+
+  try {
+    const p1 = repo.createPlayer('Warper', 0.5, 3.2);
+    const p2 = repo.createPlayer('Ally', 12.5, 14.5);
+    const inbox1: ServerToClientMessage[] = [];
+    const inbox2: ServerToClientMessage[] = [];
+    const rt1 = sim.attachPlayer(p1.player, p1.rawToken, (m) => inbox1.push(m));
+    const rt2 = sim.attachPlayer(p2.player, p2.rawToken, (m) => inbox2.push(m));
+
+    const seed = repo.getOrInitSeed();
+    const cfg = { ...DEFAULT_WORLD_CONFIG, seed, hardMode: false };
+    const slimeAnchor = getBossSpawnAnchorForConfig('boss_glurch_slime', cfg)!;
+    assert.ok(slimeAnchor);
+
+    const t0 = 50_000;
+
+    // 1. Unknown arena rejected
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpArena(p1.player.playerId, 'boss_nonexistent', t0), false);
+    assert.ok(inbox1.some((m) => m.type === 'error' && m.code === 'ARENA_NOT_FOUND'));
+
+    // 2. Arc 2 arena rejected while Great Barrier is sealed
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpArena(p1.player.playerId, 'boss_jade_titan', t0), false);
+    assert.ok(inbox1.some((m) => m.type === 'error' && m.code === 'BARRIER_LOCKED'));
+
+    // 3. Arc 1 arena warp succeeds and announces system message
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpArena(p1.player.playerId, 'boss_glurch_slime', t0), true);
+    assert.ok(Math.hypot(rt1.record.x - (slimeAnchor.x + 0.5), rt1.record.y - (slimeAnchor.y + 8.5)) <= 4.0);
+    assert.ok(
+      inbox1.some(
+        (m) => m.type === 'chat_message' && m.entry.isSystem && m.entry.text.includes('アリーナへ移動'),
+      ),
+    );
+
+    // 4. Shared cooldown blocks immediate warp_ally
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, p2.player.playerId, t0 + 1000), false);
+    assert.ok(inbox1.some((m) => m.type === 'error' && m.code === 'WARP_COOLDOWN'));
+
+    // 5. Self or missing ally rejected after cooldown
+    const t1 = t0 + ONLINE_WARP_HOME_COOLDOWN_MS + 100;
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, p1.player.playerId, t1), false);
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, 'missing-player-id', t1), false);
+    assert.ok(inbox1.some((m) => m.type === 'error' && m.code === 'ALLY_NOT_FOUND'));
+
+    // 6. Ally beyond Great Barrier rejected while sealed
+    rt2.record.x = 520.5;
+    rt2.record.y = 0.5;
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, p2.player.playerId, t1), false);
+    assert.ok(inbox1.some((m) => m.type === 'error' && m.code === 'BARRIER_LOCKED'));
+
+    // 7. Ally inside barrier succeeds and broadcasts system message
+    sim.setTile(12, 14, OPEN_DIRT);
+    rt2.record.x = 12.5;
+    rt2.record.y = 14.5;
+    inbox1.length = 0;
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, p2.player.playerId, t1), true);
+    assert.ok(Math.hypot(rt1.record.x - rt2.record.x, rt1.record.y - rt2.record.y) <= 4.0);
+    assert.ok(
+      inbox1.some(
+        (m) => m.type === 'chat_message' && m.entry.isSystem && m.entry.text.includes('ワープ'),
+      ),
+    );
+
+    // 8. Dead player cannot warp to arena or ally
+    rt1.record.hp = 0;
+    const t2 = t1 + ONLINE_WARP_HOME_COOLDOWN_MS + 100;
+    assert.equal(sim.handleWarpArena(p1.player.playerId, 'boss_glurch_slime', t2), false);
+    assert.equal(sim.handleWarpAlly(p1.player.playerId, p2.player.playerId, t2), false);
+  } finally {
+    repo.close();
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
 

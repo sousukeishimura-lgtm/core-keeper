@@ -335,6 +335,16 @@ export class WorldSessionManager {
 
     if (msg.type === 'warp_home') {
       this.simulation.handleWarpHome(session.playerId, nowMs);
+      return;
+    }
+
+    if (msg.type === 'warp_arena') {
+      this.simulation.handleWarpArena(session.playerId, msg.bossId, nowMs);
+      return;
+    }
+
+    if (msg.type === 'warp_ally') {
+      this.simulation.handleWarpAlly(session.playerId, msg.targetPlayerId, nowMs);
     }
   }
 

@@ -1425,6 +1425,29 @@ export class GameEngine {
     void this.teleportTo(0, 3);
   }
 
+  public warpToArena(bossId: string, tx: number, ty: number): void {
+    if (this.phase !== 'playing') return;
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      this.netClient.send({ type: 'warp_arena', bossId });
+      return;
+    }
+    void this.teleportTo(tx, ty);
+  }
+
+  public warpToAlly(targetPlayerId: string): void {
+    if (this.phase !== 'playing') return;
+    if (this.playMode !== 'online') return;
+    if (this.onlineStatus !== 'connected') {
+      this.showToast('サーバーへ接続中です');
+      return;
+    }
+    this.netClient.send({ type: 'warp_ally', targetPlayerId });
+  }
+
   private clearOnlineInventorySyncTimer(): void {
     if (this.onlineInvSyncTimer !== null) {
       window.clearTimeout(this.onlineInvSyncTimer);
@@ -1469,6 +1492,8 @@ export class GameEngine {
       selectedHotbarIndex: this.player.selectedHotbarIndex,
       tilesMined: this.player.tilesMined,
       blocksPlaced: this.player.blocksPlaced,
+      permanentMaxHpBonus: this.player.permanentMaxHpBonus,
+      consumedPermanentHpIds: [...this.player.consumedPermanentHpIds],
     };
   }
 
@@ -1663,6 +1688,10 @@ export class GameEngine {
           this.player.selectedHotbarIndex = Math.max(0, Math.min(9, msg.inventoryState.selectedHotbarIndex));
           this.player.tilesMined = msg.inventoryState.tilesMined;
           this.player.blocksPlaced = msg.inventoryState.blocksPlaced;
+          this.player.permanentMaxHpBonus = msg.inventoryState.permanentMaxHpBonus ?? 0;
+          this.player.consumedPermanentHpIds = [
+            ...(msg.inventoryState.consumedPermanentHpIds ?? []),
+          ];
           this.invalidateHeavyHudCache();
         }
         this.predictionBuffer.reset();
@@ -1939,12 +1968,37 @@ export class GameEngine {
           this.onlineVisualErrorX -= dx;
           this.onlineVisualErrorY -= dy;
         }
+        const prevHp = this.player.hp;
+        const prevMaxHp = this.player.maxHp;
         this.player.hp = msg.self.hp;
         this.player.maxHp = msg.self.maxHp;
+        const hpChanged = msg.self.hp !== prevHp;
+        const maxHpChanged = msg.self.maxHp !== prevMaxHp;
         this.player.blocking = Boolean(msg.self.blocking);
         const nowDead = Boolean(msg.self.dead);
         const deadChanged = nowDead !== this.onlineSelfDead;
         this.onlineSelfDead = nowDead;
+        if (!nowDead && !deadChanged && prevHp > 0) {
+          if (msg.self.hp > prevHp) {
+            this.renderer.spawnFloatingText(
+              this.player.x,
+              1.35,
+              this.player.y,
+              `+${Math.round(msg.self.hp - prevHp)}`,
+              'heal',
+            );
+            this.audio.playPickup();
+          }
+          if (msg.self.maxHp > prevMaxHp && prevMaxHp > 0) {
+            this.renderer.spawnFloatingText(
+              this.player.x,
+              1.65,
+              this.player.y,
+              `MAX HP +${Math.round(msg.self.maxHp - prevMaxHp)}`,
+              'max_hp',
+            );
+          }
+        }
         if (deadChanged) {
           if (nowDead && this.phase === 'playing') {
             this.setPhase('gameover');
@@ -1952,7 +2006,7 @@ export class GameEngine {
             this.setPhase('playing');
           }
         }
-        if (countChanged || deadChanged) {
+        if (countChanged || deadChanged || hpChanged || maxHpChanged) {
           this.emitHud(true);
         }
         break;
@@ -2073,6 +2127,12 @@ export class GameEngine {
         this.player.selectedHotbarIndex = Math.max(0, Math.min(9, msg.inventoryState.selectedHotbarIndex));
         this.player.tilesMined = msg.inventoryState.tilesMined;
         this.player.blocksPlaced = msg.inventoryState.blocksPlaced;
+        if (msg.inventoryState.permanentMaxHpBonus !== undefined) {
+          this.player.permanentMaxHpBonus = msg.inventoryState.permanentMaxHpBonus;
+        }
+        if (msg.inventoryState.consumedPermanentHpIds !== undefined) {
+          this.player.consumedPermanentHpIds = [...msg.inventoryState.consumedPermanentHpIds];
+        }
         const stats = this.getPlayerStats();
         this.player.maxHp = stats.maxHp;
         this.player.hp = Math.min(this.player.hp, stats.maxHp);
@@ -2722,6 +2782,42 @@ export class GameEngine {
   private consumeItemSlot(ref: SlotLocationRef, def: NonNullable<ReturnType<typeof getItemDef>>): void {
     const slot = this.readSlot(ref);
     if (!slot) return;
+
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      if (ref.container !== 'hotbar' && ref.container !== 'inventory') {
+        return;
+      }
+      if (this.onlineInvSyncTimer !== null) {
+        this.flushOnlineInventorySync();
+      }
+      const sent = this.netClient.send({
+        type: 'use_item',
+        container: ref.container,
+        index: ref.index,
+      });
+      if (!sent) {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      if (slot.cookedData) {
+        const activeBuff = createActiveFoodBuff(slot.cookedData);
+        if (activeBuff) {
+          this.player.activeFoodBuff = activeBuff;
+        }
+        this.player.hunger = Math.min(
+          this.player.maxHunger,
+          this.player.hunger + slot.cookedData.hungerRestore,
+        );
+      } else if (def.hungerRestore) {
+        this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + def.hungerRestore);
+      }
+      this.emitHud(true);
+      return;
+    }
 
     const bonuses = computeSkillBonuses(this.player.skills);
     const healMult = 1 + bonuses.foodHealPct;
@@ -5090,6 +5186,19 @@ export class GameEngine {
       }
     } else if (edges.right && inReach) {
       this.performInteractOrPlaceAt(tx, ty);
+    } else if (edges.right) {
+      const selSlot = this.player.hotbar[this.player.selectedHotbarIndex];
+      const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
+      if (
+        selSlot &&
+        selDef &&
+        (selSlot.cookedData ||
+          selDef.permanentMaxHpOnce ||
+          (selDef.hpRestore && this.player.hp < this.player.maxHp) ||
+          (selDef.hungerRestore && this.player.hunger < this.player.maxHunger))
+      ) {
+        this.consumeItemSlot({ container: 'hotbar', index: this.player.selectedHotbarIndex }, selDef);
+      }
     }
   }
 
@@ -5549,6 +5658,17 @@ export class GameEngine {
           this.onlinePlaceCooldownUntilMs = nowMs + 80;
         }
         return sent;
+      }
+      if (
+        !options.placeOnly &&
+        (slot.cookedData ||
+          item.permanentMaxHpOnce ||
+          (item.hpRestore && this.player.hp < this.player.maxHp) ||
+          (item.hungerRestore && this.player.hunger < this.player.maxHunger))
+      ) {
+        this.consumeItemSlot({ container: 'hotbar', index: this.player.selectedHotbarIndex }, item);
+        this.onlinePlaceCooldownUntilMs = nowMs + 160;
+        return true;
       }
       if (check.reason && !options.silentFail) {
         this.showToast(check.reason);

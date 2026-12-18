@@ -1,4 +1,5 @@
 import {
+  canOccupyShared,
   isBlockingPlaceableItem,
   isSpawnProtectedTile,
   stepPlayerPositionShared,
@@ -45,6 +46,7 @@ import {
   sanitizeStringArray,
 } from '../shared/protocol';
 import {
+  ALL_BOSSES,
   MINING_CONFIG,
   createEmptyLoadout,
   createStarterHotbar,
@@ -60,7 +62,7 @@ import {
   transferSlotToSlots,
 } from '../src/simulation/InventorySystem';
 import { applyMiningHit, tickWallRegeneration, tryPlaceItemAt } from '../src/simulation/MiningSystem';
-import { DEFAULT_WORLD_CONFIG } from '../src/simulation/WorldGenerator';
+import { DEFAULT_WORLD_CONFIG, getBossSpawnAnchorForConfig } from '../src/simulation/WorldGenerator';
 import { ChestEntity, EquipSlotKey, EquipmentLoadout, InventorySlot } from '../src/types/item';
 import {
   ActiveWallDamage,
@@ -1338,9 +1340,41 @@ export class WorldSimulation {
     return true;
   }
 
-  public handleWarpHome(playerId: string, nowMs = Date.now()): boolean {
-    const rt = this.players.get(playerId);
-    if (!rt || rt.record.hp <= 0) return false;
+  private findSafeLandingPosition(baseX: number, baseY: number): { x: number; y: number } {
+    const tileLookup = (tx: number, ty: number) => this.getTile(tx, ty);
+    if (canOccupyShared(baseX, baseY, tileLookup, ONLINE_PLAYER_RADIUS)) {
+      return { x: baseX, y: baseY };
+    }
+    const offsets: readonly [number, number][] = [
+      [0.85, 0],
+      [-0.85, 0],
+      [0, 0.85],
+      [0, -0.85],
+      [0.85, 0.85],
+      [-0.85, 0.85],
+      [0.85, -0.85],
+      [-0.85, -0.85],
+    ];
+    for (let ring = 1; ring <= 3; ring++) {
+      for (const [ox, oy] of offsets) {
+        const cx = baseX + ox * ring;
+        const cy = baseY + oy * ring;
+        if (canOccupyShared(cx, cy, tileLookup, ONLINE_PLAYER_RADIUS)) {
+          return { x: cx, y: cy };
+        }
+      }
+    }
+    return { x: baseX, y: baseY };
+  }
+
+  private performPlayerWarp(
+    rt: OnlinePlayerRuntime,
+    targetX: number,
+    targetY: number,
+    nowMs: number,
+    systemMessage: string,
+    invulnSec = 1.0,
+  ): boolean {
     if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
       const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
       rt.send({
@@ -1352,15 +1386,15 @@ export class WorldSimulation {
     }
 
     rt.lastWarpAtMs = nowMs;
-    rt.record.x = DEFAULT_SPAWN_X;
-    rt.record.y = DEFAULT_SPAWN_Y;
+    rt.record.x = targetX;
+    rt.record.y = targetY;
     rt.record.lastSeenAt = nowMs;
     rt.vx = 0;
     rt.vy = 0;
     rt.dashActiveSec = 0;
-    rt.invulnSec = Math.max(rt.invulnSec, 1.0);
+    rt.invulnSec = Math.max(rt.invulnSec, invulnSec);
     rt.inputQueue.length = 0;
-    this.dirtyPlayers.add(playerId);
+    this.dirtyPlayers.add(rt.record.playerId);
     this.syncPlayerAoi(rt, nowMs, true);
 
     this.broadcastToAll({
@@ -1370,12 +1404,120 @@ export class WorldSimulation {
         playerId: 'system',
         nickname: 'SYSTEM',
         color: '#38bdf8',
-        text: `${rt.record.nickname} がコア聖域へ帰還しました`,
+        text: systemMessage,
         timestampMs: nowMs,
         isSystem: true,
       },
     });
     return true;
+  }
+
+  public handleWarpHome(playerId: string, nowMs = Date.now()): boolean {
+    const rt = this.players.get(playerId);
+    if (!rt || rt.record.hp <= 0) return false;
+    return this.performPlayerWarp(
+      rt,
+      DEFAULT_SPAWN_X,
+      DEFAULT_SPAWN_Y,
+      nowMs,
+      `${rt.record.nickname} がコア聖域へ帰還しました`,
+      1.0,
+    );
+  }
+
+  public handleWarpArena(playerId: string, bossId: string, nowMs = Date.now()): boolean {
+    const rt = this.players.get(playerId);
+    if (!rt || rt.record.hp <= 0) return false;
+    if (typeof bossId !== 'string' || bossId.length === 0) return false;
+    const bossDef = ALL_BOSSES.find((b) => b.id === bossId);
+    if (!bossDef) {
+      rt.send({
+        type: 'error',
+        code: 'ARENA_NOT_FOUND',
+        message: '指定されたアリーナが見つかりません',
+      });
+      return false;
+    }
+    const anchor = getBossSpawnAnchorForConfig(bossDef.id, this.worldConfig) ?? bossDef.spawnAnchor;
+    if (!anchor) {
+      rt.send({
+        type: 'error',
+        code: 'ARENA_NOT_FOUND',
+        message: '指定されたアリーナの座標が見つかりません',
+      });
+      return false;
+    }
+    if (!this.greatBarrierUnlocked && ((bossDef.arc ?? 1) >= 2 || Math.hypot(anchor.x, anchor.y) >= 450)) {
+      rt.send({
+        type: 'error',
+        code: 'BARRIER_LOCKED',
+        message: '大障壁が封印されているため、外周アリーナへは移動できません',
+      });
+      return false;
+    }
+    if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
+      const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
+      rt.send({
+        type: 'error',
+        code: 'WARP_COOLDOWN',
+        message: `ワープはあと ${remainSec} 秒後に使用できます`,
+      });
+      return false;
+    }
+
+    const landing = this.findSafeLandingPosition(anchor.x + 0.5, anchor.y + 8.5);
+    return this.performPlayerWarp(
+      rt,
+      landing.x,
+      landing.y,
+      nowMs,
+      `${rt.record.nickname} が ${bossDef.name} のアリーナへ移動しました`,
+      1.5,
+    );
+  }
+
+  public handleWarpAlly(playerId: string, targetPlayerId: string, nowMs = Date.now()): boolean {
+    const rt = this.players.get(playerId);
+    if (!rt || rt.record.hp <= 0) return false;
+    if (typeof targetPlayerId !== 'string' || targetPlayerId.length === 0 || targetPlayerId === playerId) {
+      return false;
+    }
+    const target = this.players.get(targetPlayerId);
+    if (!target) {
+      rt.send({
+        type: 'error',
+        code: 'ALLY_NOT_FOUND',
+        message: '指定された味方は現在オンラインではありません',
+      });
+      return false;
+    }
+    if (!this.greatBarrierUnlocked && Math.hypot(target.record.x, target.record.y) >= 450) {
+      rt.send({
+        type: 'error',
+        code: 'BARRIER_LOCKED',
+        message: '大障壁が封印されているため、その味方の位置へはワープできません',
+      });
+      return false;
+    }
+    if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
+      const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
+      rt.send({
+        type: 'error',
+        code: 'WARP_COOLDOWN',
+        message: `ワープはあと ${remainSec} 秒後に使用できます`,
+      });
+      return false;
+    }
+
+    const landing = this.findSafeLandingPosition(target.record.x, target.record.y);
+    return this.performPlayerWarp(
+      rt,
+      landing.x,
+      landing.y,
+      nowMs,
+      `${rt.record.nickname} が ${target.record.nickname} の位置へワープしました`,
+      1.5,
+    );
   }
 
   private broadcastToAll(msg: ServerToClientMessage): void {

@@ -27,6 +27,7 @@ export interface WorldMapData {
 interface WorldMapModalProps {
   getWorldMapData: () => WorldMapData | null;
   getWorldMapRevision: () => number;
+  onWarpAlly?: (playerId: string) => void;
   onClose: () => void;
 }
 
@@ -74,6 +75,7 @@ const DISTANCE_RINGS: { radius: number; label: string; color: string; dashed?: b
 export const WorldMapModal: React.FC<WorldMapModalProps> = ({
   getWorldMapData,
   getWorldMapRevision,
+  onWarpAlly,
   onClose,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -88,6 +90,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     chunkCount: number;
     playerX: number;
     playerY: number;
+    allies: AllyMapMarker[];
   }>(() => {
     const initial = getWorldMapData();
     dataRef.current = initial;
@@ -97,6 +100,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
       chunkCount: initial?.exploredChunks.length ?? 0,
       playerX: initial?.playerX ?? 0.5,
       playerY: initial?.playerY ?? 0.5,
+      allies: initial?.allies ? [...initial.allies] : [],
     };
   });
 
@@ -417,19 +421,35 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
           dataRef.current = latest;
           lastPulledRevRef.current = latest.revision;
           syncChunkBitmapCache(latest);
-          setMapMeta((prev) =>
-            prev.seed === latest.seed &&
-            prev.chunkCount === latest.exploredChunks.length &&
-            prev.playerX === latest.playerX &&
-            prev.playerY === latest.playerY
-              ? prev
-              : {
-                  seed: latest.seed,
-                  chunkCount: latest.exploredChunks.length,
-                  playerX: latest.playerX,
-                  playerY: latest.playerY,
-                },
-          );
+          setMapMeta((prev) => {
+            const nextAllies = latest.allies ?? [];
+            const alliesSame =
+              prev.allies.length === nextAllies.length &&
+              prev.allies.every(
+                (a, i) =>
+                  a.playerId === nextAllies[i].playerId &&
+                  Math.round(a.x) === Math.round(nextAllies[i].x) &&
+                  Math.round(a.y) === Math.round(nextAllies[i].y) &&
+                  a.dead === nextAllies[i].dead &&
+                  a.nickname === nextAllies[i].nickname,
+              );
+            if (
+              prev.seed === latest.seed &&
+              prev.chunkCount === latest.exploredChunks.length &&
+              prev.playerX === latest.playerX &&
+              prev.playerY === latest.playerY &&
+              alliesSame
+            ) {
+              return prev;
+            }
+            return {
+              seed: latest.seed,
+              chunkCount: latest.exploredChunks.length,
+              playerX: latest.playerX,
+              playerY: latest.playerY,
+              allies: [...nextAllies],
+            };
+          });
           scheduleDraw();
         }
       }
@@ -651,6 +671,62 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
             className="w-full h-full block cursor-grab active:cursor-grabbing touch-none-strict"
           />
 
+          {/* Top-left Online Allies Quick Warp Card */}
+          {mapMeta.allies.length > 0 && (
+            <div
+              data-testid="worldmap-allies-panel"
+              className="abyss-panel absolute top-3 left-3 max-w-[220px] rounded p-2 space-y-1.5"
+            >
+              <div className="text-[10px] font-semibold text-[#7dd3fc] px-0.5">
+                オンライン味方 ({mapMeta.allies.length})
+              </div>
+              <div className="space-y-1 max-h-40 overflow-y-auto">
+                {mapMeta.allies.map((ally) => {
+                  const dist = Math.round(
+                    Math.hypot(ally.x - mapMeta.playerX, ally.y - mapMeta.playerY),
+                  );
+                  return (
+                    <div
+                      key={ally.playerId}
+                      className="flex items-center justify-between gap-1.5 bg-[#0e1520]/90 border border-[#38bdf8]/25 rounded px-1.5 py-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => applyCamera(ally.x, ally.y)}
+                        title="マップを味方の位置へ移動"
+                        className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer hover:opacity-85"
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: ally.dead ? '#ef4444' : ally.color || '#38bdf8' }}
+                        />
+                        <span className="truncate text-[11px] font-semibold text-[#e7e2d5]">
+                          {ally.nickname}
+                        </span>
+                        <span className="font-mono-num text-[10px] text-[#94a3b8] shrink-0">
+                          {dist}m
+                        </span>
+                      </button>
+                      {onWarpAlly && (
+                        <button
+                          type="button"
+                          data-testid={`map-warp-ally-${ally.playerId}`}
+                          onClick={() => {
+                            onWarpAlly(ally.playerId);
+                            onClose();
+                          }}
+                          className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#143047] hover:bg-[#1c4464] border border-[#38bdf8]/45 text-[#bae6fd] shrink-0 cursor-pointer"
+                        >
+                          ワープ
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Top-right Zoom & Recenter Controls */}
           <div className="absolute top-3 right-3 flex flex-col gap-1.5">
             <div className="flex items-center gap-1">
@@ -719,6 +795,11 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-[#38bdf8] inline-block" /> コア (0,0)
             </span>
+            {mapMeta.allies.length > 0 && (
+              <span className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#67e8f9] inline-block" /> 味方
+              </span>
+            )}
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-[#f43f5e] inline-block" /> ボス拠点
             </span>

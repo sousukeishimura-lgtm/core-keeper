@@ -292,6 +292,7 @@ export default function App() {
           onTogglePause={() => engineRef.current?.togglePause()}
           onQuickSave={() => void engineRef.current?.saveAll(true)}
           onWarpHome={() => engineRef.current?.warpToHome()}
+          onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
           onMinimapCanvasRef={handleMinimapRef}
         />
       )}
@@ -358,7 +359,7 @@ export default function App() {
           onClose={() => engineRef.current?.setActiveModal('none')}
           onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
           onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
-          onTeleportBoss={(tx, ty) => engineRef.current?.teleportTo(tx, ty)}
+          onTeleportBoss={(bossId, tx, ty) => engineRef.current?.warpToArena(bossId, tx, ty)}
         />
       )}
 
@@ -409,6 +410,7 @@ export default function App() {
         <WorldMapModal
           getWorldMapData={handleGetWorldMapData}
           getWorldMapRevision={handleGetWorldMapRevision}
+          onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
           onClose={() => engineRef.current?.setActiveModal('none')}
         />
       )}
