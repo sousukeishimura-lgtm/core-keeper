@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { getItemDef } from '../data/registry';
+import { DASH_CONFIG, getItemDef } from '../data/registry';
 import { DIR_LABELS } from '../simulation/AutomationSystem';
 import {
   computeVirtualStickVector,
@@ -14,6 +14,7 @@ interface MobileTouchControlsProps {
   onPrimaryChange: (down: boolean, aimX?: number, aimY?: number) => void;
   onSecondaryChange: (down: boolean, aimX?: number, aimY?: number) => void;
   onBlockChange: (down: boolean) => void;
+  onDash: () => void;
   onCycleHotbar: (delta: 1 | -1) => void;
   onCycleLoadout: () => void;
   onRotatePlacement: () => void;
@@ -36,6 +37,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   onPrimaryChange,
   onSecondaryChange,
   onBlockChange,
+  onDash,
   onCycleHotbar,
   onCycleLoadout,
   onRotatePlacement,
@@ -311,6 +313,11 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             : 'border-[#8c7e66]/65 text-[#ded6c5] bg-[#151821]/85';
 
   const hasShield = hud.blockReductionPct > 0;
+  const dashCooldownRatio = Math.max(0, Math.min(1, hud.dashCooldownRatio ?? 0));
+  const dashOnCooldown = dashCooldownRatio > 0.001;
+  const dashRemainingSec = dashCooldownRatio * DASH_CONFIG.cooldownSec;
+  const dashRingCircumference = 2 * Math.PI * 22;
+  const dashRingOffset = dashRingCircumference * dashCooldownRatio;
   const activeItemLabel = selectedSlot?.cookedData
     ? selectedSlot.cookedData.dishName
     : selectedItem
@@ -396,7 +403,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
       {/* Right-Thumb Quick Item Switcher (Switch items seamlessly while running without leaving the right thumb zone) */}
       <div
         data-testid="mobile-quick-switch"
-        className="pointer-events-auto touch-none-strict absolute bottom-[248px] [@media(max-height:520px)]:bottom-[184px] right-2 sm:right-4 abyss-panel rounded-full p-0.5 flex items-center gap-0.5 shadow-xl"
+        className="pointer-events-auto touch-none-strict absolute bottom-[256px] [@media(max-height:520px)]:bottom-[188px] right-2 sm:right-4 abyss-panel rounded-full p-0.5 flex items-center gap-0.5 shadow-xl"
         style={{
           marginBottom: 'env(safe-area-inset-bottom)',
           marginRight: 'env(safe-area-inset-right)',
@@ -461,10 +468,10 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
         </button>
       </div>
 
-      {/* Right Ergonomic Action Arc (Primary Aim-Stick + Hold-to-Place Secondary + Shield + Loadout) */}
+      {/* Right Ergonomic Action Arc (Primary Aim-Stick + Hold-to-Place Secondary + Dodge Dash + Shield + Loadout) */}
       <div
         data-testid="mobile-action-pad"
-        className="pointer-events-none absolute bottom-[72px] [@media(max-height:520px)]:bottom-2 right-2 sm:right-4 w-[178px] h-[172px]"
+        className="pointer-events-none absolute bottom-[72px] [@media(max-height:520px)]:bottom-2 right-2 sm:right-4 w-[196px] h-[178px]"
         style={{
           marginBottom: 'env(safe-area-inset-bottom)',
           marginRight: 'env(safe-area-inset-right)',
@@ -507,8 +514,62 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </button>
         )}
 
-        {/* Upper-Left of Primary: Context-Aware Secondary Action (Hold Continuous Place + Drag-Aim / Interact / Eat) */}
-        <div className="pointer-events-none absolute top-4 left-9 w-[64px] h-[64px] flex items-center justify-center">
+        {/* Middle-Left of Arc: Dodge Dash ("回避") with Cooldown Progress Ring */}
+        <button
+          type="button"
+          tabIndex={-1}
+          data-testid="mobile-dash-btn"
+          aria-label="回避ダッシュ"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onDash();
+          }}
+          className={`pointer-events-auto touch-none-strict absolute top-[44px] left-0 w-[52px] h-[52px] rounded-full border-2 shadow-lg flex flex-col items-center justify-center transition-transform cursor-pointer ${
+            dashOnCooldown
+              ? 'bg-[#0e1520]/82 border-[#38bdf8]/35 text-[#94a3b8]'
+              : 'bg-[#0e2233]/92 border-[#38bdf8]/85 text-[#bae6fd] active:scale-90'
+          }`}
+        >
+          <svg
+            viewBox="0 0 52 52"
+            className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none"
+          >
+            <circle
+              cx="26"
+              cy="26"
+              r="22"
+              fill="none"
+              stroke="rgba(56, 189, 248, 0.16)"
+              strokeWidth="3"
+            />
+            <circle
+              cx="26"
+              cy="26"
+              r="22"
+              fill="none"
+              stroke={dashOnCooldown ? '#38bdf8' : '#7dd3fc'}
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeDasharray={dashRingCircumference}
+              strokeDashoffset={dashRingOffset}
+            />
+          </svg>
+          {dashOnCooldown ? (
+            <span className="font-mono-num text-[11px] font-bold text-[#bae6fd] leading-none">
+              {dashRemainingSec.toFixed(1)}s
+            </span>
+          ) : (
+            <>
+              <svg viewBox="0 0 24 24" className="w-4 h-4 fill-none stroke-current" strokeWidth="2.2">
+                <path d="M5 12h11M12 6l6 6-6 6" />
+              </svg>
+              <span className="text-[10px] font-bold leading-none">回避</span>
+            </>
+          )}
+        </button>
+
+        {/* Upper-Center of Arc: Context-Aware Secondary Action (Hold Continuous Place + Drag-Aim / Interact / Eat) */}
+        <div className="pointer-events-none absolute top-2 left-[72px] w-[64px] h-[64px] flex items-center justify-center">
           {secondaryPressed && isPlaceable && (
             <div
               className={`absolute inset-[-10px] rounded-full border-2 pointer-events-none ${
@@ -566,7 +627,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           </button>
         </div>
 
-        {/* Left of Primary: 360-Degree Shield Guard (Hold) */}
+        {/* Bottom-Left of Primary: 360-Degree Shield Guard (Hold) */}
         <button
           type="button"
           tabIndex={-1}
@@ -575,7 +636,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
           onPointerDown={handleBlockDown}
           onPointerUp={handleBlockUp}
           onPointerCancel={handleBlockUp}
-          className={`pointer-events-auto touch-none-strict absolute bottom-3 left-0 w-[56px] h-[56px] rounded-full border-2 shadow-lg flex flex-col items-center justify-center gap-0.5 transition-transform cursor-pointer ${
+          className={`pointer-events-auto touch-none-strict absolute bottom-2 left-[14px] w-[56px] h-[56px] rounded-full border-2 shadow-lg flex flex-col items-center justify-center gap-0.5 transition-transform cursor-pointer ${
             blockPressed || hud.blocking
               ? 'bg-[#0f344d] border-[#7dd3fc] text-[#e0f2fe] scale-95'
               : hasShield

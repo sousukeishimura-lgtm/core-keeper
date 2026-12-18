@@ -9,7 +9,7 @@ import {
 } from '../engine/PersistenceCoordinator';
 import { WorldMapManager } from '../engine/WorldMapManager';
 import { parseImportedSaveFile } from '../storage/ExportImport';
-import { computeSwCacheVersion, injectSwPrecache } from '../../build/swPrecache';
+import { computeSwCacheVersion, injectSwPrecache } from '../../scripts/swPrecache';
 import { DEFAULT_WORLD_CONFIG } from './WorldGenerator';
 import {
   CHUNK_SIZE,

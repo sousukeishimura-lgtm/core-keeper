@@ -1,0 +1,68 @@
+export const SERVER_CHUNK_SIZE = 16;
+export const SERVER_CHUNK_TILE_COUNT = SERVER_CHUNK_SIZE * SERVER_CHUNK_SIZE;
+export const SERVER_CHUNK_BYTE_LENGTH = SERVER_CHUNK_TILE_COUNT * 4;
+
+export const SERVER_TICK_HZ = 20;
+export const SERVER_TICK_MS = Math.round(1000 / SERVER_TICK_HZ); // 50ms
+export const SERVER_TICK_DT = 1 / SERVER_TICK_HZ; // 0.05s
+
+export const AOI_RADIUS_CHUNKS = 2; // 5x5 chunks = 80x80 tiles
+
+export const MAX_WS_PAYLOAD_BYTES = 256 * 1024; // 256KB for initial chunk streaming
+export const RATE_LIMIT_MAX_PER_SEC = 60;
+export const MAX_MOVE_INPUTS_PER_TICK = 3;
+
+export const AUTOSAVE_INTERVAL_MS = 30_000;
+export const CHUNK_UNLOAD_GRACE_MS = 60_000;
+export const EMPTY_WORLD_UNLOAD_GRACE_MS = 60_000;
+export const WS_HEARTBEAT_INTERVAL_MS = 15_000;
+
+export const ONLINE_PLAYER_SPEED = 5.4;
+export const ONLINE_PLAYER_RADIUS = 0.28;
+export const ONLINE_DASH_SPEED_MULTIPLIER = 3.4;
+export const ONLINE_DASH_DURATION_SEC = 0.16;
+export const ONLINE_DASH_COOLDOWN_SEC = 1.6;
+export const ONLINE_MAX_INTERACT_REACH = 3.6;
+
+export const DEFAULT_ONLINE_SEED = 20260417;
+export const DEFAULT_SPAWN_X = 0.5;
+export const DEFAULT_SPAWN_Y = 3.2;
+
+export const MAX_NICKNAME_LENGTH = 20;
+export const SCHEMA_VERSION = 1;
+
+export const REMOTE_AVATAR_PALETTE = [
+  '#38bdf8',
+  '#f59e0b',
+  '#34d399',
+  '#f472b6',
+  '#a78bfa',
+  '#fb7185',
+  '#2dd4bf',
+  '#facc15',
+] as const;
+
+export function serverChunkCoord(tileCoord: number): number {
+  return Math.floor(tileCoord / SERVER_CHUNK_SIZE);
+}
+
+export function serverLocalCoord(tileCoord: number): number {
+  const m = tileCoord % SERVER_CHUNK_SIZE;
+  return m < 0 ? m + SERVER_CHUNK_SIZE : m;
+}
+
+export function serverLocalIndex(lx: number, ly: number): number {
+  return ly * SERVER_CHUNK_SIZE + lx;
+}
+
+export function serverChunkKey(cx: number, cy: number): string {
+  return `${cx},${cy}`;
+}
+
+export function parseServerChunkKey(key: string): { cx: number; cy: number } {
+  const idx = key.indexOf(',');
+  return {
+    cx: Number(key.slice(0, idx)),
+    cy: Number(key.slice(idx + 1)),
+  };
+}

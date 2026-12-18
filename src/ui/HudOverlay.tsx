@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { getItemDef } from '../data/registry';
+import { DASH_CONFIG, getItemDef } from '../data/registry';
 import { DIR_LABELS } from '../simulation/AutomationSystem';
 import { evaluateBeginnerGuide } from '../simulation/BeginnerGuide';
 import { computeHotbarIndexFromClientX } from '../simulation/TouchControlMath';
@@ -188,6 +188,36 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
             </span>
           </div>
 
+          {hud.playMode === 'online' && (
+            <div
+              data-testid="hud-online-status"
+              data-status={hud.onlineStatus ?? 'disconnected'}
+              data-count={hud.onlinePlayerCount ?? 0}
+              className="pt-1 border-t border-[#38bdf8]/25 flex items-center justify-between gap-2 text-[10px] sm:text-[11px]"
+            >
+              <span
+                className={`truncate font-medium ${
+                  hud.onlineStatus === 'connected'
+                    ? 'text-[#7dd3fc]'
+                    : hud.onlineStatus === 'disconnected'
+                      ? 'text-[#fca5a5]'
+                      : 'text-[#fbbf24]'
+                }`}
+              >
+                {hud.onlineStatus === 'connected'
+                  ? `${isTouchActive ? '共有' : '共有ワールド'} · ${hud.onlineNickname || '探索者'}`
+                  : hud.onlineStatus === 'reconnecting'
+                    ? '再接続中...'
+                    : hud.onlineStatus === 'disconnected'
+                      ? '切断'
+                      : '接続中...'}
+              </span>
+              <span className="font-mono-num text-[#bae6fd] shrink-0">
+                {hud.onlineStatus === 'connected' ? `${hud.onlinePlayerCount ?? 1}人参加中` : '--'}
+              </span>
+            </div>
+          )}
+
           {/* Detailed stats (hidden on short landscape mobile screens to keep playfield open) */}
           <div
             className={`flex items-center justify-between text-[11px] text-[#a9a08d] ${
@@ -223,6 +253,35 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               className="text-[10px] sm:text-[11px] font-semibold text-[#7dd3fc] border-t border-[#38bdf8]/25 pt-1"
             >
               360° 盾ガード展開中 ({hud.blockReductionPct}%軽減)
+            </div>
+          )}
+
+          {/* Desktop Dodge Dash Readiness / Cooldown Bar */}
+          {!isTouchActive && (
+            <div
+              data-testid="hud-dash-indicator"
+              className="border-t border-[#c89a4b]/20 pt-1 space-y-0.5"
+            >
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#bae6fd] font-medium">回避ダッシュ [Shift]</span>
+                <span
+                  className={`font-mono-num text-[10px] ${
+                    (hud.dashCooldownRatio ?? 0) > 0 ? 'text-[#94a3b8]' : 'text-[#38bdf8] font-semibold'
+                  }`}
+                >
+                  {(hud.dashCooldownRatio ?? 0) > 0
+                    ? `${((hud.dashCooldownRatio ?? 0) * DASH_CONFIG.cooldownSec).toFixed(1)}s`
+                    : 'READY'}
+                </span>
+              </div>
+              <div className="h-1 bg-[#0c0e13] border border-[#38bdf8]/30 rounded-xs overflow-hidden">
+                <div
+                  className={`h-full transition-transform duration-75 origin-left ${
+                    (hud.dashCooldownRatio ?? 0) > 0 ? 'bg-[#38bdf8]/65' : 'bg-[#38bdf8]'
+                  }`}
+                  style={{ transform: `scaleX(${1 - Math.max(0, Math.min(1, hud.dashCooldownRatio ?? 0))})` }}
+                />
+              </div>
             </div>
           )}
 
@@ -762,9 +821,9 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
         )}
       </div>
 
-      {/* Mobile Toast: Positioned below top HUD so twin-stick controls never clip it */}
+      {/* Mobile Toast: Positioned cleanly below top HUD so neither top panel nor twin-stick controls clip it */}
       {isTouchActive && hud.toastMessage && (
-        <div className="fixed top-[128px] left-1/2 -translate-x-1/2 z-20 pointer-events-none px-3 w-full max-w-[360px] flex justify-center">
+        <div className="fixed top-[152px] left-1/2 -translate-x-1/2 z-20 pointer-events-none px-3 w-full max-w-[360px] flex justify-center">
           <div className="abyss-panel px-3 py-1.5 rounded text-[11px] font-medium text-[#f7e7c4] text-center leading-snug whitespace-normal">
             {hud.toastMessage}
           </div>

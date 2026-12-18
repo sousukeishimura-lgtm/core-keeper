@@ -13,6 +13,7 @@ export interface InputCallbacks {
   onToggleGuide: () => void;
   onRotatePlacement: () => void;
   onCycleLoadout: () => void;
+  onDash: () => void;
   onToggleDebug: () => void;
   onToggleMute: () => void;
   onQuickSave: () => void;
@@ -314,6 +315,14 @@ export class InputManager {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
         this.cb.onCycleLoadout();
+        return;
+      }
+    }
+
+    if ((code === 'ShiftLeft' || code === 'ShiftRight') && !e.repeat) {
+      if (document.body.dataset.state === 'playing') {
+        e.preventDefault();
+        this.cb.onDash();
         return;
       }
     }

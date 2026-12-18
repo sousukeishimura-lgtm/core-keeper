@@ -37,6 +37,7 @@ import {
   ProjectileInstance,
   SkillId,
 } from '../types/entity';
+import { FloatingTextKind } from '../renderer/FloatingTextOverlay';
 import { ItemDef } from '../types/item';
 import { ActiveWallDamage, WallId, WorldConfig, getWallId } from '../types/world';
 
@@ -73,6 +74,13 @@ export interface CombatRendererBridge {
   ) => void;
   addCameraTrauma: (amount: number) => void;
   spawnSlashArc: (x: number, z: number, yaw: number, hexColor: string) => void;
+  spawnFloatingText?: (
+    x: number,
+    y: number,
+    z: number,
+    text: string,
+    kind: FloatingTextKind,
+  ) => void;
 }
 
 export interface CombatHostBridge {
@@ -833,6 +841,13 @@ export class CombatController {
       this.host.grantSkillXp('vitality', 2);
       this.host.audio.playShieldBlock();
       this.host.renderer.spawnParticles(player.x, 0.65, player.y, '#7dd3fc', 10, 2.8);
+      this.host.renderer.spawnFloatingText?.(
+        player.x,
+        1.35,
+        player.y,
+        `GUARD -${res.finalDamage}`,
+        'guard',
+      );
       this.host.showToast(`360° ガード成功! (被ダメ ${res.finalDamage})`);
     } else {
       const loadout = getActiveLoadout(player);
@@ -842,6 +857,13 @@ export class CombatController {
       this.host.grantSkillXp('vitality', 1);
       this.host.audio.playPlayerHurt();
       this.host.renderer.spawnParticles(player.x, 0.55, player.y, '#ef4444', 10, 2.6);
+      this.host.renderer.spawnFloatingText?.(
+        player.x,
+        1.35,
+        player.y,
+        `-${res.finalDamage}`,
+        'player_hurt',
+      );
       this.host.renderer.addCameraTrauma(0.32);
     }
 
@@ -877,6 +899,13 @@ export class CombatController {
       isCrit ? '#fef08a' : '#f87171',
       isCrit ? 14 : 8,
       3.2,
+    );
+    this.host.renderer.spawnFloatingText?.(
+      e.x,
+      e.isBoss ? 1.75 : 1.25,
+      e.y,
+      isCrit ? `${mitigation.finalDamage}!` : `${mitigation.finalDamage}`,
+      isCrit ? 'crit' : 'normal',
     );
     this.host.renderer.addCameraTrauma(isCrit ? 0.25 : 0.12);
 

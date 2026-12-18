@@ -103,6 +103,7 @@ const INITIAL_HUD: HudSnapshot = {
   hasExistingSave: false,
   toastMessage: null,
   placementDir: 1,
+  dashCooldownRatio: 0,
   automationSummary: {
     totalDevices: 0,
     generatorCount: 0,
@@ -113,6 +114,11 @@ const INITIAL_HUD: HudSnapshot = {
     arms: [],
     furnaces: [],
   },
+  playMode: 'local',
+  onlineStatus: 'disconnected',
+  onlinePlayerCount: 0,
+  onlineNickname: '',
+  onlineProfile: null,
 };
 
 const INITIAL_DEBUG: DebugMetrics = {
@@ -217,6 +223,10 @@ export default function App() {
     engineRef.current?.setTouchBlock(down);
   }, []);
 
+  const handleTouchDash = useCallback(() => {
+    engineRef.current?.triggerDash();
+  }, []);
+
   const handleCycleHotbar = useCallback((delta: 1 | -1) => {
     engineRef.current?.cycleHotbarOccupied(delta);
   }, []);
@@ -252,7 +262,10 @@ export default function App() {
           seed={hud.seed}
           hasExistingSave={hud.hasExistingSave}
           isTouchActive={showTouchControls}
+          initialOnlineNickname={hud.onlineNickname ?? ''}
+          onlineProfile={hud.onlineProfile ?? null}
           onStart={(seed) => engineRef.current?.startGame(seed)}
+          onStartOnline={(nickname) => engineRef.current?.startOnlineGame(nickname)}
           onNewWorld={(seed) => void engineRef.current?.resetWorldWithSeed(seed, true)}
           onImportSave={(file) => void engineRef.current?.importSaveFile(file)}
         />
@@ -288,6 +301,7 @@ export default function App() {
           onPrimaryChange={handleTouchPrimary}
           onSecondaryChange={handleTouchSecondary}
           onBlockChange={handleTouchBlock}
+          onDash={handleTouchDash}
           onCycleHotbar={handleCycleHotbar}
           onCycleLoadout={handleCycleLoadout}
           onRotatePlacement={handleRotatePlacement}

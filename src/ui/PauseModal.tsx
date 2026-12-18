@@ -97,59 +97,73 @@ export const PauseModal: React.FC<PauseModalProps> = ({
             </span>
           </button>
 
+          {hud.playMode === 'online' ? (
+            <div className="py-2.5 px-3 rounded-md bg-[#111924] border border-[#38bdf8]/35 text-xs text-[#bae6fd] space-y-0.5">
+              <div className="font-semibold">
+                オンライン共有ワールド ({hud.onlinePlayerCount ?? 1}人参加中)
+              </div>
+              <div className="text-[#9fb3c8]">
+                地形と探索者データはサーバーSQLiteへ自動保存されます。
+              </div>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onToggleHardMode}
+                className={`w-full min-h-[40px] py-2 px-3 text-xs font-semibold rounded-md border cursor-pointer transition-colors flex items-center justify-between ${
+                  hud.hardMode
+                    ? 'bg-[#361717] border-[#ef4444]/60 text-[#fecaca]'
+                    : 'bg-[#171c26] border-[#8c7e66]/35 text-[#d6ceb9] hover:bg-[#222938]'
+                }`}
+              >
+                <span>ハードモード (敵HP/攻撃 2x · ボスドロップ 1.5x)</span>
+                <span className="font-mono-num font-bold">{hud.hardMode ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={onSave}
+                  className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
+                >
+                  今すぐ保存
+                </button>
+                <button
+                  type="button"
+                  onClick={onExport}
+                  className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
+                >
+                  バックアップ書出
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="py-2 px-3 text-sm font-medium text-[#d1cbbd] bg-[#151922] hover:bg-[#1e2431] border border-[#8c7e66]/30 rounded-md cursor-pointer transition-colors"
+                >
+                  セーブ復元
+                </button>
+                <button
+                  type="button"
+                  onClick={onResetWorld}
+                  className="py-2 px-3 text-sm font-medium text-[#f0b4a8] bg-[#2a1818] hover:bg-[#3a2020] border border-[#a84a3e]/40 rounded-md cursor-pointer transition-colors"
+                >
+                  ワールド初期化
+                </button>
+              </div>
+            </>
+          )}
+
           <button
             type="button"
-            onClick={onToggleHardMode}
-            className={`w-full min-h-[40px] py-2 px-3 text-xs font-semibold rounded-md border cursor-pointer transition-colors flex items-center justify-between ${
-              hud.hardMode
-                ? 'bg-[#361717] border-[#ef4444]/60 text-[#fecaca]'
-                : 'bg-[#171c26] border-[#8c7e66]/35 text-[#d6ceb9] hover:bg-[#222938]'
-            }`}
-          >
-            <span>ハードモード (敵HP/攻撃 2x · ボスドロップ 1.5x)</span>
-            <span className="font-mono-num font-bold">{hud.hardMode ? 'ON' : 'OFF'}</span>
-          </button>
-
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={onSave}
-              className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
-            >
-              今すぐ保存
-            </button>
-            <button
-              type="button"
-              onClick={onExport}
-              className="py-2 px-3 text-sm font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#242c3b] border border-[#8c7e66]/35 rounded-md cursor-pointer transition-colors"
-            >
-              バックアップ書出
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => fileRef.current?.click()}
-              className="py-2 px-3 text-sm font-medium text-[#d1cbbd] bg-[#151922] hover:bg-[#1e2431] border border-[#8c7e66]/30 rounded-md cursor-pointer transition-colors"
-            >
-              セーブ復元
-            </button>
-            <button
-              type="button"
-              onClick={onResetWorld}
-              className="py-2 px-3 text-sm font-medium text-[#f0b4a8] bg-[#2a1818] hover:bg-[#3a2020] border border-[#a84a3e]/40 rounded-md cursor-pointer transition-colors"
-            >
-              ワールド初期化
-            </button>
-          </div>
-
-          <button
-            type="button"
+            data-testid="pause-return-title-btn"
             onClick={onReturnTitle}
             className="w-full py-2 px-4 text-xs font-medium text-[#b5ac9a] hover:text-[#f5ecd7] transition-colors cursor-pointer"
           >
-            タイトル画面へ戻る
+            {hud.playMode === 'online' ? 'タイトル画面へ戻る (切断)' : 'タイトル画面へ戻る'}
           </button>
 
           <input

@@ -16,8 +16,29 @@ import {
 import { AutomationRenderer } from './AutomationRenderer';
 import { CattleRenderer } from './CattleRenderer';
 import { ChunkMeshManager } from './ChunkMeshManager';
+import { FloatingTextKind, FloatingTextOverlay } from './FloatingTextOverlay';
 import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle, createProceduralAtlas } from './ProceduralAtlas';
+import type { RemotePlayerSnapshot } from '../../shared/protocol';
+
+interface RemotePlayerVisual {
+  root: THREE.Group;
+  body: THREE.Group;
+  rightArm: THREE.Group;
+  leftLeg: THREE.Mesh;
+  rightLeg: THREE.Mesh;
+  nameSprite: THREE.Sprite;
+  nameTexture: THREE.CanvasTexture;
+  nameMat: THREE.SpriteMaterial;
+  cloakMat: THREE.MeshStandardMaterial;
+  tunicMat: THREE.MeshStandardMaterial;
+  nickname: string;
+  color: string;
+  x: number;
+  y: number;
+  yaw: number;
+  swingPhase: number;
+}
 
 interface EnemyVisual {
   root: THREE.Group;
@@ -93,6 +114,7 @@ export class SceneRenderer {
   public readonly chunkMeshes: ChunkMeshManager;
   public readonly automationRenderer: AutomationRenderer;
   public readonly cattleRenderer: CattleRenderer;
+  public readonly floatingText: FloatingTextOverlay;
 
   private container: HTMLElement;
   private resizeObserver: ResizeObserver;
@@ -138,6 +160,7 @@ export class SceneRenderer {
 
   // Phase 2 Enemies, Projectiles & Slash Bursts
   private enemyVisuals = new Map<number, EnemyVisual>();
+  private remotePlayerVisuals = new Map<string, RemotePlayerVisual>();
   private projectileMeshes = new Map<number, THREE.Mesh>();
   private projectileGeo: THREE.SphereGeometry;
   private slashGeo: THREE.RingGeometry;
@@ -186,6 +209,7 @@ export class SceneRenderer {
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
     this.container.appendChild(this.renderer.domElement);
+    this.floatingText = new FloatingTextOverlay(this.container);
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x090b10);
@@ -581,6 +605,7 @@ export class SceneRenderer {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    this.floatingText.resize(width, height, this.renderer.getPixelRatio());
   }
 
   public screenToWorldTile(clientX: number, clientY: number): { wx: number; wz: number; tx: number; ty: number } {
@@ -599,6 +624,16 @@ export class SceneRenderer {
 
   public addCameraTrauma(amount: number): void {
     this.trauma = Math.min(1, this.trauma + amount);
+  }
+
+  public spawnFloatingText(
+    wx: number,
+    wy: number,
+    wz: number,
+    text: string,
+    kind: FloatingTextKind,
+  ): void {
+    this.floatingText.spawn(wx, wy, wz, text, kind);
   }
 
   public spawnParticles(
@@ -1233,8 +1268,9 @@ export class SceneRenderer {
     this.chunkMeshes.animateProps(elapsedSec);
     this.updateParticles(dt);
 
-    // 6. Render frame
+    // 6. Render frame & 2D projected floating combat/heal text overlay
     this.renderer.render(this.scene, this.camera);
+    this.floatingText.updateAndRender(dt, this.camera);
   }
 
   private updateParticles(dt: number): void {
@@ -1293,6 +1329,249 @@ export class SceneRenderer {
     return this.renderer.info.render.calls;
   }
 
+  private createNicknameSprite(nickname: string, accentHex: string): {
+    sprite: THREE.Sprite;
+    texture: THREE.CanvasTexture;
+    mat: THREE.SpriteMaterial;
+  } {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const label = nickname.slice(0, 20) || 'Explorer';
+      ctx.font = '700 24px "Noto Sans JP", sans-serif';
+      const measured = Math.min(232, Math.ceil(ctx.measureText(label).width) + 28);
+      const bx = Math.floor((canvas.width - measured) / 2);
+      const by = 14;
+      const bh = 36;
+
+      ctx.fillStyle = 'rgba(11, 14, 21, 0.82)';
+      ctx.fillRect(bx, by, measured, bh);
+      ctx.strokeStyle = accentHex;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx + 1, by + 1, measured - 2, bh - 2);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#f8f3e6';
+      ctx.fillText(label, canvas.width / 2, by + bh / 2 + 1, measured - 16);
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    const mat = new THREE.SpriteMaterial({
+      map: texture,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(2.1, 0.525, 1);
+    sprite.position.set(0, 1.38, 0);
+    sprite.renderOrder = 20;
+    return { sprite, texture, mat };
+  }
+
+  private buildRemoteExplorerVisual(remote: RemotePlayerSnapshot): RemotePlayerVisual {
+    const root = new THREE.Group();
+    const shadow = new THREE.Mesh(this.unitCircleGeo, this.enemyShadowMat);
+    shadow.scale.set(0.38, 0.38, 1);
+    shadow.rotation.x = -Math.PI / 2;
+    shadow.position.y = 0.018;
+    root.add(shadow);
+
+    const body = new THREE.Group();
+    root.add(body);
+
+    const accent = new THREE.Color(remote.color || '#38bdf8');
+    const tunicColor = accent.clone().multiplyScalar(0.55);
+    const bootMat = new THREE.MeshStandardMaterial({ color: 0x3b2618, roughness: 0.85 });
+    const tunicMat = new THREE.MeshStandardMaterial({ color: tunicColor, roughness: 0.7 });
+    const cloakMat = new THREE.MeshStandardMaterial({ color: accent, roughness: 0.65 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.65 });
+    const helmetMat = new THREE.MeshStandardMaterial({
+      color: 0xc29346,
+      roughness: 0.3,
+      metalness: 0.72,
+    });
+    const pickMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.3,
+      metalness: 0.78,
+    });
+    const handleMat = new THREE.MeshStandardMaterial({ color: 0x7c4f2b, roughness: 0.85 });
+
+    const leftLeg = new THREE.Mesh(this.unitBoxGeo, bootMat);
+    leftLeg.scale.set(0.14, 0.26, 0.16);
+    leftLeg.position.set(-0.1, 0.13, 0);
+    body.add(leftLeg);
+
+    const rightLeg = new THREE.Mesh(this.unitBoxGeo, bootMat);
+    rightLeg.scale.set(0.14, 0.26, 0.16);
+    rightLeg.position.set(0.1, 0.13, 0);
+    body.add(rightLeg);
+
+    const torso = new THREE.Mesh(this.unitBoxGeo, tunicMat);
+    torso.scale.set(0.36, 0.36, 0.24);
+    torso.position.y = 0.44;
+    body.add(torso);
+
+    const cloak = new THREE.Mesh(this.unitBoxGeo, cloakMat);
+    cloak.scale.set(0.44, 0.16, 0.3);
+    cloak.position.set(0, 0.57, -0.02);
+    body.add(cloak);
+
+    const head = new THREE.Mesh(this.unitBoxGeo, skinMat);
+    head.scale.set(0.28, 0.26, 0.26);
+    head.position.y = 0.74;
+    body.add(head);
+
+    const helmet = new THREE.Mesh(this.unitCylGeo, helmetMat);
+    helmet.scale.set(0.2, 0.15, 0.2);
+    helmet.position.y = 0.88;
+    body.add(helmet);
+
+    const rightArm = new THREE.Group();
+    rightArm.position.set(0.24, 0.52, 0.04);
+    body.add(rightArm);
+
+    const sleeve = new THREE.Mesh(this.unitBoxGeo, tunicMat);
+    sleeve.scale.set(0.12, 0.24, 0.12);
+    sleeve.position.y = -0.08;
+    rightArm.add(sleeve);
+
+    const handle = new THREE.Mesh(this.unitBoxGeo, handleMat);
+    handle.scale.set(0.055, 0.055, 0.52);
+    handle.position.set(0, -0.12, 0.24);
+    rightArm.add(handle);
+
+    const pickHead = new THREE.Mesh(this.unitBoxGeo, pickMat);
+    pickHead.scale.set(0.4, 0.06, 0.09);
+    pickHead.position.set(0, -0.12, 0.46);
+    rightArm.add(pickHead);
+
+    const { sprite: nameSprite, texture: nameTexture, mat: nameMat } = this.createNicknameSprite(
+      remote.nickname,
+      remote.color || '#38bdf8',
+    );
+    root.add(nameSprite);
+
+    const yaw = Math.atan2(remote.facingX || 0, remote.facingY || 1);
+    root.position.set(remote.x, 0, remote.y);
+    body.rotation.y = yaw;
+    this.scene.add(root);
+
+    return {
+      root,
+      body,
+      rightArm,
+      leftLeg,
+      rightLeg,
+      nameSprite,
+      nameTexture,
+      nameMat,
+      cloakMat,
+      tunicMat,
+      nickname: remote.nickname,
+      color: remote.color,
+      x: remote.x,
+      y: remote.y,
+      yaw,
+      swingPhase: 0,
+    };
+  }
+
+  private disposeRemoteVisual(vis: RemotePlayerVisual): void {
+    this.scene.remove(vis.root);
+    vis.nameTexture.dispose();
+    vis.nameMat.dispose();
+    this.disposeObjectTree(vis.root, this.sharedEnemySkip);
+  }
+
+  public clearRemotePlayers(): void {
+    for (const vis of this.remotePlayerVisuals.values()) {
+      this.disposeRemoteVisual(vis);
+    }
+    this.remotePlayerVisuals.clear();
+  }
+
+  public updateRemotePlayers(
+    remotes: RemotePlayerSnapshot[],
+    elapsedSec: number,
+    dt: number,
+  ): void {
+    const activeIds = new Set<string>();
+    const posBlend = 1 - Math.exp(-14 * dt);
+
+    for (const remote of remotes) {
+      activeIds.add(remote.playerId);
+      let vis = this.remotePlayerVisuals.get(remote.playerId);
+      if (!vis) {
+        vis = this.buildRemoteExplorerVisual(remote);
+        this.remotePlayerVisuals.set(remote.playerId, vis);
+      } else if (vis.nickname !== remote.nickname || vis.color !== remote.color) {
+        vis.root.remove(vis.nameSprite);
+        vis.nameTexture.dispose();
+        vis.nameMat.dispose();
+        const rebuilt = this.createNicknameSprite(remote.nickname, remote.color || '#38bdf8');
+        vis.nameSprite = rebuilt.sprite;
+        vis.nameTexture = rebuilt.texture;
+        vis.nameMat = rebuilt.mat;
+        vis.root.add(vis.nameSprite);
+        const accent = new THREE.Color(remote.color || '#38bdf8');
+        vis.cloakMat.color.copy(accent);
+        vis.tunicMat.color.copy(accent).multiplyScalar(0.55);
+        vis.nickname = remote.nickname;
+        vis.color = remote.color;
+      }
+
+      const prevX = vis.x;
+      const prevY = vis.y;
+      const jumpDist = Math.hypot(remote.x - vis.x, remote.y - vis.y);
+      if (jumpDist > 4) {
+        vis.x = remote.x;
+        vis.y = remote.y;
+      } else {
+        vis.x += (remote.x - vis.x) * posBlend;
+        vis.y += (remote.y - vis.y) * posBlend;
+      }
+      vis.root.position.set(vis.x, 0, vis.y);
+
+      const targetYaw = Math.atan2(remote.facingX || 0, remote.facingY || 1);
+      let diff = targetYaw - vis.yaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      vis.yaw += diff * Math.min(1, dt * 14);
+      vis.body.rotation.y = vis.yaw;
+
+      const moveSpeed = Math.hypot(vis.x - prevX, vis.y - prevY) / Math.max(0.001, dt);
+      const stride = Math.min(1, moveSpeed / 4.2);
+      const walkWave = Math.sin(elapsedSec * 12) * stride;
+      vis.leftLeg.rotation.x = walkWave * 0.55;
+      vis.rightLeg.rotation.x = -walkWave * 0.55;
+      vis.body.position.y = Math.abs(walkWave) * 0.04 + (remote.dashing ? 0.08 : 0);
+
+      if (remote.swinging) {
+        vis.swingPhase = Math.min(1, vis.swingPhase + dt * 6.5);
+        vis.rightArm.rotation.x = -1.25 + Math.sin(vis.swingPhase * Math.PI) * 1.95;
+      } else {
+        vis.swingPhase = 0;
+        vis.rightArm.rotation.x = -0.15 - walkWave * 0.22;
+      }
+    }
+
+    for (const [id, vis] of this.remotePlayerVisuals.entries()) {
+      if (!activeIds.has(id)) {
+        this.disposeRemoteVisual(vis);
+        this.remotePlayerVisuals.delete(id);
+      }
+    }
+  }
+
   private disposeObjectTree(
     root: THREE.Object3D,
     skip?: Set<THREE.BufferGeometry | THREE.Material>,
@@ -1327,6 +1606,7 @@ export class SceneRenderer {
     this.chunkMeshes.dispose();
     this.automationRenderer.dispose();
     this.cattleRenderer.dispose();
+    this.floatingText.dispose();
     this.lighting.dispose();
     this.atlas.dispose();
 
@@ -1347,6 +1627,7 @@ export class SceneRenderer {
     this.projectileGeo.dispose();
     this.slashGeo.dispose();
 
+    this.clearRemotePlayers();
     for (const vis of this.enemyVisuals.values()) {
       this.scene.remove(vis.root);
       this.scene.remove(vis.telegraphGroup);

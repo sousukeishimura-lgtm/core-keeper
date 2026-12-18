@@ -48,6 +48,7 @@ export class PersistenceCoordinator {
   private readonly saveManager: SaveManagerLike;
   private readonly inFlightChunkFallbacks = new Map<string, Promise<Uint32Array | null>>();
   private readonly inFlightPersistedLoads = new Map<string, Promise<Uint32Array | null>>();
+  private readonly inFlightOpfsSaves = new Map<string, Uint32Array>();
 
   constructor(saveManager: SaveManagerLike = new SaveManager()) {
     this.saveManager = saveManager;
@@ -78,6 +79,7 @@ export class PersistenceCoordinator {
   }
 
   public clearWorld(worldId: string): Promise<void> {
+    this.inFlightOpfsSaves.clear();
     return this.saveManager.clearWorld(worldId);
   }
 
@@ -156,6 +158,46 @@ export class PersistenceCoordinator {
     return this.inFlightChunkFallbacks.size;
   }
 
+  public getInFlightOpfsSaveCount(): number {
+    return this.inFlightOpfsSaves.size;
+  }
+
+  /**
+   * Handles worker `CHUNK_SAVED` acknowledgement.
+   * If OPFS write succeeded, drops the rescue buffer.
+   * If OPFS write failed (`persistedToOpfs === false`), rescues the chunk into
+   * IndexedDB even if the chunk was already unloaded from memory.
+   */
+  public async handleOpfsChunkSaved(
+    worldId: string,
+    cx: number,
+    cy: number,
+    persistedToOpfs: boolean,
+    activeChunk?: ChunkData,
+  ): Promise<boolean> {
+    const key = chunkKey(cx, cy);
+    const buffered = this.inFlightOpfsSaves.get(key);
+    this.inFlightOpfsSaves.delete(key);
+
+    if (persistedToOpfs) {
+      return true;
+    }
+
+    const payload =
+      activeChunk && !activeChunk.awaitingPersistedLoad
+        ? activeChunk.cells.slice()
+        : buffered;
+    if (!payload) {
+      return false;
+    }
+
+    const ok = await this.saveManager.saveChunkFallback(worldId, cx, cy, payload);
+    if (ok && activeChunk && !activeChunk.awaitingPersistedLoad) {
+      activeChunk.dirtySave = false;
+    }
+    return ok;
+  }
+
   /**
    * Safely merges asynchronously restored chunk cells into an active in-memory chunk:
    * - If provisional terrain edits were tracked in `pendingEditIndices`, restores all
@@ -201,8 +243,15 @@ export class PersistenceCoordinator {
     chunk: ChunkData,
     bridge: WorkerPersistenceBridge,
   ): Promise<boolean> {
+    // [H-1] Never overwrite persisted buildings with provisionally generated terrain
+    if (chunk.awaitingPersistedLoad) {
+      return Promise.resolve(true);
+    }
+
     if (bridge.isOpfsWorkerReady()) {
+      const rescueCopy = chunk.cells.slice();
       const workerCopy = chunk.cells.slice();
+      this.inFlightOpfsSaves.set(chunk.key, rescueCopy);
       bridge.postWorker(
         {
           type: 'SAVE_CHUNK',
@@ -228,12 +277,18 @@ export class PersistenceCoordinator {
     chunks: Iterable<ChunkData>,
     bridge: WorkerPersistenceBridge,
   ): Promise<SaveSnapshotResult> {
-    const metaSaved = await this.saveManager.saveWorldMeta(meta);
-    let chunkSaveFailures = 0;
-
+    // [H-2] Dispatch dirty chunk writes BEFORE awaiting saveWorldMeta so pagehide flushes
+    // deliver worker SAVE_CHUNK messages immediately instead of stalling behind IDB meta I/O.
+    const chunkPromises: Promise<boolean>[] = [];
     for (const chunk of chunks) {
-      if (!chunk.dirtySave) continue;
-      const saved = await this.saveSingleChunk(worldId, chunk, bridge);
+      if (!chunk.dirtySave || chunk.awaitingPersistedLoad) continue;
+      chunkPromises.push(this.saveSingleChunk(worldId, chunk, bridge));
+    }
+
+    const metaSaved = await this.saveManager.saveWorldMeta(meta);
+    const chunkResults = await Promise.all(chunkPromises);
+    let chunkSaveFailures = 0;
+    for (const saved of chunkResults) {
       if (!saved) {
         chunkSaveFailures++;
       }

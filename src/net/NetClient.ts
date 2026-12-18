@@ -1,0 +1,287 @@
+import {
+  ClientToServerMessage,
+  OnlineConnectionStatus,
+  ServerToClientMessage,
+  sanitizeNickname,
+} from '../../shared/protocol';
+
+const AUTH_STORAGE_PREFIX = 'abyssal_online_auth_v1';
+
+export interface StoredOnlineIdentity {
+  token: string;
+  nickname: string;
+  playerId: string;
+}
+
+export interface NetClientCallbacks {
+  onStatusChange: (status: OnlineConnectionStatus) => void;
+  onMessage: (msg: ServerToClientMessage) => void;
+  onKicked?: (reason: string) => void;
+}
+
+export function resolveOnlineProfileName(search = typeof window !== 'undefined' ? window.location.search : ''): string | null {
+  try {
+    const params = new URLSearchParams(search);
+    const raw = params.get('profile');
+    if (!raw) return null;
+    const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+    return cleaned.length > 0 ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getAuthStorageKey(profile: string | null): string {
+  return profile ? `${AUTH_STORAGE_PREFIX}:${profile}` : AUTH_STORAGE_PREFIX;
+}
+
+export function loadStoredOnlineIdentity(profile: string | null): StoredOnlineIdentity | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(getAuthStorageKey(profile));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredOnlineIdentity>;
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token.length >= 16 &&
+      typeof parsed.nickname === 'string' &&
+      typeof parsed.playerId === 'string'
+    ) {
+      return {
+        token: parsed.token,
+        nickname: sanitizeNickname(parsed.nickname),
+        playerId: parsed.playerId,
+      };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+export function saveStoredOnlineIdentity(
+  profile: string | null,
+  identity: StoredOnlineIdentity,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(getAuthStorageKey(profile), JSON.stringify(identity));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Browser WebSocket client with localStorage persistent reconnect tokens
+ * (?profile=<name> multi-window switching) and bounded exponential-backoff reconnection.
+ */
+export class NetClient {
+  private readonly callbacks: NetClientCallbacks;
+  private readonly profile: string | null;
+
+  private ws: WebSocket | null = null;
+  private status: OnlineConnectionStatus = 'disconnected';
+  private nickname = '';
+  private token = '';
+  private manualDisconnect = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
+  private lastMessageAtMs = 0;
+
+  constructor(callbacks: NetClientCallbacks) {
+    this.callbacks = callbacks;
+    this.profile = resolveOnlineProfileName();
+    const stored = loadStoredOnlineIdentity(this.profile);
+    if (stored) {
+      this.nickname = stored.nickname;
+      this.token = stored.token;
+    }
+  }
+
+  public getProfile(): string | null {
+    return this.profile;
+  }
+
+  public getStatus(): OnlineConnectionStatus {
+    return this.status;
+  }
+
+  public getSavedNickname(): string {
+    return this.nickname;
+  }
+
+  public connect(requestedNickname?: string): void {
+    this.manualDisconnect = false;
+    this.reconnectAttempt = 0;
+    this.clearTimers();
+
+    const cleaned = sanitizeNickname(requestedNickname);
+    if (cleaned) {
+      this.nickname = cleaned;
+    }
+
+    this.setStatus('connecting');
+    this.openSocket();
+  }
+
+  public disconnect(): void {
+    this.manualDisconnect = true;
+    this.reconnectAttempt = 0;
+    this.clearTimers();
+    this.detachAndCloseSocket(1000, 'Client disconnected');
+    this.setStatus('disconnected');
+  }
+
+  private detachAndCloseSocket(code?: number, reason?: string): void {
+    if (!this.ws) return;
+    const old = this.ws;
+    this.ws = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try {
+      if (code !== undefined) {
+        old.close(code, reason);
+      } else {
+        old.close();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  public send(msg: ClientToServerMessage): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private openSocket(): void {
+    if (typeof window === 'undefined') return;
+    this.detachAndCloseSocket();
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/ws`;
+    const ws = new WebSocket(url);
+    this.ws = ws;
+    this.lastMessageAtMs = Date.now();
+
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.reconnectAttempt = 0;
+      this.lastMessageAtMs = Date.now();
+      this.send({
+        type: 'auth',
+        nickname: this.nickname || undefined,
+        token: this.token || undefined,
+      });
+      this.pingTimer = window.setInterval(() => {
+        if (this.ws !== ws) return;
+        // Detect silently dropped TCP connections behind NAT/proxies
+        if (Date.now() - this.lastMessageAtMs > 45_000) {
+          this.detachAndCloseSocket(4000, 'Heartbeat timeout');
+          this.clearTimers();
+          if (!this.manualDisconnect) {
+            this.scheduleReconnect();
+          }
+          return;
+        }
+        this.send({ type: 'ping', clientTime: Date.now() });
+      }, 15_000);
+    };
+
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return;
+      this.lastMessageAtMs = Date.now();
+      if (typeof event.data !== 'string') return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || typeof (parsed as { type?: unknown }).type !== 'string') {
+        return;
+      }
+      const msg = parsed as ServerToClientMessage;
+
+      if (msg.type === 'welcome') {
+        if (typeof msg.token === 'string' && msg.token.length >= 16) {
+          this.token = msg.token;
+        }
+        this.nickname = msg.nickname;
+        if (this.token.length >= 16) {
+          saveStoredOnlineIdentity(this.profile, {
+            token: this.token,
+            nickname: msg.nickname,
+            playerId: msg.playerId,
+          });
+        }
+        this.setStatus('connected');
+      }
+
+      this.callbacks.onMessage(msg);
+    };
+
+    ws.onclose = (event) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.clearTimers();
+      if (this.manualDisconnect) {
+        this.setStatus('disconnected');
+        return;
+      }
+      // Close code 4001: session was intentionally displaced by a newer tab/connection.
+      // Do NOT auto-reconnect or the two tabs will kick each other in an infinite loop.
+      if (event.code === 4001) {
+        this.manualDisconnect = true;
+        this.reconnectAttempt = 0;
+        this.setStatus('disconnected');
+        this.callbacks.onKicked?.(event.reason || '別のタブから同じプロフィールで接続されました');
+        return;
+      }
+      this.scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      // onclose handles backoff & reconnect cleanly
+    };
+  }
+
+  private scheduleReconnect(): void {
+    this.reconnectAttempt++;
+    const delayMs = Math.min(8000, 1000 * Math.pow(2, Math.min(3, this.reconnectAttempt - 1)));
+    this.setStatus('reconnecting');
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.manualDisconnect) {
+        this.openSocket();
+      }
+    }, delayMs);
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private setStatus(next: OnlineConnectionStatus): void {
+    if (this.status === next) return;
+    this.status = next;
+    this.callbacks.onStatusChange(next);
+  }
+}

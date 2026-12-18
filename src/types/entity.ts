@@ -7,6 +7,7 @@ import {
   PlayerPouchesState,
 } from './item';
 import { BiomeId, Direction } from './world';
+import type { OnlineConnectionStatus } from '../../shared/protocol';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -536,5 +537,11 @@ export interface HudSnapshot {
   toastMessage: string | null;
   nearbyInteractKind: 'core' | 'chest' | 'cooking' | 'station' | 'lever' | 'arm' | 'trough' | null;
   placementDir: Direction;
+  dashCooldownRatio?: number;
   automationSummary: AutomationHudSummary;
+  playMode?: 'local' | 'online';
+  onlineStatus?: OnlineConnectionStatus;
+  onlinePlayerCount?: number;
+  onlineNickname?: string;
+  onlineProfile?: string | null;
 }

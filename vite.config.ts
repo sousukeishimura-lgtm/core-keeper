@@ -7,7 +7,7 @@ import {
   collectBuildAssetUrls,
   computeSwCacheVersion,
   injectSwPrecache,
-} from './build/swPrecache';
+} from './scripts/swPrecache';
 
 export default defineConfig(() => {
   return {

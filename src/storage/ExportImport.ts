@@ -1,4 +1,6 @@
 import { getItemDef } from '../data/registry';
+import { ActiveFoodBuff, CookingCodexEntry, WorldMapMarker } from '../types/entity';
+import { CookedDishData, FoodBuffSpec, FoodQuality } from '../types/item';
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
 
@@ -138,16 +140,144 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
 }
 
 const EQUIP_KEYS = ['helmet', 'chest', 'legs', 'offhand', 'ring1', 'ring2'] as const;
+const VALID_FOOD_QUALITIES = new Set<FoodQuality>(['normal', 'rare', 'epic']);
+const VALID_MARKER_KINDS = new Set<WorldMapMarker['kind']>([
+  'chest',
+  'station',
+  'cooking_pot',
+  'boulder',
+  'generator',
+  'ranch',
+]);
+
+function sanitizeFoodBuffSpec(raw: unknown): FoodBuffSpec {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: FoodBuffSpec = {};
+  if (typeof src.damagePct === 'number' && Number.isFinite(src.damagePct)) {
+    out.damagePct = src.damagePct;
+  }
+  if (typeof src.miningPct === 'number' && Number.isFinite(src.miningPct)) {
+    out.miningPct = src.miningPct;
+  }
+  if (typeof src.armorFlat === 'number' && Number.isFinite(src.armorFlat)) {
+    out.armorFlat = src.armorFlat;
+  }
+  if (typeof src.moveSpeedPct === 'number' && Number.isFinite(src.moveSpeedPct)) {
+    out.moveSpeedPct = src.moveSpeedPct;
+  }
+  if (typeof src.critPct === 'number' && Number.isFinite(src.critPct)) {
+    out.critPct = src.critPct;
+  }
+  if (typeof src.hpRegenPerSec === 'number' && Number.isFinite(src.hpRegenPerSec)) {
+    out.hpRegenPerSec = src.hpRegenPerSec;
+  }
+  if (typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)) {
+    out.durationSec = Math.max(0, src.durationSec);
+  }
+  return out;
+}
+
+function sanitizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string' && entry.length > 0) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.pairKey !== 'string' || obj.pairKey.length === 0) return null;
+  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
+  if (
+    !Array.isArray(obj.ingredientIds) ||
+    obj.ingredientIds.length !== 2 ||
+    typeof obj.ingredientIds[0] !== 'string' ||
+    typeof obj.ingredientIds[1] !== 'string'
+  ) {
+    return null;
+  }
+  const quality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.quality as FoodQuality)
+    ? (obj.quality as FoodQuality)
+    : 'normal';
+  return {
+    pairKey: obj.pairKey,
+    ingredientIds: [obj.ingredientIds[0], obj.ingredientIds[1]],
+    dishName: obj.dishName,
+    quality,
+    dualGoldenBonus: Boolean(obj.dualGoldenBonus),
+    hungerRestore: finiteOr(obj.hungerRestore, 0, 0, 1000),
+    hpRestore: finiteOr(obj.hpRestore, 0, 0, 10000),
+    permanentMaxHpBonus: finiteOr(obj.permanentMaxHpBonus, 0, 0, 1000),
+    permanentHpSourceIds: sanitizeStringArray(obj.permanentHpSourceIds),
+    buffs: sanitizeFoodBuffSpec(obj.buffs),
+  };
+}
+
+function sanitizeActiveFoodBuff(raw: unknown): ActiveFoodBuff | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
+  const maxDurationSec = finiteOr(obj.maxDurationSec, 0, 0, 86400);
+  const remainingSec = finiteOr(obj.remainingSec, 0, 0, maxDurationSec || 86400);
+  if (remainingSec <= 0 || maxDurationSec <= 0) return null;
+  const quality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.quality as FoodQuality)
+    ? (obj.quality as FoodQuality)
+    : 'normal';
+  return {
+    dishName: obj.dishName,
+    quality,
+    remainingSec,
+    maxDurationSec,
+    buffs: sanitizeFoodBuffSpec(obj.buffs),
+  };
+}
+
+function sanitizeCookingCodex(raw: unknown): CookingCodexEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CookingCodexEntry[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.pairKey !== 'string' || typeof obj.dishName !== 'string') continue;
+    if (
+      !Array.isArray(obj.ingredientIds) ||
+      obj.ingredientIds.length !== 2 ||
+      typeof obj.ingredientIds[0] !== 'string' ||
+      typeof obj.ingredientIds[1] !== 'string'
+    ) {
+      continue;
+    }
+    const bestQuality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.bestQuality as FoodQuality)
+      ? (obj.bestQuality as FoodQuality)
+      : 'normal';
+    out.push({
+      pairKey: obj.pairKey,
+      ingredientIds: [obj.ingredientIds[0], obj.ingredientIds[1]],
+      dishName: obj.dishName,
+      bestQuality,
+      timesCooked: Math.max(1, Math.round(finiteOr(obj.timesCooked, 1, 1))),
+    });
+  }
+  return out;
+}
 
 function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.itemId !== 'string' || obj.itemId.length === 0) return null;
-  const hasCookedData = Boolean(obj.cookedData && typeof obj.cookedData === 'object');
-  if (!hasCookedData && !getItemDef(obj.itemId)) return null;
-  const count = typeof obj.count === 'number' && Number.isFinite(obj.count)
-    ? Math.max(1, Math.floor(obj.count))
-    : 1;
+  const sanitizedCooked =
+    obj.cookedData !== undefined ? sanitizeCookedDishData(obj.cookedData) : null;
+  if (!sanitizedCooked && !getItemDef(obj.itemId)) return null;
+  const count =
+    typeof obj.count === 'number' && Number.isFinite(obj.count)
+      ? Math.max(1, Math.floor(obj.count))
+      : 1;
   const slot: NonNullable<SavedWorldMeta['player']['hotbar'][number]> = {
     itemId: obj.itemId,
     count,
@@ -161,8 +291,8 @@ function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] 
   if (typeof obj.reinforced === 'boolean') {
     slot.reinforced = obj.reinforced;
   }
-  if (obj.cookedData && typeof obj.cookedData === 'object') {
-    slot.cookedData = obj.cookedData as NonNullable<typeof slot.cookedData>;
+  if (sanitizedCooked) {
+    slot.cookedData = sanitizedCooked;
   }
   return slot;
 }
@@ -203,8 +333,8 @@ function finiteOr(val: unknown, fallback: number, min?: number, max?: number): n
  * Pure defensive normalizer for imported or loaded SavedWorldMeta:
  * - Enforces exact array lengths: hotbar (10), inventory (30), loadouts (3), chest slots (18)
  * - Clamps activeLoadoutIndex (0..2) and selectedHotbarIndex (0..9)
- * - Sanitizes player coordinates, HP, hunger, playTimeSec against NaN/Infinity
- * - Drops malformed chests and guards automation sub-arrays
+ * - Sanitizes player coordinates, HP, hunger, playTimeSec, cookedData, activeFoodBuff against NaN/corruption
+ * - Preserves chest.locked, drops malformed chests, and normalizes optional arrays & automation/cattle sub-arrays
  */
 export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
   const p = meta.player;
@@ -239,6 +369,10 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     miningLevel: Math.round(finiteOr(p.miningLevel, 1, 1, 100)),
     miningXp: Math.round(finiteOr(p.miningXp, 0, 0)),
     miningXpNext: Math.round(finiteOr(p.miningXpNext, 60, 1)),
+    permanentMaxHpBonus: Math.round(finiteOr(p.permanentMaxHpBonus, 0, 0, 10000)),
+    consumedPermanentHpIds: sanitizeStringArray(p.consumedPermanentHpIds),
+    activeFoodBuff: sanitizeActiveFoodBuff(p.activeFoodBuff),
+    cookingCodex: sanitizeCookingCodex(p.cookingCodex),
     selectedHotbarIndex: Math.floor(finiteOr(p.selectedHotbarIndex, 0, 0, 9)),
     activeLoadoutIndex: Math.floor(finiteOr(p.activeLoadoutIndex, 0, 0, 2)),
     loadouts,
@@ -256,13 +390,17 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     const tx = finiteOr(c.tx, NaN);
     const ty = finiteOr(c.ty, NaN);
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
-    normalizedChests.push({
+    const chest: NonNullable<SavedWorldMeta['chests']>[number] = {
       id: typeof c.id === 'string' && c.id.length > 0 ? c.id : `chest_${tx}_${ty}`,
       tx,
       ty,
       label: typeof c.label === 'string' && c.label.length > 0 ? c.label : '木製チェスト',
       slots: normalizeSlotArray(c.slots, 18),
-    });
+    };
+    if (typeof c.locked === 'boolean') {
+      chest.locked = c.locked;
+    }
+    normalizedChests.push(chest);
   }
 
   let normalizedAutomation = meta.automation;
@@ -273,7 +411,48 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
       boulders: Array.isArray(normalizedAutomation.boulders) ? normalizedAutomation.boulders : [],
       furnaces: Array.isArray(normalizedAutomation.furnaces) ? normalizedAutomation.furnaces : [],
     };
+  } else if (normalizedAutomation !== undefined) {
+    normalizedAutomation = undefined;
   }
+
+  let normalizedCattle = meta.cattle;
+  if (normalizedCattle && typeof normalizedCattle === 'object') {
+    normalizedCattle = {
+      cattle: Array.isArray(normalizedCattle.cattle) ? normalizedCattle.cattle : [],
+      troughs: Array.isArray(normalizedCattle.troughs) ? normalizedCattle.troughs : [],
+      saps: Array.isArray(normalizedCattle.saps) ? normalizedCattle.saps : [],
+    };
+  } else if (normalizedCattle !== undefined) {
+    normalizedCattle = undefined;
+  }
+
+  const normalizedExploredChunks = Array.isArray(meta.exploredMapChunks)
+    ? meta.exploredMapChunks.filter(
+        (c): c is NonNullable<SavedWorldMeta['exploredMapChunks']>[number] =>
+          Boolean(
+            c &&
+              typeof c === 'object' &&
+              Number.isInteger(c.cx) &&
+              Number.isInteger(c.cy) &&
+              typeof c.base64 === 'string' &&
+              c.base64.length > 0,
+          ),
+      )
+    : undefined;
+
+  const normalizedMapMarkers = Array.isArray(meta.mapMarkers)
+    ? meta.mapMarkers.filter(
+        (m): m is WorldMapMarker =>
+          Boolean(
+            m &&
+              typeof m === 'object' &&
+              Number.isInteger(m.tx) &&
+              Number.isInteger(m.ty) &&
+              VALID_MARKER_KINDS.has(m.kind) &&
+              typeof m.label === 'string',
+          ),
+      )
+    : undefined;
 
   return {
     ...meta,
@@ -281,7 +460,22 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     savedAt: finiteOr(meta.savedAt, Date.now(), 0),
     player: normalizedPlayer,
     chests: normalizedChests,
+    defeatedBossIds:
+      meta.defeatedBossIds !== undefined ? sanitizeStringArray(meta.defeatedBossIds) : undefined,
+    socketedCoreIds:
+      meta.socketedCoreIds !== undefined ? sanitizeStringArray(meta.socketedCoreIds) : undefined,
+    unlockedSoulIds:
+      meta.unlockedSoulIds !== undefined ? sanitizeStringArray(meta.unlockedSoulIds) : undefined,
+    activeSoulIds:
+      meta.activeSoulIds !== undefined ? sanitizeStringArray(meta.activeSoulIds) : undefined,
+    depletedBoulderTiles:
+      meta.depletedBoulderTiles !== undefined
+        ? sanitizeStringArray(meta.depletedBoulderTiles)
+        : undefined,
+    exploredMapChunks: normalizedExploredChunks,
+    mapMarkers: normalizedMapMarkers,
     automation: normalizedAutomation,
+    cattle: normalizedCattle,
   };
 }
 
