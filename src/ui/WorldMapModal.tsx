@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { AllyMapMarker } from '../../shared/protocol';
 import { computePinchZoom } from '../simulation/TouchControlMath';
 import { getBiomeAt } from '../simulation/WorldGenerator';
 import { BossStatusSummary, WorldMapMarker } from '../types/entity';
@@ -20,6 +21,7 @@ export interface WorldMapData {
   bossSummaries: BossStatusSummary[];
   seed: number;
   worldConfig: WorldConfig;
+  allies?: AllyMapMarker[];
 }
 
 interface WorldMapModalProps {
@@ -356,6 +358,29 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     ctx.strokeStyle = '#e0f2fe';
     ctx.lineWidth = 2;
     ctx.stroke();
+
+    // 7.5 Online Ally Markers (including players outside AOI)
+    if (data.allies) {
+      for (const ally of data.allies) {
+        const ax = toScreenX(ally.x);
+        const ay = toScreenY(ally.y);
+        if (ax < -40 || ay < -40 || ax > width + 40 || ay > height + 40) continue;
+        ctx.beginPath();
+        ctx.arc(ax, ay, 5, 0, Math.PI * 2);
+        ctx.fillStyle = ally.dead ? '#ef4444' : ally.color || '#38bdf8';
+        ctx.fill();
+        ctx.strokeStyle = '#0c0e13';
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        ctx.font = '11px "Noto Sans JP", sans-serif';
+        ctx.strokeStyle = 'rgba(8, 10, 15, 0.95)';
+        ctx.lineWidth = 3;
+        ctx.strokeText(ally.nickname, ax + 8, ay + 4);
+        ctx.fillStyle = ally.color || '#bae6fd';
+        ctx.fillText(ally.nickname, ax + 8, ay + 4);
+      }
+    }
 
     // 8. Player Marker
     const playerSx = toScreenX(data.playerX);

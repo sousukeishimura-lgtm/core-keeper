@@ -253,6 +253,77 @@ export class WorldSessionManager {
       const dir: Direction =
         msg.dir === 0 || msg.dir === 1 || msg.dir === 2 || msg.dir === 3 ? msg.dir : 1;
       this.simulation.handlePlace(session.playerId, msg.tx, msg.ty, msg.itemId, dir, nowMs);
+      return;
+    }
+
+    if (msg.type === 'sync_inventory') {
+      this.simulation.syncPlayerInventory(session.playerId, msg.inventoryState);
+      return;
+    }
+
+    if (msg.type === 'chest_open') {
+      if (typeof msg.chestId !== 'string' || msg.chestId.length === 0 || msg.chestId.length > 48) {
+        return;
+      }
+      this.simulation.handleChestOpen(session.playerId, msg.chestId);
+      return;
+    }
+
+    if (msg.type === 'chest_action') {
+      if (typeof msg.chestId !== 'string' || msg.chestId.length === 0 || msg.chestId.length > 48) {
+        return;
+      }
+      if (msg.action === 'rename' && typeof msg.label === 'string') {
+        this.simulation.handleChestAction(session.playerId, msg);
+      } else if (msg.action === 'deposit_all') {
+        this.simulation.handleChestAction(session.playerId, msg);
+      } else if (
+        msg.action === 'quick_transfer' &&
+        (msg.from === 'chest' || msg.from === 'inventory' || msg.from === 'hotbar') &&
+        Number.isInteger(msg.index)
+      ) {
+        this.simulation.handleChestAction(session.playerId, msg);
+      } else if (
+        msg.action === 'swap' &&
+        msg.a &&
+        msg.b &&
+        (msg.a.container === 'chest' || msg.a.container === 'inventory' || msg.a.container === 'hotbar') &&
+        (msg.b.container === 'chest' || msg.b.container === 'inventory' || msg.b.container === 'hotbar') &&
+        Number.isInteger(msg.a.index) &&
+        Number.isInteger(msg.b.index)
+      ) {
+        this.simulation.handleChestAction(session.playerId, msg);
+      }
+      return;
+    }
+
+    if (msg.type === 'attack') {
+      if (!Number.isFinite(msg.aimX) || !Number.isFinite(msg.aimY)) return;
+      const itemId =
+        typeof msg.itemId === 'string' && msg.itemId.length > 0 && msg.itemId.length <= 64
+          ? msg.itemId
+          : undefined;
+      this.simulation.handleAttack(session.playerId, msg.aimX, msg.aimY, itemId, nowMs);
+      return;
+    }
+
+    if (msg.type === 'block') {
+      this.simulation.handleBlock(session.playerId, Boolean(msg.active));
+      return;
+    }
+
+    if (msg.type === 'respawn') {
+      this.simulation.handleRespawn(session.playerId, nowMs);
+      return;
+    }
+
+    if (msg.type === 'chat') {
+      this.simulation.handleChat(session.playerId, msg.text, nowMs);
+      return;
+    }
+
+    if (msg.type === 'warp_home') {
+      this.simulation.handleWarpHome(session.playerId, nowMs);
     }
   }
 

@@ -74,6 +74,7 @@ export class PredictionBuffer {
     serverY: number,
     lastProcessedSeq: number,
     getTile: TileLookupFn,
+    blend = 0.35,
   ): ReconcileResult {
     // Discard inputs already processed by the server
     let dropCount = 0;
@@ -111,11 +112,11 @@ export class PredictionBuffer {
       return { x: authX, y: authY, errorDist, snapped: true };
     }
 
-    // Smoothly pull predicted position toward replayed authoritative position
-    const blend = 0.35;
+    // Blend toward replayed authoritative position (blend=1.0 lets caller smooth visually per frame)
+    const safeBlend = Math.max(0, Math.min(1, blend));
     return {
-      x: currentPredictedX + (authX - currentPredictedX) * blend,
-      y: currentPredictedY + (authY - currentPredictedY) * blend,
+      x: currentPredictedX + (authX - currentPredictedX) * safeBlend,
+      y: currentPredictedY + (authY - currentPredictedY) * safeBlend,
       errorDist,
       snapped: false,
     };

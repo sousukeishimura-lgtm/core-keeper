@@ -1,4 +1,6 @@
-import { Direction } from '../src/types/world';
+import type { ActiveBossHud, EnemyInstance, EnemyPolicy } from '../src/types/entity';
+import type { ChestEntity, EquipmentLoadout, InventorySlot } from '../src/types/item';
+import type { Direction } from '../src/types/world';
 
 export type OnlineConnectionStatus =
   | 'disconnected'
@@ -16,6 +18,28 @@ export interface RemotePlayerSnapshot {
   facingY: number;
   swinging: boolean;
   dashing: boolean;
+  blocking?: boolean;
+  dead?: boolean;
+}
+
+/** Lightweight marker for minimap, world map & offscreen edge indicators (includes players outside AOI) */
+export interface AllyMapMarker {
+  playerId: string;
+  nickname: string;
+  color: string;
+  x: number;
+  y: number;
+  dead?: boolean;
+}
+
+export interface OnlinePlayerInventoryState {
+  hotbar: (InventorySlot | null)[];
+  inventory: (InventorySlot | null)[];
+  loadouts: [EquipmentLoadout, EquipmentLoadout, EquipmentLoadout];
+  activeLoadoutIndex: number;
+  selectedHotbarIndex: number;
+  tilesMined: number;
+  blocksPlaced: number;
 }
 
 export interface SelfPlayerSnapshot {
@@ -24,7 +48,111 @@ export interface SelfPlayerSnapshot {
   hp: number;
   maxHp: number;
   lastProcessedSeq: number;
+  blocking?: boolean;
+  dead?: boolean;
+  invuln?: boolean;
 }
+
+export interface EnemySnapshot {
+  uid: number;
+  defId: string;
+  name: string;
+  isBoss: boolean;
+  policy: EnemyPolicy;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  hp: number;
+  maxHp: number;
+  radius: number;
+  state: EnemyInstance['state'];
+  hitFlash: boolean;
+  dyingTimer: number;
+  telegraphX: number;
+  telegraphY: number;
+  telegraphRadius: number;
+}
+
+export interface ProjectileSnapshot {
+  uid: number;
+  fromPlayer: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  colorHex: string;
+}
+
+export interface DropSnapshot {
+  id: number;
+  itemId: string;
+  count: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+export interface ChatMessageEntry {
+  id: string;
+  playerId: string;
+  nickname: string;
+  color: string;
+  text: string;
+  timestampMs: number;
+  isSystem?: boolean;
+}
+
+export type CombatEventKind =
+  | 'player_slash'
+  | 'enemy_hit'
+  | 'enemy_die'
+  | 'player_hurt'
+  | 'player_block'
+  | 'boss_spawn'
+  | 'pickup';
+
+export interface CombatEventMessage {
+  type: 'combat_event';
+  kind: CombatEventKind;
+  x: number;
+  y: number;
+  value?: number;
+  isCrit?: boolean;
+  actorId?: string;
+  colorHex?: string;
+  yaw?: number;
+  label?: string;
+  itemId?: string;
+  count?: number;
+}
+
+export type ChestSlotContainer = 'chest' | 'inventory' | 'hotbar';
+
+export interface ChestSwapEndpoint {
+  container: ChestSlotContainer;
+  index: number;
+}
+
+export type ChestActionMessage =
+  | { type: 'chest_action'; action: 'rename'; chestId: string; label: string }
+  | { type: 'chest_action'; action: 'deposit_all'; chestId: string }
+  | {
+      type: 'chest_action';
+      action: 'quick_transfer';
+      chestId: string;
+      from: ChestSlotContainer;
+      index: number;
+    }
+  | {
+      type: 'chest_action';
+      action: 'swap';
+      chestId: string;
+      a: ChestSwapEndpoint;
+      b: ChestSwapEndpoint;
+    };
 
 export type ClientToServerMessage =
   | {
@@ -57,6 +185,17 @@ export type ClientToServerMessage =
       dir?: Direction;
     }
   | {
+      type: 'sync_inventory';
+      inventoryState: OnlinePlayerInventoryState;
+    }
+  | { type: 'chest_open'; chestId: string }
+  | ChestActionMessage
+  | { type: 'attack'; aimX: number; aimY: number; itemId?: string }
+  | { type: 'block'; active: boolean }
+  | { type: 'respawn' }
+  | { type: 'chat'; text: string }
+  | { type: 'warp_home' }
+  | {
       type: 'ping';
       clientTime: number;
     };
@@ -75,6 +214,8 @@ export type ServerToClientMessage =
       maxHp: number;
       color: string;
       onlineCount: number;
+      dead?: boolean;
+      inventoryState?: OnlinePlayerInventoryState;
     }
   | {
       type: 'chunk_data';
@@ -96,7 +237,12 @@ export type ServerToClientMessage =
       destroyed?: boolean;
       resisted?: boolean;
       placed?: boolean;
+      itemId?: string;
       actorId?: string;
+      remainingHp?: number;
+      maxHp?: number;
+      drops?: { itemId: string; count: number }[];
+      xpGained?: number;
     }
   | {
       type: 'state_snapshot';
@@ -104,7 +250,17 @@ export type ServerToClientMessage =
       self: SelfPlayerSnapshot;
       players: RemotePlayerSnapshot[];
       onlineCount: number;
+      allies?: AllyMapMarker[];
+      enemies?: EnemySnapshot[];
+      projectiles?: ProjectileSnapshot[];
+      drops?: DropSnapshot[];
+      activeBoss?: ActiveBossHud | null;
     }
+  | { type: 'chat_message'; entry: ChatMessageEntry }
+  | { type: 'chest_sync'; chest: ChestEntity }
+  | { type: 'chest_remove'; chestId: string }
+  | { type: 'inventory_sync'; inventoryState: OnlinePlayerInventoryState }
+  | CombatEventMessage
   | {
       type: 'player_left';
       playerId: string;
@@ -126,4 +282,16 @@ export function sanitizeNickname(raw: unknown): string {
   // Strip control characters and collapse whitespace; safe plain text for React text bindings
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
   return cleaned.slice(0, 20);
+}
+
+export function sanitizeChatText(raw: unknown, maxLen = 160): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return cleaned.slice(0, maxLen);
+}
+
+export function sanitizeChestLabel(raw: unknown): string {
+  if (typeof raw !== 'string') return '木製チェスト';
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  return cleaned.slice(0, 20) || '木製チェスト';
 }

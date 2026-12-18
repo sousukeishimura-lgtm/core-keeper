@@ -17,6 +17,8 @@ export interface InputCallbacks {
   onToggleDebug: () => void;
   onToggleMute: () => void;
   onQuickSave: () => void;
+  onOpenChat?: () => void;
+  onWarpHome?: () => void;
   onTitleStart: () => void;
   onUserGesture: () => void;
 }
@@ -327,11 +329,24 @@ export class InputManager {
       }
     }
 
+    if (code === 'Home' && !e.repeat) {
+      if (document.body.dataset.state === 'playing') {
+        e.preventDefault();
+        this.cb.onWarpHome?.();
+        return;
+      }
+    }
+
     if (code === 'Enter' || code === 'Space') {
       if (document.body.dataset.state === 'title') {
         e.preventDefault();
         if (e.repeat) return;
         this.cb.onTitleStart();
+        return;
+      }
+      if (code === 'Enter' && document.body.dataset.state === 'playing' && !e.repeat) {
+        e.preventDefault();
+        this.cb.onOpenChat?.();
         return;
       }
     }

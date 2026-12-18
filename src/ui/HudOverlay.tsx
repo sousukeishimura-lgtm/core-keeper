@@ -22,6 +22,7 @@ interface HudOverlayProps {
   onToggleMute: () => void;
   onTogglePause: () => void;
   onQuickSave: () => void;
+  onWarpHome?: () => void;
   onMinimapCanvasRef: (el: HTMLCanvasElement | null) => void;
 }
 
@@ -42,6 +43,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
   onToggleMute,
   onTogglePause,
   onQuickSave,
+  onWarpHome,
   onMinimapCanvasRef,
 }) => {
   const minimapRef = useRef<HTMLCanvasElement>(null);
@@ -558,6 +560,19 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                   <span className="font-display text-xs font-bold leading-none">V</span>
                   <span className="text-[9px] leading-tight">牧場</span>
                 </button>
+                {onWarpHome && (
+                  <button
+                    type="button"
+                    data-testid="hud-warp-home-btn"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onWarpHome();
+                    }}
+                    className="w-11 h-11 rounded bg-[#0f2336] border border-[#38bdf8]/55 flex flex-col items-center justify-center text-[#7dd3fc] cursor-pointer"
+                  >
+                    <span className="text-[10px] font-bold">帰還</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -817,6 +832,23 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                 </svg>
               </button>
             </div>
+            {onWarpHome && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="hud-warp-home-btn"
+                aria-label="コア聖域へ帰還 (Home)"
+                title="初期地点（コア聖域）へワープ (Home)"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onWarpHome();
+                }}
+                className="abyss-panel px-2.5 h-8 rounded flex items-center gap-1.5 text-[11px] font-semibold text-[#7dd3fc] hover:text-[#bae6fd] hover:border-[#38bdf8]/75 transition-colors cursor-pointer"
+              >
+                <span>帰還</span>
+                <span className="font-mono-num text-[10px] text-[#94a3b8]">Home</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -935,13 +967,14 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
               slot && slot.durability !== undefined && slot.maxDurability
                 ? Math.min(1, slot.durability / (slot.maxDurability * (slot.reinforced ? 2 : 1)))
                 : null;
+            const isBroken = slot !== null && slot.durability === 0 && (slot.maxDurability ?? 0) > 0;
 
             return (
               <button
                 key={index}
                 type="button"
                 tabIndex={-1}
-                aria-label={`スロット ${keyLabel}${item ? `: ${item.name}` : ': 空'}`}
+                aria-label={`スロット ${keyLabel}${item ? `: ${item.name}${isBroken ? ' (破損)' : ''}` : ': 空'}`}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   if (!isTouchActive) {
@@ -954,13 +987,13 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     : 'w-12 h-12'
                 } ${
                   active ? 'abyss-slot-active -translate-y-0.5' : 'abyss-slot hover:border-[#c89a4b]/65'
-                }`}
+                } ${isBroken ? '!border-[#ef4444] bg-[#7f1d1d]/35' : ''}`}
               >
                 <span className="absolute top-0.5 left-0.5 sm:left-1 text-[9px] sm:text-[10px] font-mono-num text-[#968c7a] leading-none">
                   {keyLabel}
                 </span>
 
-                {slot?.reinforced && (
+                {slot?.reinforced && !isBroken && (
                   <span className="absolute top-0.5 right-0.5 text-[7px] sm:text-[8px] font-mono-num font-bold text-[#34d399] leading-none">
                     +15%
                   </span>
@@ -972,9 +1005,15 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
                     alt={item?.name ?? ''}
                     className={`pixelated pointer-events-none ${
                       isTouchActive ? 'w-6 h-6' : 'w-8 h-8'
-                    }`}
+                    } ${isBroken ? 'opacity-55 grayscale-[35%]' : ''}`}
                     draggable={false}
                   />
+                )}
+
+                {isBroken && (
+                  <span className="absolute inset-x-0.5 bottom-1.5 text-center rounded-[2px] bg-[#991b1b]/90 text-[8px] sm:text-[9px] font-bold text-[#fef2f2] leading-tight pointer-events-none">
+                    破損
+                  </span>
                 )}
 
                 {slot && slot.count > 1 && (

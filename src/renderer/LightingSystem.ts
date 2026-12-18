@@ -3,7 +3,7 @@ import { solveDynamicLightMap } from '../simulation/LightingSolver';
 import { LightSource } from '../types/world';
 
 export const LIGHTMAP_SIZE = 44; // 44x44 tile dynamic shadow-cast window around camera
-const MOVE_THRESHOLD_SQ = 0.15 * 0.15;
+const MOVE_THRESHOLD_SQ = 0.25 * 0.25;
 const FLICKER_INTERVAL_SEC = 0.16;
 
 export interface LightUniforms {

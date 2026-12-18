@@ -1,3 +1,4 @@
+import type { AllyMapMarker } from '../../shared/protocol';
 import { getGroundDef, getOverlayDef, getWallDef } from '../data/registry';
 import { BossStatusSummary, WorldMapMarker } from '../types/entity';
 import { SavedExploredMapChunk, SavedWorldMeta } from '../types/save';
@@ -36,6 +37,7 @@ export interface WorldMapDataPayload {
   bossSummaries: BossStatusSummary[];
   seed: number;
   worldConfig: WorldConfig;
+  allies?: AllyMapMarker[];
 }
 
 export interface MinimapEnemySample {
@@ -376,6 +378,7 @@ export class WorldMapManager {
     bossSummaries: BossStatusSummary[];
     seed: number;
     worldConfig: WorldConfig;
+    allies?: AllyMapMarker[];
   }): WorldMapDataPayload {
     return {
       revision: this.worldMapRevision,
@@ -386,6 +389,7 @@ export class WorldMapManager {
       bossSummaries: params.bossSummaries,
       seed: params.seed,
       worldConfig: params.worldConfig,
+      allies: params.allies,
     };
   }
 
@@ -398,6 +402,7 @@ export class WorldMapManager {
     playerX: number,
     playerY: number,
     enemies: ReadonlyArray<MinimapEnemySample>,
+    allies: ReadonlyArray<AllyMapMarker> = [],
   ): void {
     const canvas = this.minimapCanvas;
     if (!canvas) return;
@@ -482,6 +487,18 @@ export class WorldMapManager {
         ctx.fillStyle = e.isBoss ? '#f43f5e' : '#fb7185';
         const s = e.isBoss ? 5 : 3;
         ctx.fillRect(ex - 1, ey - 1, s, s);
+      }
+    }
+
+    for (const ally of allies) {
+      const ax = (Math.floor(ally.x) - ptx + tilesHalf) * scale;
+      const ay = (Math.floor(ally.y) - pty + tilesHalf) * scale;
+      if (ax >= 0 && ax < size && ay >= 0 && ay < size) {
+        ctx.fillStyle = ally.dead ? '#ef4444' : ally.color || '#38bdf8';
+        ctx.fillRect(ax - 2, ay - 2, 5, 5);
+        ctx.strokeStyle = '#090b10';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(ax - 2, ay - 2, 5, 5);
       }
     }
 

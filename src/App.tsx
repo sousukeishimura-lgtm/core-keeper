@@ -18,6 +18,8 @@ import { RanchModal } from './ui/RanchModal';
 import { SkillTreeModal } from './ui/SkillTreeModal';
 import { TitleOverlay } from './ui/TitleOverlay';
 import { WorldMapModal } from './ui/WorldMapModal';
+import { AllyEdgeIndicators } from './ui/AllyEdgeIndicators';
+import { ChatBox } from './ui/ChatBox';
 
 const TOUCH_MODE_STORAGE_KEY = 'abyssal_touch_mode';
 
@@ -289,8 +291,24 @@ export default function App() {
           onToggleMute={() => engineRef.current?.toggleMute()}
           onTogglePause={() => engineRef.current?.togglePause()}
           onQuickSave={() => void engineRef.current?.saveAll(true)}
+          onWarpHome={() => engineRef.current?.warpToHome()}
           onMinimapCanvasRef={handleMinimapRef}
         />
+      )}
+
+      {hud.phase === 'playing' && hud.playMode === 'online' && (
+        <>
+          <AllyEdgeIndicators
+            allies={hud.onlineAllies ?? []}
+            selfX={hud.playerX}
+            selfY={hud.playerY}
+          />
+          <ChatBox
+            messages={hud.chatMessages ?? []}
+            openSignal={hud.chatOpenSignal ?? 0}
+            onSend={(text) => engineRef.current?.sendChat(text)}
+          />
+        </>
       )}
 
       {hud.phase === 'playing' && hud.activeModal === 'none' && showTouchControls && (

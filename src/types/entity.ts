@@ -7,7 +7,11 @@ import {
   PlayerPouchesState,
 } from './item';
 import { BiomeId, Direction } from './world';
-import type { OnlineConnectionStatus } from '../../shared/protocol';
+import type {
+  AllyMapMarker,
+  ChatMessageEntry,
+  OnlineConnectionStatus,
+} from '../../shared/protocol';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -544,4 +548,7 @@ export interface HudSnapshot {
   onlinePlayerCount?: number;
   onlineNickname?: string;
   onlineProfile?: string | null;
+  onlineAllies?: AllyMapMarker[];
+  chatMessages?: ChatMessageEntry[];
+  chatOpenSignal?: number;
 }

@@ -37,6 +37,7 @@ export interface DirtyFlushPayload {
   chunks: Array<{ cx: number; cy: number; cells: Uint32Array }>;
   players: StoredPlayerRecord[];
   containers?: StoredContainerRecord[];
+  deletedContainerIds?: string[];
 }
 
 export function hashReconnectToken(rawToken: string): string {
@@ -69,6 +70,7 @@ export class WorldRepository {
   private readonly stmtUpsertChunk: StatementSync;
   private readonly stmtGetContainersByChunk: StatementSync;
   private readonly stmtUpsertContainer: StatementSync;
+  private readonly stmtDeleteContainer: StatementSync;
   private readonly stmtGetPlayerByTokenHash: StatementSync;
   private readonly stmtGetPlayerById: StatementSync;
   private readonly stmtUpsertPlayer: StatementSync;
@@ -115,6 +117,7 @@ export class WorldRepository {
     this.stmtUpsertContainer = this.db.prepare(
       'INSERT INTO containers (id, cx, cy, x, y, type, data_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET cx = excluded.cx, cy = excluded.cy, x = excluded.x, y = excluded.y, type = excluded.type, data_json = excluded.data_json',
     );
+    this.stmtDeleteContainer = this.db.prepare('DELETE FROM containers WHERE id = ?');
     this.stmtGetPlayerByTokenHash = this.db.prepare(
       'SELECT player_id, nickname, token_hash, x, y, hp, inventory_json, last_seen_at FROM players WHERE token_hash = ?',
     );
@@ -301,8 +304,13 @@ export class WorldRepository {
     if (this.closed) return 0;
     const metaEntries = payload.meta ? Object.entries(payload.meta) : [];
     const containers = payload.containers ?? [];
+    const deletedContainerIds = payload.deletedContainerIds ?? [];
     const totalOps =
-      metaEntries.length + payload.chunks.length + payload.players.length + containers.length;
+      metaEntries.length +
+      payload.chunks.length +
+      payload.players.length +
+      containers.length +
+      deletedContainerIds.length;
     if (totalOps === 0) return 0;
 
     const now = Date.now();
@@ -333,6 +341,9 @@ export class WorldRepository {
       }
       for (const c of containers) {
         this.stmtUpsertContainer.run(c.id, c.cx, c.cy, c.x, c.y, c.type, c.dataJson);
+      }
+      for (const id of deletedContainerIds) {
+        this.stmtDeleteContainer.run(id);
       }
       this.db.exec('COMMIT;');
       return totalOps;

@@ -11,13 +11,19 @@ import {
 import {
   AOI_RADIUS_CHUNKS,
   CHUNK_UNLOAD_GRACE_MS,
+  ONLINE_BLOCK_SPEED_MULTIPLIER,
+  ONLINE_CHAT_COOLDOWN_MS,
+  ONLINE_CHAT_MAX_LENGTH,
+  ONLINE_PLAYER_MAX_HP,
   ONLINE_PLAYER_SPEED,
+  ONLINE_WARP_HOME_COOLDOWN_MS,
   SERVER_CHUNK_SIZE,
   SERVER_TICK_DT,
   serverChunkCoord,
   serverChunkKey,
 } from '../../shared/constants';
-import { ServerToClientMessage, sanitizeNickname } from '../../shared/protocol';
+import { ServerToClientMessage, sanitizeChatText, sanitizeNickname } from '../../shared/protocol';
+import { getEnemyDef } from '../data/registry';
 import { PredictionBuffer } from '../net/PredictionBuffer';
 import {
   GroundId,
@@ -597,6 +603,411 @@ test('WorldSimulation: AABB player overlap prevents trapping, idle ticks skip di
     assert.equal(projector.isSubscribed('u1', serverChunkKey(99, 99)), false);
 
     repo.close();
+  } finally {
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
+test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/XP, NO_ITEM reject, sync sanitization, and great_barrier_unlocked', () => {
+  const dbPath = tempDbPath('sim_audit_step12');
+  try {
+    const repo = new WorldRepository({ dbPath });
+    repo.flushDirtyBatch({ meta: { great_barrier_unlocked: '1' }, chunks: [], players: [] });
+    const sim = new WorldSimulation(repo);
+
+    const p1 = repo.createPlayer('Digger', 0.5, 3.2);
+    const p2 = repo.createPlayer('Observer', 0.5, 3.2);
+    const inbox1: ServerToClientMessage[] = [];
+    const inbox2: ServerToClientMessage[] = [];
+
+    const rt1 = sim.attachPlayer(p1.player, p1.rawToken, (m) => inbox1.push(m));
+    sim.attachPlayer(p2.player, p2.rawToken, (m) => inbox2.push(m));
+
+    // welcome.inventoryState hydrates starter pickaxe & dirt_block
+    const welcome1 = inbox1.find((m) => m.type === 'welcome');
+    assert.ok(welcome1 && welcome1.type === 'welcome' && welcome1.inventoryState);
+    assert.equal(welcome1.inventoryState.hotbar[0]?.itemId, 'copper_pickaxe');
+    const startDur = welcome1.inventoryState.hotbar[0]?.durability ?? 0;
+    assert.ok(startDur > 0);
+    const dirtSlotIdx = welcome1.inventoryState.hotbar.findIndex((s) => s?.itemId === 'dirt_block');
+    assert.ok(dirtSlotIdx >= 0);
+    const startDirt = welcome1.inventoryState.hotbar[dirtSlotIdx]?.count ?? 0;
+    assert.ok(startDirt > 0);
+
+    // handlePlace consumes dirt_block and includes itemId in tile_delta
+    assert.equal(sim.handlePlace(p1.player.playerId, 2, 3, 'dirt_block', 1), true);
+    assert.equal(rt1.inventoryState.hotbar[dirtSlotIdx]?.count, startDirt - 1);
+    assert.equal(rt1.inventoryState.blocksPlaced, 1);
+    const placeDelta = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.placed);
+    assert.ok(placeDelta && placeDelta.type === 'tile_delta');
+    assert.equal(placeDelta.itemId, 'dirt_block');
+
+    // handlePlace rejects unowned items with NO_ITEM error
+    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'torch_nonexistent_check', 1), false);
+    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'stone_block', 1), false);
+    const noItemErr = inbox1.find((m) => m.type === 'error' && m.code === 'NO_ITEM');
+    assert.ok(noItemErr, 'expected NO_ITEM error for unowned placeable');
+
+    // handleMine decrements tool durability, sends remainingHp/maxHp to all, and sends drops/xpGained ONLY to actor
+    rt1.record.x = 1.2;
+    rt1.record.y = 3.5;
+    inbox1.length = 0;
+    inbox2.length = 0;
+    assert.equal(sim.handleMine(p1.player.playerId, 2, 3, 25, false), true);
+    assert.equal(rt1.inventoryState.hotbar[0]?.durability, startDur - 1);
+    const dmg1 = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.damaged);
+    const dmg2 = inbox2.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.damaged);
+    assert.ok(dmg1 && dmg1.type === 'tile_delta' && typeof dmg1.remainingHp === 'number' && typeof dmg1.maxHp === 'number');
+    assert.ok(dmg2 && dmg2.type === 'tile_delta' && typeof dmg2.remainingHp === 'number' && typeof dmg2.maxHp === 'number');
+
+    inbox1.length = 0;
+    inbox2.length = 0;
+    for (let i = 0; i < 6; i++) {
+      sim.handleMine(p1.player.playerId, 2, 3, 90, false);
+      if (getWallId(sim.getTile(2, 3)) === WallId.None) break;
+    }
+    const brk1 = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.destroyed);
+    const brk2 = inbox2.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.destroyed);
+    assert.ok(brk1 && brk1.type === 'tile_delta' && (brk1.drops?.length ?? 0) > 0 && (brk1.xpGained ?? 0) > 0);
+    assert.ok(brk2 && brk2.type === 'tile_delta' && brk2.drops === undefined && brk2.xpGained === undefined);
+    assert.equal(rt1.inventoryState.tilesMined, 1);
+
+    // syncPlayerInventory sanitizes invalid items/counts & preserves server counters
+    const forged = structuredClone(rt1.inventoryState);
+    forged.selectedHotbarIndex = 4;
+    forged.tilesMined = 99999;
+    forged.blocksPlaced = 88888;
+    forged.hotbar[5] = { itemId: 'definitely_invalid_item', count: 5 };
+    sim.syncPlayerInventory(p1.player.playerId, forged);
+    assert.equal(rt1.inventoryState.selectedHotbarIndex, 4);
+    assert.equal(rt1.inventoryState.hotbar[5], null);
+    assert.equal(rt1.inventoryState.tilesMined, 1, 'server counter must not be overwritten by client');
+    assert.equal(rt1.inventoryState.blocksPlaced, 1, 'server counter must not be overwritten by client');
+
+    // Persists across restart
+    sim.detachPlayer(p1.player.playerId);
+    repo.close();
+
+    const repo2 = new WorldRepository({ dbPath });
+    const sim2 = new WorldSimulation(repo2);
+    const reloaded = repo2.getPlayerByToken(p1.rawToken);
+    assert.ok(reloaded);
+    const inboxRe: ServerToClientMessage[] = [];
+    const rtRe = sim2.attachPlayer(reloaded, p1.rawToken, (m) => inboxRe.push(m));
+    assert.equal(rtRe.inventoryState.selectedHotbarIndex, 4);
+    assert.equal(rtRe.inventoryState.tilesMined, 1);
+    assert.ok((rtRe.inventoryState.hotbar[0]?.durability ?? startDur) < startDur);
+
+    // great_barrier_unlocked === '1' in world_meta allows mining GreatBarrier
+    sim2.setTile(2, 3, packCell(GroundId.Dirt, WallId.GreatBarrier, OverlayId.None, 0, 0));
+    rtRe.record.x = 1.2;
+    rtRe.record.y = 3.5;
+    inboxRe.length = 0;
+    assert.equal(sim2.handleMine(reloaded.playerId, 2, 3, 250, false), true);
+    const barrierDelta = inboxRe.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3);
+    assert.ok(barrierDelta && barrierDelta.type === 'tile_delta' && !barrierDelta.resisted);
+
+    repo2.close();
+  } finally {
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
+test('Online Expansion: chat sanitization/cooldown, warp-home, off-AOI allies, combat drop->pickup->place, block speed, and respawn', () => {
+  const dbPath = tempDbPath('sim_online_expansion');
+  try {
+    const repo = new WorldRepository({ dbPath });
+    const sim = new WorldSimulation(repo);
+
+    // Clear a small open test floor near sanctuary so combat & movement don't collide with walls
+    for (let ty = 1; ty <= 6; ty++) {
+      for (let tx = -2; tx <= 6; tx++) {
+        sim.setTile(tx, ty, OPEN_DIRT);
+      }
+    }
+
+    const p1 = repo.createPlayer('Knight', 0.5, 3.2);
+    const p2 = repo.createPlayer('Scout', 120.5, 3.2); // Well outside 5x5 server AOI
+    const inbox1: ServerToClientMessage[] = [];
+    const inbox2: ServerToClientMessage[] = [];
+    const rt1 = sim.attachPlayer(p1.player, p1.rawToken, (m) => inbox1.push(m));
+    const rt2 = sim.attachPlayer(p2.player, p2.rawToken, (m) => inbox2.push(m));
+
+    // 1. Chat sanitization + cooldown
+    const cleaned = sanitizeChatText('  Hello\u0000\u0007 World  ', ONLINE_CHAT_MAX_LENGTH);
+    assert.equal(cleaned, 'Hello World');
+    assert.equal(sanitizeChatText('X'.repeat(300), ONLINE_CHAT_MAX_LENGTH).length, ONLINE_CHAT_MAX_LENGTH);
+
+    const t0 = Date.now();
+    assert.equal(sim.handleChat(p1.player.playerId, 'Hi\u0007 team!', t0), true);
+    assert.equal(sim.handleChat(p1.player.playerId, 'Spam', t0 + 100), false);
+    assert.equal(sim.handleChat(p1.player.playerId, 'Again', t0 + ONLINE_CHAT_COOLDOWN_MS + 10), true);
+    const chatFromP1 = inbox2.filter((m) => m.type === 'chat_message' && !m.entry.isSystem);
+    assert.equal(chatFromP1.length, 2);
+    assert.equal(chatFromP1[0].type === 'chat_message' && chatFromP1[0].entry.text, 'Hi team!');
+
+    // 2. Warp home moves player to (0.5, 3.2), broadcasts system msg, and enforces cooldown
+    rt1.record.x = 15.5;
+    rt1.record.y = 12.5;
+    inbox2.length = 0;
+    assert.equal(sim.handleWarpHome(p1.player.playerId, t0), true);
+    assert.ok(Math.abs(rt1.record.x - 0.5) < 0.01 && Math.abs(rt1.record.y - 3.2) < 0.01);
+    const sysWarp = inbox2.find((m) => m.type === 'chat_message' && m.entry.isSystem);
+    assert.ok(sysWarp, 'expected system chat announcement on warp_home');
+    assert.equal(sim.handleWarpHome(p1.player.playerId, t0 + 500), false);
+    const warpCdErr = inbox1.find((m) => m.type === 'error' && m.code === 'WARP_COOLDOWN');
+    assert.ok(warpCdErr, 'expected WARP_COOLDOWN error when spamming warp_home');
+    assert.equal(sim.handleWarpHome(p1.player.playerId, t0 + ONLINE_WARP_HOME_COOLDOWN_MS + 100), true);
+
+    // 3. state_snapshot.allies includes Scout even though Scout is outside Knight's 5x5 AOI
+    inbox1.length = 0;
+    sim.stepTick(t0 + ONLINE_WARP_HOME_COOLDOWN_MS + 200);
+    const snap1 = inbox1.find((m) => m.type === 'state_snapshot');
+    assert.ok(snap1 && snap1.type === 'state_snapshot');
+    assert.equal(snap1.players.some((p) => p.playerId === p2.player.playerId), false, 'Scout should be outside AOI players');
+    assert.equal(snap1.allies?.some((a) => a.playerId === p2.player.playerId), true, 'Scout must still appear in allies');
+
+    // 4. Online combat: attack damages spawned enemy, kill drops item, pickup syncs into server inventoryState
+    const slimeDef = getEnemyDef('slime_ling');
+    assert.ok(slimeDef, 'expected slime_ling enemy def');
+    const enemy = sim.combat.spawnEnemy(slimeDef, 1.8, 3.2);
+    enemy.hp = 1; // Kill in one hit so guaranteed/drop handling runs immediately
+    rt1.record.x = 0.5;
+    rt1.record.y = 3.2;
+    rt1.inventoryState.selectedHotbarIndex = 0;
+    rt1.inventoryState.hotbar[0] = { itemId: 'copper_sword', count: 1, durability: 50, maxDurability: 50 };
+    inbox1.length = 0;
+    assert.equal(sim.handleAttack(p1.player.playerId, 1.8, 3.2, 'copper_sword', t0 + 10_000), true);
+    assert.ok(
+      inbox1.some((m) => m.type === 'combat_event' && m.kind === 'enemy_hit'),
+      'expected enemy_hit combat_event',
+    );
+    assert.ok(
+      inbox1.some((m) => m.type === 'combat_event' && m.kind === 'enemy_die'),
+      'expected enemy_die combat_event',
+    );
+
+    // Manually spawn a placeable stone_block drop right at Knight's feet and step ticks to trigger pickup
+    const stoneBefore = rt1.inventoryState.hotbar
+      .concat(rt1.inventoryState.inventory)
+      .filter((s) => s?.itemId === 'stone_block')
+      .reduce((acc, s) => acc + (s?.count ?? 0), 0);
+    sim.combat.drops.push({
+      id: 99999,
+      itemId: 'stone_block',
+      count: 1,
+      x: rt1.record.x,
+      y: rt1.record.y,
+      vx: 0,
+      vy: 0,
+      age: 0,
+    });
+    for (let i = 0; i < 5; i++) {
+      sim.stepTick(t0 + 10_100 + i * 50);
+    }
+    const stoneAfter = rt1.inventoryState.hotbar
+      .concat(rt1.inventoryState.inventory)
+      .filter((s) => s?.itemId === 'stone_block')
+      .reduce((acc, s) => acc + (s?.count ?? 0), 0);
+    assert.equal(stoneAfter, stoneBefore + 1, 'picked up drop must persist into server inventoryState');
+    // Server handlePlace must now succeed using the picked-up stone_block
+    assert.equal(sim.handlePlace(p1.player.playerId, 2, 3, 'stone_block', 1), true);
+
+    // 5. Block slows movement speed by ONLINE_BLOCK_SPEED_MULTIPLIER
+    rt1.record.x = 0.5;
+    rt1.record.y = 3.2;
+    sim.handleBlock(p1.player.playerId, true);
+    assert.equal(rt1.blocking, true);
+    sim.enqueueInput(p1.player.playerId, {
+      seq: 500,
+      moveX: 1,
+      moveY: 0,
+      dt: SERVER_TICK_DT,
+      facingX: 1,
+      facingY: 0,
+      dash: false,
+    });
+    sim.stepTick(t0 + 10_200);
+    const movedBlocking = rt1.record.x - 0.5;
+    const expectedNormal = ONLINE_PLAYER_SPEED * SERVER_TICK_DT;
+    assert.ok(
+      Math.abs(movedBlocking - expectedNormal * ONLINE_BLOCK_SPEED_MULTIPLIER) < 0.02,
+      `expected blocked step ~${(expectedNormal * ONLINE_BLOCK_SPEED_MULTIPLIER).toFixed(3)}, got ${movedBlocking.toFixed(3)}`,
+    );
+    sim.handleBlock(p1.player.playerId, false);
+
+    // 6. Respawn restores full HP and sanctuary coordinates
+    rt1.record.hp = 0;
+    rt1.record.x = 8.5;
+    rt1.record.y = 9.5;
+    assert.equal(sim.handleRespawn(p1.player.playerId, t0 + 10_300), true);
+    assert.equal(rt1.record.hp, ONLINE_PLAYER_MAX_HP);
+    assert.ok(Math.abs(rt1.record.x - 0.5) < 0.01 && Math.abs(rt1.record.y - 3.2) < 0.01);
+    assert.equal(rt2.record.x, 120.5);
+
+    repo.close();
+  } finally {
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
+test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-dupe race, SQLite persistence, and break spill/delete', () => {
+  const dbPath = tempDbPath('sim_chest_sync');
+  try {
+    const repo1 = new WorldRepository({ dbPath });
+    const sim1 = new WorldSimulation(repo1);
+
+    // Clear sanctuary floor tiles
+    for (let ty = 1; ty <= 5; ty++) {
+      for (let tx = 0; tx <= 5; tx++) {
+        sim1.setTile(tx, ty, OPEN_DIRT);
+      }
+    }
+
+    const p1 = repo1.createPlayer('Alice', 0.5, 3.2);
+    const p2 = repo1.createPlayer('Bob', 0.5, 3.2);
+    const inbox1: ServerToClientMessage[] = [];
+    const inbox2: ServerToClientMessage[] = [];
+    const rt1 = sim1.attachPlayer(p1.player, p1.rawToken, (m) => inbox1.push(m));
+    const rt2 = sim1.attachPlayer(p2.player, p2.rawToken, (m) => inbox2.push(m));
+
+    // Give Alice a wooden_chest + deterministic items to store
+    rt1.inventoryState.hotbar[5] = { itemId: 'wooden_chest', count: 1 };
+    rt1.inventoryState.inventory.fill(null);
+    rt1.inventoryState.inventory[0] = { itemId: 'dirt_block', count: 10 };
+    rt1.inventoryState.inventory[1] = { itemId: 'stone_block', count: 5 };
+    rt1.inventoryState.inventory[2] = { itemId: 'core_slime', count: 1 }; // boss_core should stay on deposit_all
+    rt2.inventoryState.inventory.fill(null);
+
+    // 1. Place wooden chest at (2, 3) -> both Alice and Bob receive chest_sync
+    inbox1.length = 0;
+    inbox2.length = 0;
+    assert.equal(sim1.handlePlace(p1.player.playerId, 2, 3, 'wooden_chest', 1), true);
+    const chestId = 'chest_2_3';
+    assert.ok(inbox1.some((m) => m.type === 'chest_sync' && m.chest.id === chestId));
+    assert.ok(inbox2.some((m) => m.type === 'chest_sync' && m.chest.id === chestId));
+
+    // 2. Rename with control chars -> sanitized & broadcast to Bob
+    inbox2.length = 0;
+    assert.equal(
+      sim1.handleChestAction(p1.player.playerId, {
+        type: 'chest_action',
+        action: 'rename',
+        chestId,
+        label: '  拠点\u0007倉庫  ',
+      }),
+      true,
+    );
+    const renameSync = inbox2.find((m) => m.type === 'chest_sync' && m.chest.id === chestId);
+    assert.ok(renameSync && renameSync.type === 'chest_sync');
+    assert.equal(renameSync.chest.label, '拠点倉庫');
+
+    // 3. deposit_all moves dirt_block & stone_block, leaves boss_core in Alice's bag
+    inbox2.length = 0;
+    assert.equal(
+      sim1.handleChestAction(p1.player.playerId, {
+        type: 'chest_action',
+        action: 'deposit_all',
+        chestId,
+      }),
+      true,
+    );
+    assert.equal(rt1.inventoryState.inventory[0], null);
+    assert.equal(rt1.inventoryState.inventory[1], null);
+    assert.equal(rt1.inventoryState.inventory[2]?.itemId, 'core_slime');
+    const depSync = inbox2.find((m) => m.type === 'chest_sync' && m.chest.id === chestId);
+    assert.ok(depSync && depSync.type === 'chest_sync');
+    assert.equal(depSync.chest.slots[0]?.itemId, 'dirt_block');
+    assert.equal(depSync.chest.slots[0]?.count, 10);
+    assert.equal(depSync.chest.slots[1]?.itemId, 'stone_block');
+    assert.equal(depSync.chest.slots[1]?.count, 5);
+
+    // 4. Contested anti-duplication race: Bob and Alice both quick_transfer chest slot 1 (stone_block x5)
+    const bobTakes = sim1.handleChestAction(p2.player.playerId, {
+      type: 'chest_action',
+      action: 'quick_transfer',
+      chestId,
+      from: 'chest',
+      index: 1,
+    });
+    const aliceTakes = sim1.handleChestAction(p1.player.playerId, {
+      type: 'chest_action',
+      action: 'quick_transfer',
+      chestId,
+      from: 'chest',
+      index: 1,
+    });
+    assert.equal(bobTakes, true);
+    assert.equal(aliceTakes, false);
+    assert.equal(rt2.inventoryState.inventory[0]?.itemId, 'stone_block');
+    assert.equal(rt2.inventoryState.inventory[0]?.count, 5);
+    assert.equal(sim1.getChest(chestId)?.slots[1], null);
+
+    // 5. Bob swaps stone_block from his bag back into chest slot 2
+    assert.equal(
+      sim1.handleChestAction(p2.player.playerId, {
+        type: 'chest_action',
+        action: 'swap',
+        chestId,
+        a: { container: 'inventory', index: 0 },
+        b: { container: 'chest', index: 2 },
+      }),
+      true,
+    );
+    assert.equal(rt2.inventoryState.inventory[0], null);
+    assert.equal(sim1.getChest(chestId)?.slots[2]?.itemId, 'stone_block');
+    assert.equal(sim1.getChest(chestId)?.slots[2]?.count, 5);
+
+    // 6. Out-of-range player is rejected with TOO_FAR
+    rt2.record.x = 40.5;
+    inbox2.length = 0;
+    assert.equal(
+      sim1.handleChestAction(p2.player.playerId, {
+        type: 'chest_action',
+        action: 'rename',
+        chestId,
+        label: 'Hacked',
+      }),
+      false,
+    );
+    assert.ok(inbox2.some((m) => m.type === 'error' && m.code === 'TOO_FAR'));
+
+    // 7. Persistence across SQLite close & restart
+    sim1.flushAllSync();
+    repo1.close();
+
+    const repo2 = new WorldRepository({ dbPath });
+    const sim2 = new WorldSimulation(repo2);
+    const p1Re = repo2.getPlayerById(p1.player.playerId)!;
+    const inboxRe: ServerToClientMessage[] = [];
+    const rt1Re = sim2.attachPlayer(p1Re, p1.rawToken, (m) => inboxRe.push(m));
+    const reSync = inboxRe.find((m) => m.type === 'chest_sync' && m.chest.id === chestId);
+    assert.ok(reSync && reSync.type === 'chest_sync', 'chest must be streamed on chunk load after restart');
+    assert.equal(reSync.chest.label, '拠点倉庫');
+    assert.equal(reSync.chest.slots[0]?.itemId, 'dirt_block');
+    assert.equal(reSync.chest.slots[0]?.count, 10);
+    assert.equal(reSync.chest.slots[2]?.itemId, 'stone_block');
+    assert.equal(reSync.chest.slots[2]?.count, 5);
+
+    // 8. Breaking chest spills contents as world drops, broadcasts chest_remove, and deletes from SQLite
+    rt1Re.record.x = 1.2;
+    rt1Re.record.y = 3.2;
+    inboxRe.length = 0;
+    sim2.combat.drops.length = 0;
+    for (let i = 0; i < 6; i++) {
+      sim2.handleMine(p1Re.playerId, 2, 3, 120, false);
+      if (getWallId(sim2.getTile(2, 3)) === WallId.None) break;
+    }
+    assert.ok(inboxRe.some((m) => m.type === 'chest_remove' && m.chestId === chestId));
+    assert.ok(sim2.combat.drops.some((d) => d.itemId === 'dirt_block' && d.count === 10));
+    assert.ok(sim2.combat.drops.some((d) => d.itemId === 'stone_block' && d.count === 5));
+    sim2.flushAllSync();
+    repo2.close();
+
+    // Confirm deleted container does NOT resurrect after another restart
+    const repo3 = new WorldRepository({ dbPath });
+    assert.equal(repo3.loadContainersInChunk(0, 0).length, 0);
+    repo3.close();
   } finally {
     cleanupSqliteFiles(dbPath);
   }
