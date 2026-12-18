@@ -41,11 +41,14 @@ export const ONLINE_PROJECTILE_MAX_COUNT = 180;
 export const ONLINE_CHAT_MAX_LENGTH = 160;
 export const ONLINE_CHAT_HISTORY_LIMIT = 40;
 export const ONLINE_CHAT_COOLDOWN_MS = 400;
+export const ONLINE_CHAT_AUTO_HIDE_MS = 8_000;
+export const ONLINE_CHAT_FADE_MS = 800;
 export const ONLINE_WARP_HOME_COOLDOWN_MS = 5_000;
 
 export const DEFAULT_ONLINE_SEED = 20260417;
 export const DEFAULT_SPAWN_X = 0.5;
 export const DEFAULT_SPAWN_Y = 3.2;
+export const SPAWN_PROTECT_HALF_EXTENT = 1;
 
 export const MAX_NICKNAME_LENGTH = 20;
 export const SCHEMA_VERSION = 1;

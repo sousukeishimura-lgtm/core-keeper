@@ -1,6 +1,13 @@
+import {
+  VALID_FOOD_QUALITIES,
+  finiteOr,
+  sanitizeCookedDishData,
+  sanitizeFoodBuffSpec,
+  sanitizeStringArray,
+} from '../../shared/protocol';
 import { getItemDef } from '../data/registry';
 import { ActiveFoodBuff, CookingCodexEntry, WorldMapMarker } from '../types/entity';
-import { CookedDishData, FoodBuffSpec, FoodQuality } from '../types/item';
+import { FoodQuality } from '../types/item';
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
 
@@ -140,7 +147,6 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
 }
 
 const EQUIP_KEYS = ['helmet', 'chest', 'legs', 'offhand', 'ring1', 'ring2'] as const;
-const VALID_FOOD_QUALITIES = new Set<FoodQuality>(['normal', 'rare', 'epic']);
 const VALID_MARKER_KINDS = new Set<WorldMapMarker['kind']>([
   'chest',
   'station',
@@ -150,74 +156,6 @@ const VALID_MARKER_KINDS = new Set<WorldMapMarker['kind']>([
   'ranch',
 ]);
 
-function sanitizeFoodBuffSpec(raw: unknown): FoodBuffSpec {
-  if (!raw || typeof raw !== 'object') return {};
-  const src = raw as Record<string, unknown>;
-  const out: FoodBuffSpec = {};
-  if (typeof src.damagePct === 'number' && Number.isFinite(src.damagePct)) {
-    out.damagePct = src.damagePct;
-  }
-  if (typeof src.miningPct === 'number' && Number.isFinite(src.miningPct)) {
-    out.miningPct = src.miningPct;
-  }
-  if (typeof src.armorFlat === 'number' && Number.isFinite(src.armorFlat)) {
-    out.armorFlat = src.armorFlat;
-  }
-  if (typeof src.moveSpeedPct === 'number' && Number.isFinite(src.moveSpeedPct)) {
-    out.moveSpeedPct = src.moveSpeedPct;
-  }
-  if (typeof src.critPct === 'number' && Number.isFinite(src.critPct)) {
-    out.critPct = src.critPct;
-  }
-  if (typeof src.hpRegenPerSec === 'number' && Number.isFinite(src.hpRegenPerSec)) {
-    out.hpRegenPerSec = src.hpRegenPerSec;
-  }
-  if (typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)) {
-    out.durationSec = Math.max(0, src.durationSec);
-  }
-  return out;
-}
-
-function sanitizeStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const entry of raw) {
-    if (typeof entry === 'string' && entry.length > 0) {
-      out.push(entry);
-    }
-  }
-  return out;
-}
-
-function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.pairKey !== 'string' || obj.pairKey.length === 0) return null;
-  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
-  if (
-    !Array.isArray(obj.ingredientIds) ||
-    obj.ingredientIds.length !== 2 ||
-    typeof obj.ingredientIds[0] !== 'string' ||
-    typeof obj.ingredientIds[1] !== 'string'
-  ) {
-    return null;
-  }
-  const quality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.quality as FoodQuality)
-    ? (obj.quality as FoodQuality)
-    : 'normal';
-  return {
-    pairKey: obj.pairKey,
-    ingredientIds: [obj.ingredientIds[0], obj.ingredientIds[1]],
-    dishName: obj.dishName,
-    quality,
-    dualGoldenBonus: Boolean(obj.dualGoldenBonus),
-    hungerRestore: finiteOr(obj.hungerRestore, 0, 0, 1000),
-    hpRestore: finiteOr(obj.hpRestore, 0, 0, 10000),
-    permanentMaxHpBonus: finiteOr(obj.permanentMaxHpBonus, 0, 0, 1000),
-    permanentHpSourceIds: sanitizeStringArray(obj.permanentHpSourceIds),
-    buffs: sanitizeFoodBuffSpec(obj.buffs),
-  };
-}
 
 function sanitizeActiveFoodBuff(raw: unknown): ActiveFoodBuff | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -323,11 +261,6 @@ function createNormalizedLoadout(raw: unknown): NonNullable<SavedWorldMeta['play
   return loadout;
 }
 
-function finiteOr(val: unknown, fallback: number, min?: number, max?: number): number {
-  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
-  const low = min !== undefined ? Math.max(min, n) : n;
-  return max !== undefined ? Math.min(max, low) : low;
-}
 
 /**
  * Pure defensive normalizer for imported or loaded SavedWorldMeta:

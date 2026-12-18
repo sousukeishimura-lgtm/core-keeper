@@ -102,10 +102,69 @@ export function computeIncomingDamage(params: IncomingDamageParams): IncomingDam
   };
 }
 
+export interface StagedEnemyMultipliers {
+  stage: 0 | 1 | 2 | 3;
+  hpMult: number;
+  damageMult: number;
+  speedMult: number;
+  cooldownMult: number;
+  contactDmgMult: number;
+  attackTokens: number;
+}
+
+export function computeStagedEnemyMultipliers(params: {
+  distFromCore: number;
+  defeatedBossCount: number;
+  hardMode: boolean;
+  onlinePlayerCount?: number;
+}): StagedEnemyMultipliers {
+  const { distFromCore, defeatedBossCount, hardMode, onlinePlayerCount = 1 } = params;
+  let stage: 0 | 1 | 2 | 3 = 0;
+  let hpMult = 0.65;
+  let damageMult = 0.55;
+  let speedMult = 0.85;
+  let cooldownMult = 1.25;
+  let contactDmgMult = 0.5;
+  let attackTokens = 2;
+
+  if (distFromCore >= 1000 || defeatedBossCount >= 6) {
+    stage = 3; hpMult = 1.15; damageMult = 1.1; speedMult = 1.05;
+    cooldownMult = 0.95; contactDmgMult = 0.65; attackTokens = 5;
+  } else if (distFromCore >= 470 || defeatedBossCount >= 3) {
+    stage = 2; hpMult = 1.0; damageMult = 0.95; speedMult = 1.0;
+    cooldownMult = 1.0; contactDmgMult = 0.6; attackTokens = 4;
+  } else if (distFromCore >= 150 || defeatedBossCount >= 1) {
+    stage = 1; hpMult = 0.85; damageMult = 0.75; speedMult = 0.95;
+    cooldownMult = 1.1; contactDmgMult = 0.55; attackTokens = 3;
+  }
+
+  if (hardMode) {
+    hpMult *= 1.5;
+    damageMult *= 1.4;
+    speedMult = Math.max(speedMult, 1.05);
+    attackTokens = 6;
+  }
+  if (onlinePlayerCount > 1) {
+    hpMult *= Math.min(2.2, 1 + 0.3 * (onlinePlayerCount - 1));
+  }
+  return { stage, hpMult, damageMult, speedMult, cooldownMult, contactDmgMult, attackTokens };
+}
+
 /**
  * Exact Section 5.2 Hard Mode scaling: Enemy HP 2.0x, Enemy Damage 2.0x.
+ * When `stageMult` is provided, applies staged distance/progression multipliers instead.
  */
-export function getScaledEnemyStats(def: EnemyDef, hardMode: boolean): { maxHp: number; damage: number } {
+export function getScaledEnemyStats(
+  def: EnemyDef,
+  hardMode: boolean,
+  stageMult?: Pick<StagedEnemyMultipliers, 'hpMult' | 'damageMult'>,
+): { maxHp: number; damage: number } {
+  if (stageMult) {
+    return {
+      maxHp: Math.max(1, Math.round(def.maxHp * stageMult.hpMult)),
+      damage: Math.max(1, Math.round(def.damage * stageMult.damageMult)),
+    };
+  }
   if (!hardMode) {
     return { maxHp: def.maxHp, damage: def.damage };
   }
@@ -171,9 +230,10 @@ export function rescaleEnemyForHardMode(
   enemy: { state: string; hp: number; maxHp: number; damage: number },
   def: EnemyDef,
   hardMode: boolean,
+  stageMult?: Pick<StagedEnemyMultipliers, 'hpMult' | 'damageMult'>,
 ): void {
   if (enemy.state === 'dying') return;
-  const scaled = getScaledEnemyStats(def, hardMode);
+  const scaled = getScaledEnemyStats(def, hardMode, stageMult);
   const ratio = enemy.maxHp > 0 ? Math.max(0, Math.min(1, enemy.hp / enemy.maxHp)) : 1;
   enemy.maxHp = scaled.maxHp;
   enemy.hp = Math.max(1, Math.round(scaled.maxHp * ratio));

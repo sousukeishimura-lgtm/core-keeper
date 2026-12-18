@@ -1,4 +1,8 @@
-import { stepPlayerPositionShared } from '../shared/collision';
+import {
+  isBlockingPlaceableItem,
+  isSpawnProtectedTile,
+  stepPlayerPositionShared,
+} from '../shared/collision';
 import {
   AUTOSAVE_INTERVAL_MS,
   CHUNK_UNLOAD_GRACE_MS,
@@ -13,7 +17,6 @@ import {
   ONLINE_DASH_DURATION_SEC,
   ONLINE_DASH_SPEED_MULTIPLIER,
   ONLINE_MAX_INTERACT_REACH,
-  ONLINE_PLAYER_MAX_HP,
   ONLINE_PLAYER_RADIUS,
   ONLINE_PLAYER_SPEED,
   ONLINE_RESPAWN_INVULN_SEC,
@@ -34,10 +37,15 @@ import {
   OnlinePlayerInventoryState,
   RemotePlayerSnapshot,
   ServerToClientMessage,
+  computeOnlinePlayerCombatStats,
+  finiteOr,
   sanitizeChatText,
   sanitizeChestLabel,
+  sanitizeCookedDishData,
+  sanitizeStringArray,
 } from '../shared/protocol';
 import {
+  MINING_CONFIG,
   createEmptyLoadout,
   createStarterHotbar,
   createStarterInventory,
@@ -86,21 +94,26 @@ function createDefaultOnlineInventoryState(): OnlinePlayerInventoryState {
     selectedHotbarIndex: 0,
     tilesMined: 0,
     blocksPlaced: 0,
+    permanentMaxHpBonus: 0,
+    consumedPermanentHpIds: [],
   };
 }
 
 function sanitizeInventorySlot(raw: unknown): InventorySlot | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Partial<InventorySlot>;
-  if (typeof candidate.itemId !== 'string') return null;
+  if (typeof candidate.itemId !== 'string' || candidate.itemId.length === 0) return null;
   const def = getItemDef(candidate.itemId);
-  if (!def) return null;
+  const sanitizedCooked =
+    candidate.cookedData !== undefined ? sanitizeCookedDishData(candidate.cookedData) : null;
+  if (!def && !sanitizedCooked) return null;
+  const maxStack = def ? def.maxStack : 99;
   const count =
     typeof candidate.count === 'number' && Number.isFinite(candidate.count)
-      ? Math.max(1, Math.min(def.maxStack, Math.floor(candidate.count)))
+      ? Math.max(1, Math.min(maxStack, Math.floor(candidate.count)))
       : 1;
-  const slot: InventorySlot = { itemId: def.id, count };
-  if (typeof def.maxDurability === 'number' && def.maxDurability > 0) {
+  const slot: InventorySlot = { itemId: def ? def.id : candidate.itemId, count };
+  if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
     const reinforced = Boolean(candidate.reinforced);
     const cap = def.maxDurability * (reinforced ? 2 : 1);
     slot.maxDurability = def.maxDurability;
@@ -111,6 +124,9 @@ function sanitizeInventorySlot(raw: unknown): InventorySlot | null {
     if (reinforced && slot.durability > slot.maxDurability) {
       slot.reinforced = true;
     }
+  }
+  if (sanitizedCooked) {
+    slot.cookedData = sanitizedCooked;
   }
   return slot;
 }
@@ -199,6 +215,10 @@ export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventor
     typeof obj.blocksPlaced === 'number' && Number.isFinite(obj.blocksPlaced)
       ? Math.max(0, Math.floor(obj.blocksPlaced))
       : 0;
+  const permanentMaxHpBonus = Math.round(finiteOr(obj.permanentMaxHpBonus, 0, 0, 10000));
+  const consumedPermanentHpIds = Array.from(
+    new Set(sanitizeStringArray(obj.consumedPermanentHpIds)),
+  ).slice(0, 64);
 
   return {
     hotbar,
@@ -208,6 +228,8 @@ export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventor
     selectedHotbarIndex,
     tilesMined,
     blocksPlaced,
+    permanentMaxHpBonus,
+    consumedPermanentHpIds,
   };
 }
 
@@ -224,19 +246,32 @@ function hydrateInventoryFromJson(json: string): OnlinePlayerInventoryState {
   return createDefaultOnlineInventoryState();
 }
 
+function cloneInventorySlot(s: InventorySlot | null): InventorySlot | null {
+  if (!s) return null;
+  const out: InventorySlot = { ...s };
+  if (s.cookedData) {
+    out.cookedData = {
+      ...s.cookedData,
+      ingredientIds: [s.cookedData.ingredientIds[0], s.cookedData.ingredientIds[1]],
+      permanentHpSourceIds: [...s.cookedData.permanentHpSourceIds],
+      buffs: { ...s.cookedData.buffs },
+    };
+  }
+  return out;
+}
+
 function cloneInventoryState(state: OnlinePlayerInventoryState): OnlinePlayerInventoryState {
-  const cloneSlot = (s: InventorySlot | null): InventorySlot | null => (s ? { ...s } : null);
   const cloneLoadout = (l: EquipmentLoadout): EquipmentLoadout => ({
-    helmet: cloneSlot(l.helmet),
-    chest: cloneSlot(l.chest),
-    legs: cloneSlot(l.legs),
-    offhand: cloneSlot(l.offhand),
-    ring1: cloneSlot(l.ring1),
-    ring2: cloneSlot(l.ring2),
+    helmet: cloneInventorySlot(l.helmet),
+    chest: cloneInventorySlot(l.chest),
+    legs: cloneInventorySlot(l.legs),
+    offhand: cloneInventorySlot(l.offhand),
+    ring1: cloneInventorySlot(l.ring1),
+    ring2: cloneInventorySlot(l.ring2),
   });
   return {
-    hotbar: state.hotbar.map(cloneSlot),
-    inventory: state.inventory.map(cloneSlot),
+    hotbar: state.hotbar.map(cloneInventorySlot),
+    inventory: state.inventory.map(cloneInventorySlot),
     loadouts: [
       cloneLoadout(state.loadouts[0]),
       cloneLoadout(state.loadouts[1]),
@@ -246,6 +281,10 @@ function cloneInventoryState(state: OnlinePlayerInventoryState): OnlinePlayerInv
     selectedHotbarIndex: state.selectedHotbarIndex,
     tilesMined: state.tilesMined,
     blocksPlaced: state.blocksPlaced,
+    permanentMaxHpBonus: state.permanentMaxHpBonus ?? 0,
+    consumedPermanentHpIds: state.consumedPermanentHpIds
+      ? [...state.consumedPermanentHpIds]
+      : [],
   };
 }
 
@@ -279,6 +318,7 @@ export interface OnlinePlayerRuntime {
   attackCooldownUntilMs: number;
   lastChatAtMs: number;
   lastWarpAtMs: number;
+  combatView: OnlineCombatPlayerView;
   send: (msg: ServerToClientMessage) => void;
 }
 
@@ -322,6 +362,7 @@ export class WorldSimulation {
   private readonly players = new Map<string, OnlinePlayerRuntime>();
   private readonly dirtyPlayers = new Set<string>();
   private readonly wallDamage = new Map<string, ActiveWallDamage>();
+  private readonly combatViewsBuf: OnlineCombatPlayerView[] = [];
 
   private worldTick: number;
   private greatBarrierUnlocked: boolean;
@@ -355,40 +396,84 @@ export class WorldSimulation {
       {
         getWorldConfig: () => this.worldConfig,
         getSimTimeSec: () => this.simTimeSec,
-        getPlayers: () =>
-          Array.from(this.players.values()).map((rt) => ({
-            playerId: rt.record.playerId,
-            x: rt.record.x,
-            y: rt.record.y,
-            vx: rt.vx,
-            vy: rt.vy,
-            facingX: rt.facingX,
-            facingY: rt.facingY,
-            hp: rt.record.hp,
-            invulnSec: rt.invulnSec,
-            blocking: rt.blocking,
-            dead: rt.record.hp <= 0,
-            attackCooldownUntilMs: rt.attackCooldownUntilMs,
-            swingUntilMs: rt.swingUntilMs,
-          })),
+        getPlayers: () => {
+          this.combatViewsBuf.length = 0;
+          for (const rt of this.players.values()) {
+            this.combatViewsBuf.push(this.refreshCombatView(rt));
+          }
+          return this.combatViewsBuf;
+        },
         getTile: (tx, ty) => this.getTile(tx, ty),
         getLoadedTileFast: (tx, ty) => this.getLoadedTileFast(tx, ty),
-        onPlayerDamaged: (playerId, finalDamage) => {
+        getDefeatedBossCount: () => this.combat.getDefeatedBossIds().length,
+        getOnlinePlayerCount: () => this.players.size,
+        onPlayerDamaged: (playerId) => {
+          this.dirtyPlayers.add(playerId);
+        },
+        onPlayerArmorDamaged: (playerId) => {
           const rt = this.players.get(playerId);
           if (!rt) return;
-          rt.record.hp = Math.max(0, rt.record.hp - finalDamage);
-          rt.invulnSec = Math.max(rt.invulnSec, 0.55);
-          this.dirtyPlayers.add(playerId);
+          const idx = Math.max(0, Math.min(2, rt.inventoryState.activeLoadoutIndex));
+          const loadout = rt.inventoryState.loadouts[idx];
+          let changed = false;
+          for (const key of ['helmet', 'chest', 'legs'] as const) {
+            const slot = loadout[key];
+            if (slot && typeof slot.durability === 'number' && slot.durability > 0) {
+              consumeSlotDurability(slot, 1);
+              changed = true;
+            }
+          }
+          if (changed) {
+            const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+            if (rt.record.hp > stats.maxHp) rt.record.hp = stats.maxHp;
+            rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
+            this.dirtyPlayers.add(playerId);
+            rt.send({ type: 'inventory_sync', inventoryState: cloneInventoryState(rt.inventoryState) });
+          }
+        },
+        onPlayerShieldBlocked: (playerId) => {
+          const rt = this.players.get(playerId);
+          if (!rt) return;
+          const idx = Math.max(0, Math.min(2, rt.inventoryState.activeLoadoutIndex));
+          const offhand = rt.inventoryState.loadouts[idx].offhand;
+          if (!offhand) return;
+          const def = getItemDef(offhand.itemId);
+          if (!def || (def.category !== 'shield' && !(def.blockReduction && def.blockReduction > 0))) return;
+          if (typeof offhand.durability === 'number' && offhand.durability > 0) {
+            consumeSlotDurability(offhand, 1);
+            if (offhand.durability <= 0) {
+              rt.blocking = false;
+            }
+            rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
+            this.dirtyPlayers.add(playerId);
+            rt.send({ type: 'inventory_sync', inventoryState: cloneInventoryState(rt.inventoryState) });
+          }
+        },
+        onPlayerWeaponUsed: (playerId) => {
+          const rt = this.players.get(playerId);
+          if (!rt) return;
+          const sel = rt.inventoryState.hotbar[rt.inventoryState.selectedHotbarIndex];
+          if (!sel) return;
+          const def = getItemDef(sel.itemId);
+          if (def?.category === 'weapon' && typeof sel.durability === 'number' && sel.durability > 0) {
+            consumeSlotDurability(sel, 1);
+            rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
+            this.dirtyPlayers.add(playerId);
+            rt.send({ type: 'inventory_sync', inventoryState: cloneInventoryState(rt.inventoryState) });
+          }
         },
         onPlayerPickupItem: (playerId, itemId, count) => {
           const rt = this.players.get(playerId);
-          if (!rt || !itemId || !(count > 0)) return;
-          const rem = addItemToSlots(rt.inventoryState.hotbar, itemId, count);
+          if (!rt || !itemId || !(count > 0)) return count;
+          let rem = addItemToSlots(rt.inventoryState.hotbar, itemId, count);
           if (rem > 0) {
-            addItemToSlots(rt.inventoryState.inventory, itemId, rem);
+            rem = addItemToSlots(rt.inventoryState.inventory, itemId, rem);
           }
-          rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
-          this.dirtyPlayers.add(playerId);
+          if (rem < count) {
+            rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
+            this.dirtyPlayers.add(playerId);
+          }
+          return rem;
         },
         onDefeatedBossChanged: () => {
           this.dirtyMeta = true;
@@ -403,6 +488,56 @@ export class WorldSimulation {
       },
       initialDefeatedBossIds,
     );
+  }
+
+  private createCombatView(rt: OnlinePlayerRuntime): OnlineCombatPlayerView {
+    return {
+      playerId: rt.record.playerId,
+      x: rt.record.x,
+      y: rt.record.y,
+      vx: rt.vx,
+      vy: rt.vy,
+      facingX: rt.facingX,
+      facingY: rt.facingY,
+      get hp() {
+        return rt.record.hp;
+      },
+      set hp(v: number) {
+        rt.record.hp = v;
+      },
+      get invulnSec() {
+        return rt.invulnSec;
+      },
+      set invulnSec(v: number) {
+        rt.invulnSec = v;
+      },
+      blocking: rt.blocking,
+      dead: rt.record.hp <= 0,
+      armor: 0,
+      hasShield: false,
+      blockReduction: 0,
+      attackCooldownUntilMs: rt.attackCooldownUntilMs,
+      swingUntilMs: rt.swingUntilMs,
+    };
+  }
+
+  private refreshCombatView(rt: OnlinePlayerRuntime): OnlineCombatPlayerView {
+    const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    const v = rt.combatView;
+    v.x = rt.record.x;
+    v.y = rt.record.y;
+    v.vx = rt.vx;
+    v.vy = rt.vy;
+    v.facingX = rt.facingX;
+    v.facingY = rt.facingY;
+    v.blocking = rt.blocking && stats.hasShield && rt.record.hp > 0;
+    v.dead = rt.record.hp <= 0;
+    v.armor = stats.armor;
+    v.hasShield = stats.hasShield;
+    v.blockReduction = stats.blockReduction;
+    v.attackCooldownUntilMs = rt.attackCooldownUntilMs;
+    v.swingUntilMs = rt.swingUntilMs;
+    return v;
   }
 
   public getSeed(): number {
@@ -511,6 +646,11 @@ export class WorldSimulation {
     runtime.inputQueue.length = 0;
     runtime.send = send;
 
+    const rebindStats = computeOnlinePlayerCombatStats(runtime.inventoryState);
+    if (runtime.record.hp > rebindStats.maxHp) {
+      runtime.record.hp = rebindStats.maxHp;
+    }
+
     send({
       type: 'welcome',
       playerId: runtime.record.playerId,
@@ -521,7 +661,7 @@ export class WorldSimulation {
       x: runtime.record.x,
       y: runtime.record.y,
       hp: runtime.record.hp,
-      maxHp: ONLINE_PLAYER_MAX_HP,
+      maxHp: rebindStats.maxHp,
       color: runtime.color,
       onlineCount: this.players.size,
       dead: runtime.record.hp <= 0,
@@ -544,9 +684,12 @@ export class WorldSimulation {
     }
 
     const inventoryState = hydrateInventoryFromJson(record.inventoryJson);
+    const stats = computeOnlinePlayerCombatStats(inventoryState);
+    const clampedHp = Math.min(Math.max(0, record.hp), stats.maxHp);
     const runtime: OnlinePlayerRuntime = {
       record: {
         ...record,
+        hp: clampedHp,
         inventoryJson: JSON.stringify(inventoryState),
         lastSeenAt: Date.now(),
       },
@@ -568,8 +711,10 @@ export class WorldSimulation {
       attackCooldownUntilMs: 0,
       lastChatAtMs: 0,
       lastWarpAtMs: 0,
+      combatView: null as unknown as OnlineCombatPlayerView,
       send,
     };
+    runtime.combatView = this.createCombatView(runtime);
 
     this.players.set(record.playerId, runtime);
     this.dirtyPlayers.add(record.playerId);
@@ -585,7 +730,7 @@ export class WorldSimulation {
       x: runtime.record.x,
       y: runtime.record.y,
       hp: runtime.record.hp,
-      maxHp: ONLINE_PLAYER_MAX_HP,
+      maxHp: stats.maxHp,
       color: runtime.color,
       onlineCount: this.players.size,
       dead: runtime.record.hp <= 0,
@@ -645,9 +790,20 @@ export class WorldSimulation {
     if (!runtime) return false;
     const clean = sanitizeOnlineInventoryState(rawState);
     if (!clean) return false;
-    // Preserve server-tracked counters so clients cannot spoof stats
+    // Preserve server-tracked counters & permanent bonuses so clients cannot spoof stats
     clean.tilesMined = runtime.inventoryState.tilesMined;
     clean.blocksPlaced = runtime.inventoryState.blocksPlaced;
+    clean.permanentMaxHpBonus = runtime.inventoryState.permanentMaxHpBonus ?? 0;
+    clean.consumedPermanentHpIds = runtime.inventoryState.consumedPermanentHpIds
+      ? [...runtime.inventoryState.consumedPermanentHpIds]
+      : [];
+    const stats = computeOnlinePlayerCombatStats(clean);
+    if (runtime.record.hp > stats.maxHp) {
+      runtime.record.hp = stats.maxHp;
+    }
+    if (!stats.hasShield) {
+      runtime.blocking = false;
+    }
     runtime.inventoryState = clean;
     runtime.record.inventoryJson = JSON.stringify(clean);
     this.dirtyPlayers.add(playerId);
@@ -689,14 +845,28 @@ export class WorldSimulation {
     nowMs = Date.now(),
   ): boolean {
     const runtime = this.players.get(playerId);
-    if (!runtime) return false;
+    if (!runtime || runtime.record.hp <= 0) return false;
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
 
     const dist = Math.hypot(tx + 0.5 - runtime.record.x, ty + 0.5 - runtime.record.y);
     if (dist > ONLINE_MAX_INTERACT_REACH) return false;
 
     runtime.swingUntilMs = nowMs + 220;
-    const clampedPower = Math.max(4, Math.min(250, Number.isFinite(requestedPower) ? requestedPower : 42));
+    const selSlot = runtime.inventoryState.hotbar[runtime.inventoryState.selectedHotbarIndex];
+    const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
+    const selBroken = selSlot?.durability !== undefined && selSlot.durability <= 0;
+    const effectiveBareHand =
+      Boolean(bareHand) || selBroken || !selDef || selDef.category !== 'tool';
+    let serverMaxPower = 12;
+    if (!effectiveBareHand && selDef && typeof selDef.miningDamage === 'number') {
+      const reinforceMult = selSlot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+      // Allow buff margin (talents/food) while blocking broken-tool high-power spoofing
+      serverMaxPower = Math.max(12, Math.round(selDef.miningDamage * reinforceMult * 1.6));
+    }
+    const clampedPower = Math.max(
+      4,
+      Math.min(serverMaxPower, Number.isFinite(requestedPower) ? requestedPower : serverMaxPower),
+    );
     const cell = this.getTile(tx, ty);
     const result = applyMiningHit(
       tx,
@@ -704,7 +874,7 @@ export class WorldSimulation {
       cell,
       this.wallDamage,
       clampedPower,
-      Boolean(bareHand),
+      effectiveBareHand,
       this.simTimeSec,
       this.greatBarrierUnlocked,
     );
@@ -717,12 +887,8 @@ export class WorldSimulation {
 
     if (!result.resisted) {
       // Server-side tool durability consumption & loot persistence
-      if (!bareHand) {
-        const selSlot = runtime.inventoryState.hotbar[runtime.inventoryState.selectedHotbarIndex];
-        const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
-        if (selSlot && selDef?.category === 'tool' && typeof selDef.miningDamage === 'number') {
-          consumeSlotDurability(selSlot, 1);
-        }
+      if (!effectiveBareHand && selSlot && selDef?.category === 'tool' && typeof selDef.miningDamage === 'number') {
+        consumeSlotDurability(selSlot, 1);
       }
       if (result.destroyed) {
         runtime.inventoryState.tilesMined += 1;
@@ -742,9 +908,12 @@ export class WorldSimulation {
           this.broadcastTileDelta(tx, ty, { type: 'chest_remove', chestId });
         }
         for (const drop of result.drops) {
-          const rem = addItemToSlots(runtime.inventoryState.hotbar, drop.itemId, drop.count);
+          let rem = addItemToSlots(runtime.inventoryState.hotbar, drop.itemId, drop.count);
           if (rem > 0) {
-            addItemToSlots(runtime.inventoryState.inventory, drop.itemId, rem);
+            rem = addItemToSlots(runtime.inventoryState.inventory, drop.itemId, rem);
+          }
+          if (rem > 0) {
+            this.combat.spawnWorldDrop(tx + 0.5, ty + 0.5, drop.itemId, rem);
           }
         }
       }
@@ -785,7 +954,7 @@ export class WorldSimulation {
     nowMs = Date.now(),
   ): boolean {
     const runtime = this.players.get(playerId);
-    if (!runtime) return false;
+    if (!runtime || runtime.record.hp <= 0) return false;
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
     if (typeof itemId !== 'string' || itemId.length === 0 || itemId.length > 64) return false;
 
@@ -802,6 +971,15 @@ export class WorldSimulation {
     );
 
     const cell = this.getTile(tx, ty);
+    if (isBlockingPlaceableItem(itemId, cell) && isSpawnProtectedTile(tx, ty)) {
+      runtime.send({
+        type: 'error',
+        code: 'SPAWN_PROTECTED',
+        message: 'リスポーン地点の周辺には通行を塞ぐブロックを設置できません',
+      });
+      return false;
+    }
+
     const res = tryPlaceItemAt(cell, itemId, isOverlappingAnyPlayer);
     if (!res.placed || res.newCell === cell) {
       return false;
@@ -864,7 +1042,7 @@ export class WorldSimulation {
 
   public handleChestOpen(playerId: string, chestId: string): boolean {
     const rt = this.players.get(playerId);
-    if (!rt) return false;
+    if (!rt || rt.record.hp <= 0) return false;
     const chest = this.getOrEnsureChest(chestId);
     if (!chest) return false;
     const dist = Math.hypot(chest.tx + 0.5 - rt.record.x, chest.ty + 0.5 - rt.record.y);
@@ -886,7 +1064,7 @@ export class WorldSimulation {
 
   public handleChestAction(playerId: string, msg: ChestActionMessage): boolean {
     const rt = this.players.get(playerId);
-    if (!rt) return false;
+    if (!rt || rt.record.hp <= 0) return false;
     const chest = this.getOrEnsureChest(msg.chestId);
     if (!chest) return false;
     const dist = Math.hypot(chest.tx + 0.5 - rt.record.x, chest.ty + 0.5 - rt.record.y);
@@ -1013,6 +1191,78 @@ export class WorldSimulation {
     return chestChanged || invChanged;
   }
 
+  public handleUseItem(
+    playerId: string,
+    container: 'hotbar' | 'inventory',
+    index: number,
+  ): boolean {
+    const rt = this.players.get(playerId);
+    if (!rt || rt.record.hp <= 0) return false;
+    if (container !== 'hotbar' && container !== 'inventory') return false;
+    const slots = container === 'hotbar' ? rt.inventoryState.hotbar : rt.inventoryState.inventory;
+    if (!Number.isInteger(index) || index < 0 || index >= slots.length) return false;
+
+    const slot = slots[index];
+    if (!slot || slot.count <= 0) return false;
+    const def = getItemDef(slot.itemId);
+    const cooked = slot.cookedData;
+
+    const hpRestore = cooked ? cooked.hpRestore : def?.hpRestore ?? 0;
+    const hungerRestore = cooked ? cooked.hungerRestore : def?.hungerRestore ?? 0;
+    const hasPermOnce = Boolean(
+      (cooked && cooked.permanentMaxHpBonus > 0 && cooked.permanentHpSourceIds.length > 0) ||
+        (def?.permanentMaxHpOnce && def.permanentMaxHpOnce > 0),
+    );
+    if (!cooked && hpRestore <= 0 && hungerRestore <= 0 && !hasPermOnce) {
+      return false;
+    }
+
+    const consumed = new Set<string>(rt.inventoryState.consumedPermanentHpIds ?? []);
+    let permDelta = 0;
+    if (cooked && cooked.permanentMaxHpBonus > 0 && cooked.permanentHpSourceIds.length > 0) {
+      const unconsumedIds = cooked.permanentHpSourceIds.filter((id) => !consumed.has(id));
+      if (unconsumedIds.length > 0) {
+        let summed = 0;
+        for (const id of unconsumedIds) {
+          summed += getItemDef(id)?.permanentMaxHpOnce ?? 0;
+          consumed.add(id);
+        }
+        permDelta += summed > 0 ? summed : cooked.permanentMaxHpBonus;
+      }
+    } else if (def && def.permanentMaxHpOnce && def.permanentMaxHpOnce > 0 && !consumed.has(def.id)) {
+      permDelta += def.permanentMaxHpOnce;
+      consumed.add(def.id);
+    }
+
+    if (permDelta > 0) {
+      rt.inventoryState.permanentMaxHpBonus =
+        Math.round(finiteOr(rt.inventoryState.permanentMaxHpBonus, 0, 0, 10000)) +
+        Math.round(permDelta);
+      rt.inventoryState.consumedPermanentHpIds = Array.from(consumed).slice(0, 64);
+    }
+
+    const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    if (hpRestore > 0 || permDelta > 0) {
+      rt.record.hp = Math.min(
+        stats.maxHp,
+        rt.record.hp + Math.round(hpRestore) + Math.round(permDelta),
+      );
+    }
+
+    slot.count -= 1;
+    if (slot.count <= 0) {
+      slots[index] = null;
+    }
+
+    rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
+    this.dirtyPlayers.add(playerId);
+    rt.send({
+      type: 'inventory_sync',
+      inventoryState: cloneInventoryState(rt.inventoryState),
+    });
+    return true;
+  }
+
   public handleAttack(
     playerId: string,
     aimX: number,
@@ -1025,22 +1275,13 @@ export class WorldSimulation {
     const heldSlot = rt.inventoryState.hotbar[rt.inventoryState.selectedHotbarIndex];
     const validItemId =
       requestedItemId && heldSlot?.itemId === requestedItemId ? requestedItemId : heldSlot?.itemId;
-    const view: OnlineCombatPlayerView = {
-      playerId: rt.record.playerId,
-      x: rt.record.x,
-      y: rt.record.y,
-      vx: rt.vx,
-      vy: rt.vy,
-      facingX: rt.facingX,
-      facingY: rt.facingY,
-      hp: rt.record.hp,
-      invulnSec: rt.invulnSec,
-      blocking: rt.blocking,
-      dead: rt.record.hp <= 0,
-      attackCooldownUntilMs: rt.attackCooldownUntilMs,
-      swingUntilMs: rt.swingUntilMs,
-    };
-    const attacked = this.combat.tryPlayerAttack(view, aimX, aimY, validItemId, nowMs);
+    const broken = Boolean(heldSlot && heldSlot.durability !== undefined && heldSlot.durability <= 0);
+    const reinforced = Boolean(heldSlot?.reinforced);
+    const view = this.refreshCombatView(rt);
+    const attacked = this.combat.tryPlayerAttack(view, aimX, aimY, validItemId, nowMs, {
+      broken,
+      reinforced,
+    });
     if (attacked) {
       rt.facingX = view.facingX;
       rt.facingY = view.facingY;
@@ -1053,13 +1294,15 @@ export class WorldSimulation {
   public handleBlock(playerId: string, active: boolean): void {
     const rt = this.players.get(playerId);
     if (!rt) return;
-    rt.blocking = Boolean(active) && rt.record.hp > 0;
+    const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    rt.blocking = Boolean(active) && rt.record.hp > 0 && stats.hasShield;
   }
 
   public handleRespawn(playerId: string, nowMs = Date.now()): boolean {
     const rt = this.players.get(playerId);
-    if (!rt) return false;
-    rt.record.hp = ONLINE_PLAYER_MAX_HP;
+    if (!rt || rt.record.hp > 0) return false;
+    const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    rt.record.hp = stats.maxHp;
     rt.record.x = DEFAULT_SPAWN_X;
     rt.record.y = DEFAULT_SPAWN_Y;
     rt.record.lastSeenAt = nowMs;
@@ -1339,6 +1582,7 @@ export class WorldSimulation {
         }
 
         const viewerAllies = allAllies.filter((a) => a.playerId !== viewer.record.playerId);
+        const selfStats = computeOnlinePlayerCombatStats(viewer.inventoryState);
         viewer.send({
           type: 'state_snapshot',
           tick: this.worldTick,
@@ -1346,11 +1590,15 @@ export class WorldSimulation {
             x: viewer.record.x,
             y: viewer.record.y,
             hp: viewer.record.hp,
-            maxHp: ONLINE_PLAYER_MAX_HP,
+            maxHp: selfStats.maxHp,
             lastProcessedSeq: viewer.lastProcessedSeq,
             blocking: viewer.blocking,
             dead: viewer.record.hp <= 0,
             invuln: viewer.invulnSec > 0,
+            armor: selfStats.armor,
+            hasShield: selfStats.hasShield,
+            blockReduction: selfStats.blockReduction,
+            permanentMaxHpBonus: selfStats.permanentMaxHpBonus,
           },
           players: visibleRemotes,
           allies: viewerAllies,

@@ -1,5 +1,11 @@
+import { getItemDef, getOverlayDef } from '../src/data/registry';
 import { GroundId, OverlayId, WallId, getGroundId, getOverlayId, getWallId } from '../src/types/world';
-import { ONLINE_PLAYER_RADIUS } from './constants';
+import {
+  DEFAULT_SPAWN_X,
+  DEFAULT_SPAWN_Y,
+  ONLINE_PLAYER_RADIUS,
+  SPAWN_PROTECT_HALF_EXTENT,
+} from './constants';
 
 export type TileLookupFn = (tx: number, ty: number) => number;
 
@@ -127,3 +133,38 @@ export function stepPlayerPositionShared(
 
   return { x: nextX, y: nextY, collidedX, collidedY };
 }
+
+export function isSpawnProtectedTile(tx: number, ty: number): boolean {
+  if (tx === 0 && ty === 0) return true;
+  return (
+    Math.abs(tx - Math.floor(DEFAULT_SPAWN_X)) <= SPAWN_PROTECT_HALF_EXTENT &&
+    Math.abs(ty - Math.floor(DEFAULT_SPAWN_Y)) <= SPAWN_PROTECT_HALF_EXTENT
+  );
+}
+
+/**
+ * Returns true if placing `itemId` onto `existingCell` would block player movement
+ * (bombs, chests, stations, wall-forming blocks, or overlays flagged with blocksMovement).
+ * Torches, wires, conveyors, pressure plates, levers, bridges, and void/water fill return false.
+ */
+export function isBlockingPlaceableItem(itemId: string, existingCell?: number): boolean {
+  const def = getItemDef(itemId);
+  if (!def) return false;
+  if (def.category === 'bomb' || def.category === 'chest' || def.category === 'station') {
+    return true;
+  }
+  if (def.category === 'block') {
+    if (existingCell !== undefined) {
+      const groundId = getGroundId(existingCell);
+      if (groundId === GroundId.Void || groundId === GroundId.Water) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (def.placeOverlayId !== undefined) {
+    return Boolean(getOverlayDef(def.placeOverlayId)?.blocksMovement);
+  }
+  return false;
+}
+

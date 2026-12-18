@@ -1,9 +1,7 @@
 import { canOccupyShared } from '../shared/collision';
 import {
-  ONLINE_DEFAULT_SHIELD_BLOCK_REDUCTION,
   ONLINE_DROP_LIFETIME_SEC,
   ONLINE_DROP_MAX_COUNT,
-  ONLINE_MAX_ATTACK_TOKENS,
   ONLINE_PLAYER_INVULN_SEC,
   ONLINE_PLAYER_RADIUS,
   ONLINE_PROJECTILE_MAX_COUNT,
@@ -21,8 +19,10 @@ import { ALL_BOSSES, getEnemyDef, getItemDef } from '../src/data/registry';
 import {
   BOSS_LEASH_HOME_DIST,
   BOSS_LEASH_PLAYER_DIST,
+  type StagedEnemyMultipliers,
   computeIncomingDamage,
   computeOutgoingDamage,
+  computeStagedEnemyMultipliers,
   getScaledEnemyStats,
   rollEnemyDrops,
 } from '../src/simulation/CombatSystem';
@@ -52,6 +52,9 @@ export interface OnlineCombatPlayerView {
   invulnSec: number;
   blocking: boolean;
   dead: boolean;
+  armor: number;
+  hasShield: boolean;
+  blockReduction: number;
   attackCooldownUntilMs: number;
   swingUntilMs: number;
 }
@@ -66,8 +69,13 @@ export interface OnlineCombatHost {
   getPlayers: () => Iterable<OnlineCombatPlayerView>;
   getTile: (tx: number, ty: number) => number;
   getLoadedTileFast: (tx: number, ty: number) => number;
+  getDefeatedBossCount?: () => number;
+  getOnlinePlayerCount?: () => number;
   onPlayerDamaged: (playerId: string, finalDamage: number, blocked: boolean) => void;
-  onPlayerPickupItem: (playerId: string, itemId: string, count: number) => void;
+  onPlayerArmorDamaged?: (playerId: string) => void;
+  onPlayerShieldBlocked?: (playerId: string) => void;
+  onPlayerWeaponUsed?: (playerId: string) => void;
+  onPlayerPickupItem: (playerId: string, itemId: string, count: number) => number;
   onDefeatedBossChanged: () => void;
   broadcastEventAt: (x: number, y: number, event: CombatEventMessage) => void;
   sendEventToPlayer: (playerId: string, event: CombatEventMessage) => void;
@@ -104,9 +112,24 @@ export class OnlineCombatSystem {
     return count;
   }
 
+  private getStageMultipliers(x: number, y: number): StagedEnemyMultipliers {
+    const defeatedBossCount = this.host.getDefeatedBossCount
+      ? this.host.getDefeatedBossCount()
+      : this.defeatedBossIds.size;
+    const onlinePlayerCount = this.host.getOnlinePlayerCount
+      ? this.host.getOnlinePlayerCount()
+      : 1;
+    return computeStagedEnemyMultipliers({
+      distFromCore: Math.hypot(x, y),
+      defeatedBossCount,
+      hardMode: Boolean(this.host.getWorldConfig().hardMode),
+      onlinePlayerCount,
+    });
+  }
+
   public spawnWorldDrop(x: number, y: number, itemId: string, count: number): void {
     if (count <= 0) return;
-    if (this.drops.length >= 200) return;
+    if (this.drops.length >= ONLINE_DROP_MAX_COUNT) return;
     this.drops.push({
       id: this.nextDropId++,
       itemId,
@@ -124,17 +147,13 @@ export class OnlineCombatSystem {
     this.initialMobsSeeded = true;
 
     const slimeDef = getEnemyDef('slime_ling');
-    const bruteDef = getEnemyDef('cavern_brute') ?? slimeDef;
     if (!slimeDef) return;
 
-    const spots: { x: number; y: number; def: EnemyDef }[] = [
-      { x: 14, y: 10, def: slimeDef },
-      { x: -14, y: 12, def: slimeDef },
-      { x: 8, y: -16, def: slimeDef },
-      { x: -16, y: -12, def: slimeDef },
-      { x: 18, y: -6, def: slimeDef },
-      { x: -8, y: 17, def: slimeDef },
-      { x: 15, y: -14, def: bruteDef ?? slimeDef },
+    const spots: { x: number; y: number }[] = [
+      { x: 18, y: 8 },
+      { x: -18, y: 10 },
+      { x: 10, y: -17 },
+      { x: -16, y: -12 },
     ];
     const offsets: readonly [number, number][] = [
       [0, 0], [1, 0], [-1, 0], [0, 1], [0, -1],
@@ -144,9 +163,10 @@ export class OnlineCombatSystem {
       for (const [ox, oy] of offsets) {
         const tx = spot.x + ox;
         const ty = spot.y + oy;
-        if (Math.hypot(tx + 0.5, ty + 0.5) <= 12) continue;
+        const dist = Math.hypot(tx + 0.5, ty + 0.5);
+        if (dist < 15) continue;
         if (isTileWalkable(this.host.getTile(tx, ty))) {
-          this.spawnEnemy(spot.def, tx + 0.5, ty + 0.5);
+          this.spawnEnemy(slimeDef, tx + 0.5, ty + 0.5);
           break;
         }
       }
@@ -154,7 +174,8 @@ export class OnlineCombatSystem {
   }
 
   public spawnEnemy(def: EnemyDef, x: number, y: number): EnemyInstance {
-    const scaled = getScaledEnemyStats(def, Boolean(this.host.getWorldConfig().hardMode));
+    const stageMult = this.getStageMultipliers(x, y);
+    const scaled = getScaledEnemyStats(def, Boolean(this.host.getWorldConfig().hardMode), stageMult);
     const inst: EnemyInstance = {
       uid: this.nextEnemyUid++,
       defId: def.id,
@@ -165,7 +186,7 @@ export class OnlineCombatSystem {
       vx: 0, vy: 0,
       hp: scaled.maxHp, maxHp: scaled.maxHp,
       damage: scaled.damage, armor: def.armor,
-      speed: def.speed, radius: def.radius,
+      speed: def.speed * stageMult.speedMult, radius: def.radius,
       state: 'idle', stateTimer: 0,
       cooldownTimer: 0.45 + Math.random() * 0.85,
       hitFlashTimer: 0, dyingTimer: 0,
@@ -318,6 +339,8 @@ export class OnlineCombatSystem {
         continue;
       }
 
+      const stageMult = this.getStageMultipliers(e.x, e.y);
+
       if (e.state === 'attack') {
         e.stateTimer -= dt;
         const nextX = e.x + e.vx * dt;
@@ -332,7 +355,9 @@ export class OnlineCombatSystem {
           }
         }
         if (e.stateTimer <= 0) {
-          e.state = 'recover'; e.stateTimer = 0.35; e.cooldownTimer = def.attackCooldownSec;
+          e.state = 'recover';
+          e.stateTimer = 0.35;
+          e.cooldownTimer = def.attackCooldownSec * stageMult.cooldownMult;
         }
         continue;
       }
@@ -348,7 +373,7 @@ export class OnlineCombatSystem {
         const canAttack =
           dist <= def.attackRange &&
           e.cooldownTimer <= 0 &&
-          (e.isBoss || activeAttackTokens < ONLINE_MAX_ATTACK_TOKENS);
+          (e.isBoss || activeAttackTokens < stageMult.attackTokens);
 
         if (canAttack) {
           e.state = 'windup'; e.stateTimer = def.windupSec;
@@ -371,6 +396,32 @@ export class OnlineCombatSystem {
           targetVy = (ny * 0.75 + Math.sin(e.orbitAngle) * 0.45) * e.speed;
         }
 
+        // Zero-allocation scalar soft separation force so packs fan out and flank instead of stacking
+        let sepX = 0;
+        let sepY = 0;
+        for (let j = 0; j < this.enemies.length; j++) {
+          if (j === i) continue;
+          const other = this.enemies[j];
+          if (other.state === 'dying') continue;
+          const ox = e.x - other.x;
+          const oy = e.y - other.y;
+          const minDist = e.radius + other.radius + 0.35;
+          const dSq = ox * ox + oy * oy;
+          if (dSq < minDist * minDist) {
+            if (dSq > 1e-6) {
+              const d = Math.sqrt(dSq);
+              const push = ((minDist - d) / minDist) * 2.8;
+              sepX += (ox / d) * push;
+              sepY += (oy / d) * push;
+            } else {
+              sepX += (i & 1 ? 1 : -1) * 1.2;
+              sepY += (i & 2 ? 1 : -1) * 1.2;
+            }
+          }
+        }
+        targetVx += sepX;
+        targetVy += sepY;
+
         e.vx += (targetVx - e.vx) * 0.25;
         e.vy += (targetVy - e.vy) * 0.25;
 
@@ -386,7 +437,7 @@ export class OnlineCombatSystem {
         for (const p of alivePlayers) {
           if (p.invulnSec > 0) continue;
           if (Math.hypot(p.x - e.x, p.y - e.y) <= e.radius + ONLINE_PLAYER_RADIUS + 0.12) {
-            this.applyDamageToPlayer(p, Math.round(e.damage * 0.75), false);
+            this.applyDamageToPlayer(p, Math.max(1, Math.round(e.damage * stageMult.contactDmgMult)), false);
           }
         }
       } else {
@@ -420,9 +471,27 @@ export class OnlineCombatSystem {
         this.spawnProjectile(false, e.x, e.y, Math.cos(a) * 9.8, Math.sin(a) * 9.8, e.damage, 0.34, def.accentHex);
       }
     } else if (e.policy === 'boss_slime') {
-      if (this.canEnemyOccupy(e.telegraphX, e.telegraphY, e.radius * 0.65)) {
-        e.x = e.telegraphX; e.y = e.telegraphY;
+      const occR = e.radius * 0.65;
+      let landX = e.x;
+      let landY = e.y;
+      if (this.canEnemyOccupy(e.telegraphX, e.telegraphY, occR)) {
+        landX = e.telegraphX;
+        landY = e.telegraphY;
+      } else {
+        const steps = 8;
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          const cx = e.x + (e.telegraphX - e.x) * t;
+          const cy = e.y + (e.telegraphY - e.y) * t;
+          if (this.canEnemyOccupy(cx, cy, occR)) {
+            landX = cx;
+            landY = cy;
+          } else {
+            break;
+          }
+        }
       }
+      e.x = landX; e.y = landY;
       e.vx = 0; e.vy = 0; e.stateTimer = 0.22;
       for (const p of alivePlayers) {
         if (Math.hypot(p.x - e.x, p.y - e.y) <= e.telegraphRadius) {
@@ -492,21 +561,33 @@ export class OnlineCombatSystem {
         d.y += (dy / Math.max(0.05, dist)) * pull * dt;
       }
       if (dist < 0.6) {
-        const picked = this.drops.splice(i, 1)[0];
-        this.host.onPlayerPickupItem(p.playerId, picked.itemId, picked.count);
-        this.host.sendEventToPlayer(p.playerId, {
-          type: 'combat_event', kind: 'pickup', x: picked.x, y: picked.y,
-          itemId: picked.itemId, count: picked.count, actorId: p.playerId,
-        });
+        const rem = this.host.onPlayerPickupItem(p.playerId, d.itemId, d.count);
+        const pickedCount = d.count - rem;
+        if (pickedCount > 0) {
+          this.host.sendEventToPlayer(p.playerId, {
+            type: 'combat_event', kind: 'pickup', x: d.x, y: d.y,
+            itemId: d.itemId, count: pickedCount, actorId: p.playerId,
+          });
+        }
+        if (rem <= 0) {
+          this.drops.splice(i, 1);
+        } else {
+          d.count = rem;
+        }
       }
     }
   }
 
   public tryPlayerAttack(
-    player: OnlineCombatPlayerView, aimX: number, aimY: number, itemId: string | undefined, nowMs: number,
+    player: OnlineCombatPlayerView,
+    aimX: number,
+    aimY: number,
+    itemId: string | undefined,
+    nowMs: number,
+    opts?: { broken?: boolean; reinforced?: boolean },
   ): boolean {
     if (player.dead || player.hp <= 0 || nowMs < player.attackCooldownUntilMs) return false;
-    const item = itemId ? getItemDef(itemId) : undefined;
+    const item = !opts?.broken && itemId ? getItemDef(itemId) : undefined;
     const isWeapon = item?.category === 'weapon';
     const baseDamage = isWeapon && item?.attackDamage ? Math.min(450, item.attackDamage) : 6;
     const critChance = isWeapon && item?.critChance ? Math.min(0.85, item.critChance) : 0.05;
@@ -520,8 +601,9 @@ export class OnlineCombatSystem {
     if (isWeapon && item?.isRanged) {
       player.attackCooldownUntilMs = nowMs + cooldownMs;
       player.swingUntilMs = nowMs + Math.round(cooldownMs * 0.75);
-      const roll = computeOutgoingDamage({ baseDamage, critChance });
+      const roll = computeOutgoingDamage({ baseDamage, critChance, reinforced: opts?.reinforced });
       this.spawnProjectile(true, player.x + nx * 0.5, player.y + ny * 0.5, nx * 13.5, ny * 13.5, roll.damage, 0.26, item.accentHex, roll.isCrit);
+      this.host.onPlayerWeaponUsed?.(player.playerId);
       this.host.broadcastEventAt(player.x, player.y, {
         type: 'combat_event', kind: 'player_slash', x: player.x + nx * 0.55, y: player.y + ny * 0.55,
         yaw: Math.atan2(nx, ny), colorHex: item.accentHex, actorId: player.playerId,
@@ -544,8 +626,11 @@ export class OnlineCombatSystem {
       type: 'combat_event', kind: 'player_slash', x: player.x + nx * 0.55, y: player.y + ny * 0.55,
       yaw: Math.atan2(nx, ny), colorHex: item?.accentHex ?? '#f59e0b', actorId: player.playerId,
     });
+    if (isWeapon && targets.length > 0) {
+      this.host.onPlayerWeaponUsed?.(player.playerId);
+    }
     for (const e of targets) {
-      const roll = computeOutgoingDamage({ baseDamage, critChance });
+      const roll = computeOutgoingDamage({ baseDamage, critChance, reinforced: opts?.reinforced });
       this.damageEnemy(e, roll.damage, roll.isCrit, e.x - player.x, e.y - player.y, player.playerId);
     }
     return true;
@@ -553,13 +638,23 @@ export class OnlineCombatSystem {
 
   private applyDamageToPlayer(player: OnlineCombatPlayerView, rawDamage: number, armorIgnoring: boolean): void {
     if (player.dead || (player.invulnSec > 0 && !armorIgnoring)) return;
+    const canBlock = player.blocking && player.hasShield;
     const res = computeIncomingDamage({
-      rawDamage, armor: 0, isBlocking: player.blocking,
-      shieldBlockReduction: player.blocking ? ONLINE_DEFAULT_SHIELD_BLOCK_REDUCTION : 0,
+      rawDamage,
+      armor: player.armor,
+      isBlocking: canBlock,
+      shieldBlockReduction: canBlock ? player.blockReduction : 0,
       armorIgnoring,
     });
     player.hp = Math.max(0, player.hp - res.finalDamage);
-    if (!armorIgnoring) player.invulnSec = ONLINE_PLAYER_INVULN_SEC;
+    if (!armorIgnoring) {
+      player.invulnSec = ONLINE_PLAYER_INVULN_SEC;
+      if (res.blocked) {
+        this.host.onPlayerShieldBlocked?.(player.playerId);
+      } else if (res.finalDamage > 0) {
+        this.host.onPlayerArmorDamaged?.(player.playerId);
+      }
+    }
     this.host.onPlayerDamaged(player.playerId, res.finalDamage, res.blocked);
     this.host.broadcastEventAt(player.x, player.y, {
       type: 'combat_event', kind: res.blocked ? 'player_block' : 'player_hurt',
@@ -590,6 +685,10 @@ export class OnlineCombatSystem {
         }
         const drops = rollEnemyDrops(def, Boolean(this.host.getWorldConfig().hardMode));
         drops.push({ itemId: 'ancient_coin', count: def.isBoss ? 120 : 8 + Math.floor(Math.random() * 14) });
+        const foodId = e.defId.includes('slime') || e.defId === 'cavern_brute' ? 'slime_meat' : 'cave_berry';
+        if (def.isBoss || Math.random() < 0.45) {
+          drops.push({ itemId: foodId, count: def.isBoss ? 2 : 1 });
+        }
         for (const d of drops) {
           if (this.drops.length >= ONLINE_DROP_MAX_COUNT) this.drops.shift();
           const ang = Math.random() * Math.PI * 2;

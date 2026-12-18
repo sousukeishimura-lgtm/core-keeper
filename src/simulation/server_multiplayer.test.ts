@@ -5,7 +5,9 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import {
   canOccupyShared,
+  isBlockingPlaceableItem,
   isCellWalkableShared,
+  isSpawnProtectedTile,
   stepPlayerPositionShared,
 } from '../../shared/collision';
 import {
@@ -14,6 +16,7 @@ import {
   ONLINE_BLOCK_SPEED_MULTIPLIER,
   ONLINE_CHAT_COOLDOWN_MS,
   ONLINE_CHAT_MAX_LENGTH,
+  ONLINE_MAX_ATTACK_TOKENS,
   ONLINE_PLAYER_MAX_HP,
   ONLINE_PLAYER_SPEED,
   ONLINE_WARP_HOME_COOLDOWN_MS,
@@ -25,6 +28,7 @@ import {
 import { ServerToClientMessage, sanitizeChatText, sanitizeNickname } from '../../shared/protocol';
 import { getEnemyDef } from '../data/registry';
 import { PredictionBuffer } from '../net/PredictionBuffer';
+import { computeStagedEnemyMultipliers, getScaledEnemyStats } from './CombatSystem';
 import {
   GroundId,
   OverlayId,
@@ -1012,3 +1016,179 @@ test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-
     cleanupSqliteFiles(dbPath);
   }
 });
+
+test('Fix Batch 1: spawn protection blocks walls at (0,3)/(1,3) while allowing torch at (0,3)', () => {
+  const dbPath = tempDbPath('spawn-protect');
+  const repo = new WorldRepository({ dbPath });
+  const sim = new WorldSimulation(repo);
+
+  try {
+    assert.equal(isSpawnProtectedTile(0, 0), true);
+    assert.equal(isSpawnProtectedTile(0, 3), true);
+    assert.equal(isSpawnProtectedTile(1, 3), true);
+    assert.equal(isSpawnProtectedTile(2, 3), false);
+    assert.equal(isBlockingPlaceableItem('dirt_block', OPEN_DIRT), true);
+    assert.equal(isBlockingPlaceableItem('dirt_block', WATER_TILE), false);
+    assert.equal(isBlockingPlaceableItem('torch', OPEN_DIRT), false);
+
+    const p1 = repo.createPlayer('GuardTester', 0.5, 4.5);
+    const inbox: ServerToClientMessage[] = [];
+    const rt = sim.attachPlayer(p1.player, p1.rawToken, (m) => inbox.push(m));
+    sim.setTile(0, 3, OPEN_DIRT);
+    sim.setTile(1, 3, OPEN_DIRT);
+    rt.inventoryState.inventory[0] = { itemId: 'dirt_block', count: 5 };
+    rt.inventoryState.inventory[1] = { itemId: 'torch', count: 5 };
+
+    // Wall placement at (0,3) and (1,3) must fail with SPAWN_PROTECTED
+    inbox.length = 0;
+    assert.equal(sim.handlePlace(p1.player.playerId, 0, 3, 'dirt_block', 1), false);
+    assert.ok(inbox.some((m) => m.type === 'error' && m.code === 'SPAWN_PROTECTED'));
+
+    inbox.length = 0;
+    assert.equal(sim.handlePlace(p1.player.playerId, 1, 3, 'dirt_block', 1), false);
+    assert.ok(inbox.some((m) => m.type === 'error' && m.code === 'SPAWN_PROTECTED'));
+
+    // Non-blocking torch placement at (0,3) must succeed
+    rt.inventoryState.hotbar.fill(null);
+    assert.equal(sim.handlePlace(p1.player.playerId, 0, 3, 'torch', 1), true);
+    assert.equal(rt.inventoryState.inventory[1]?.count, 4);
+  } finally {
+    repo.close();
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
+test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item healing & once-only bonus', () => {
+  const dbPath = tempDbPath('stats-cooked-use');
+  const repo1 = new WorldRepository({ dbPath });
+  const sim1 = new WorldSimulation(repo1);
+
+  try {
+    const p1 = repo1.createPlayer('ChefHero', 0.5, 3.2);
+    const inbox: ServerToClientMessage[] = [];
+    const rt = sim1.attachPlayer(p1.player, p1.rawToken, (m) => inbox.push(m));
+
+    // Equip copper_helm (+15 maxHp, +10 armor) and copper_chest (+25 maxHp, +16 armor)
+    const synced = structuredClone(rt.inventoryState);
+    synced.loadouts[0].helmet = { itemId: 'copper_helm', count: 1, durability: 120, maxDurability: 120 };
+    synced.loadouts[0].chest = { itemId: 'copper_chest', count: 1, durability: 140, maxDurability: 140 };
+    synced.loadouts[0].offhand = null;
+    const cookedDish = {
+      pairKey: 'cave_berry|slime_meat',
+      ingredientIds: ['cave_berry', 'slime_meat'] as [string, string],
+      dishName: '特製スライムベリー煮',
+      quality: 'rare' as const,
+      dualGoldenBonus: false,
+      hungerRestore: 30,
+      hpRestore: 45,
+      permanentMaxHpBonus: 0,
+      permanentHpSourceIds: [],
+      buffs: { damagePct: 0.1, durationSec: 90 },
+    };
+    synced.inventory[0] = { itemId: 'cooked_dish', count: 2, cookedData: cookedDish };
+    synced.inventory[1] = { itemId: 'amber_larva', count: 2 };
+    assert.equal(sim1.syncPlayerInventory(p1.player.playerId, synced), true);
+
+    // State snapshot reflects maxHp > 100 and armor > 0
+    inbox.length = 0;
+    sim1.stepTick();
+    const snap = inbox.find((m) => m.type === 'state_snapshot');
+    assert.ok(snap && snap.type === 'state_snapshot');
+    assert.equal(snap.self.maxHp, 100 + 15 + 25);
+    assert.equal(snap.self.armor, 10 + 16);
+
+    // use_item heals with cooked dish and consumes 1
+    rt.record.hp = 50;
+    assert.equal(sim1.handleUseItem(p1.player.playerId, 'inventory', 0), true);
+    assert.equal(rt.record.hp, 95);
+    assert.equal(rt.inventoryState.inventory[0]?.count, 1);
+
+    // use_item with amber_larva grants permanentMaxHpOnce (+25) ONLY once
+    rt.record.hp = 40;
+    assert.equal(sim1.handleUseItem(p1.player.playerId, 'inventory', 1), true);
+    assert.equal(rt.inventoryState.permanentMaxHpBonus, 25);
+    assert.equal(rt.record.hp, 40 + 30 + 25);
+    assert.equal(rt.inventoryState.inventory[1]?.count, 1);
+
+    assert.equal(sim1.handleUseItem(p1.player.playerId, 'inventory', 1), true);
+    assert.equal(rt.inventoryState.permanentMaxHpBonus, 25, 'once-only bonus must not stack');
+    assert.equal(rt.inventoryState.inventory[1], null);
+
+    // cookedData & permanentMaxHpBonus survive SQLite close & reopen
+    sim1.flushAllSync();
+    repo1.close();
+
+    const repo2 = new WorldRepository({ dbPath });
+    const sim2 = new WorldSimulation(repo2);
+    const p1Re = repo2.getPlayerById(p1.player.playerId)!;
+    const rtRe = sim2.attachPlayer(p1Re, p1.rawToken, () => {});
+    assert.deepEqual(rtRe.inventoryState.inventory[0]?.cookedData, cookedDish);
+    assert.equal(rtRe.inventoryState.permanentMaxHpBonus, 25);
+    assert.ok(rtRe.inventoryState.consumedPermanentHpIds?.includes('amber_larva'));
+    repo2.close();
+  } finally {
+    cleanupSqliteFiles(dbPath);
+  }
+});
+
+test('Fix Batch 1: shieldless block, alive respawn, dead action guards, and staged enemy scaling', () => {
+  const dbPath = tempDbPath('guards-scaling');
+  const repo = new WorldRepository({ dbPath });
+  const sim = new WorldSimulation(repo);
+
+  try {
+    const p1 = repo.createPlayer('GuardCheck', 0.5, 3.2);
+    const rt = sim.attachPlayer(p1.player, p1.rawToken, () => {});
+
+    // Shieldless block must remain false
+    rt.inventoryState.loadouts[0].offhand = null;
+    sim.handleBlock(p1.player.playerId, true);
+    assert.equal(rt.blocking, false);
+
+    // Respawn while alive must return false
+    assert.equal(sim.handleRespawn(p1.player.playerId), false);
+
+    // Place a chest first at (2, 3), then kill player and verify dead guards
+    sim.setTile(2, 3, OPEN_DIRT);
+    rt.inventoryState.inventory[0] = { itemId: 'wooden_chest', count: 1 };
+    rt.inventoryState.inventory[1] = { itemId: 'dirt_block', count: 2 };
+    assert.equal(sim.handlePlace(p1.player.playerId, 2, 3, 'wooden_chest', 1), true);
+
+    rt.record.hp = 0;
+    assert.equal(sim.handleMine(p1.player.playerId, 2, 3, 42, false), false);
+    assert.equal(sim.handlePlace(p1.player.playerId, 2, 4, 'dirt_block', 1), false);
+    assert.equal(sim.handleChestOpen(p1.player.playerId, 'chest_2_3'), false);
+    assert.equal(
+      sim.handleChestAction(p1.player.playerId, {
+        type: 'chest_action',
+        action: 'rename',
+        chestId: 'chest_2_3',
+        label: 'DeadHack',
+      }),
+      false,
+    );
+    // Respawn once dead succeeds
+    assert.equal(sim.handleRespawn(p1.player.playerId), true);
+    assert.equal(rt.record.hp, ONLINE_PLAYER_MAX_HP);
+
+    // Stage 0 enemy multipliers must be nerfed vs default (1.0x, 6 tokens)
+    const slimeDef = getEnemyDef('slime_ling');
+    assert.ok(slimeDef);
+    const stage0 = computeStagedEnemyMultipliers({
+      distFromCore: 20,
+      defeatedBossCount: 0,
+      hardMode: false,
+      onlinePlayerCount: 1,
+    });
+    const baseStats = getScaledEnemyStats(slimeDef, false);
+    const stage0Stats = getScaledEnemyStats(slimeDef, false, stage0);
+    assert.equal(stage0.stage, 0);
+    assert.ok(stage0Stats.maxHp < baseStats.maxHp);
+    assert.ok(stage0Stats.damage < baseStats.damage);
+    assert.ok(stage0.attackTokens < ONLINE_MAX_ATTACK_TOKENS);
+  } finally {
+    repo.close();
+    cleanupSqliteFiles(dbPath);
+  }
+});
+

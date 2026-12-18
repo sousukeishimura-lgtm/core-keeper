@@ -297,6 +297,17 @@ export class WorldSessionManager {
       return;
     }
 
+    if (msg.type === 'use_item') {
+      if (
+        (msg.container !== 'hotbar' && msg.container !== 'inventory') ||
+        !Number.isInteger(msg.index)
+      ) {
+        return;
+      }
+      this.simulation.handleUseItem(session.playerId, msg.container, msg.index);
+      return;
+    }
+
     if (msg.type === 'attack') {
       if (!Number.isFinite(msg.aimX) || !Number.isFinite(msg.aimY)) return;
       const itemId =

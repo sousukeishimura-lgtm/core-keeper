@@ -1,6 +1,16 @@
+import { MINING_CONFIG, getItemDef } from '../src/data/registry';
 import type { ActiveBossHud, EnemyInstance, EnemyPolicy } from '../src/types/entity';
-import type { ChestEntity, EquipmentLoadout, InventorySlot } from '../src/types/item';
+import type {
+  ChestEntity,
+  CookedDishData,
+  EquipSlotKey,
+  EquipmentLoadout,
+  FoodBuffSpec,
+  FoodQuality,
+  InventorySlot,
+} from '../src/types/item';
 import type { Direction } from '../src/types/world';
+import { ONLINE_PLAYER_MAX_HP } from './constants';
 
 export type OnlineConnectionStatus =
   | 'disconnected'
@@ -40,6 +50,8 @@ export interface OnlinePlayerInventoryState {
   selectedHotbarIndex: number;
   tilesMined: number;
   blocksPlaced: number;
+  permanentMaxHpBonus?: number;
+  consumedPermanentHpIds?: string[];
 }
 
 export interface SelfPlayerSnapshot {
@@ -51,6 +63,10 @@ export interface SelfPlayerSnapshot {
   blocking?: boolean;
   dead?: boolean;
   invuln?: boolean;
+  armor?: number;
+  hasShield?: boolean;
+  blockReduction?: number;
+  permanentMaxHpBonus?: number;
 }
 
 export interface EnemySnapshot {
@@ -190,6 +206,7 @@ export type ClientToServerMessage =
     }
   | { type: 'chest_open'; chestId: string }
   | ChestActionMessage
+  | { type: 'use_item'; container: 'hotbar' | 'inventory'; index: number }
   | { type: 'attack'; aimX: number; aimY: number; itemId?: string }
   | { type: 'block'; active: boolean }
   | { type: 'respawn' }
@@ -295,3 +312,144 @@ export function sanitizeChestLabel(raw: unknown): string {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
   return cleaned.slice(0, 20) || '木製チェスト';
 }
+
+export const VALID_FOOD_QUALITIES = new Set<FoodQuality>(['normal', 'rare', 'epic']);
+
+export function finiteOr(val: unknown, fallback: number, min?: number, max?: number): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  const low = min !== undefined ? Math.max(min, n) : n;
+  return max !== undefined ? Math.min(max, low) : low;
+}
+
+export function sanitizeFoodBuffSpec(raw: unknown): FoodBuffSpec {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: FoodBuffSpec = {};
+  if (typeof src.damagePct === 'number' && Number.isFinite(src.damagePct)) {
+    out.damagePct = src.damagePct;
+  }
+  if (typeof src.miningPct === 'number' && Number.isFinite(src.miningPct)) {
+    out.miningPct = src.miningPct;
+  }
+  if (typeof src.armorFlat === 'number' && Number.isFinite(src.armorFlat)) {
+    out.armorFlat = src.armorFlat;
+  }
+  if (typeof src.moveSpeedPct === 'number' && Number.isFinite(src.moveSpeedPct)) {
+    out.moveSpeedPct = src.moveSpeedPct;
+  }
+  if (typeof src.critPct === 'number' && Number.isFinite(src.critPct)) {
+    out.critPct = src.critPct;
+  }
+  if (typeof src.hpRegenPerSec === 'number' && Number.isFinite(src.hpRegenPerSec)) {
+    out.hpRegenPerSec = src.hpRegenPerSec;
+  }
+  if (typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)) {
+    out.durationSec = Math.max(0, src.durationSec);
+  }
+  return out;
+}
+
+export function sanitizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string' && entry.length > 0) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+export function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.pairKey !== 'string' || obj.pairKey.length === 0) return null;
+  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
+  if (
+    !Array.isArray(obj.ingredientIds) ||
+    obj.ingredientIds.length !== 2 ||
+    typeof obj.ingredientIds[0] !== 'string' ||
+    typeof obj.ingredientIds[1] !== 'string'
+  ) {
+    return null;
+  }
+  const quality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.quality as FoodQuality)
+    ? (obj.quality as FoodQuality)
+    : 'normal';
+  return {
+    pairKey: obj.pairKey,
+    ingredientIds: [obj.ingredientIds[0], obj.ingredientIds[1]],
+    dishName: obj.dishName,
+    quality,
+    dualGoldenBonus: Boolean(obj.dualGoldenBonus),
+    hungerRestore: finiteOr(obj.hungerRestore, 0, 0, 1000),
+    hpRestore: finiteOr(obj.hpRestore, 0, 0, 10000),
+    permanentMaxHpBonus: finiteOr(obj.permanentMaxHpBonus, 0, 0, 1000),
+    permanentHpSourceIds: sanitizeStringArray(obj.permanentHpSourceIds),
+    buffs: sanitizeFoodBuffSpec(obj.buffs),
+  };
+}
+
+export interface OnlinePlayerCombatStats {
+  maxHp: number;
+  armor: number;
+  hasShield: boolean;
+  blockReduction: number;
+  permanentMaxHpBonus: number;
+}
+
+const COMBAT_EQUIP_KEYS: readonly EquipSlotKey[] = [
+  'helmet',
+  'chest',
+  'legs',
+  'offhand',
+  'ring1',
+  'ring2',
+];
+
+export function computeOnlinePlayerCombatStats(
+  invState: OnlinePlayerInventoryState,
+  baseMaxHp = ONLINE_PLAYER_MAX_HP,
+): OnlinePlayerCombatStats {
+  const loadoutIdx = Math.max(0, Math.min(2, Math.floor(invState.activeLoadoutIndex || 0)));
+  const loadout = invState.loadouts?.[loadoutIdx];
+  const permanentMaxHpBonus = finiteOr(invState.permanentMaxHpBonus, 0, 0, 10000);
+
+  let gearMaxHp = 0;
+  let armor = 0;
+  let hasShield = false;
+  let blockReduction = 0;
+
+  if (loadout) {
+    for (const key of COMBAT_EQUIP_KEYS) {
+      const slot = loadout[key];
+      if (!slot) continue;
+      if (slot.durability !== undefined && slot.durability <= 0) continue;
+      const def = getItemDef(slot.itemId);
+      if (!def) continue;
+      const mult = slot.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+      if (def.maxHpBonus && def.maxHpBonus > 0) {
+        gearMaxHp += def.maxHpBonus * mult;
+      }
+      if (def.armor && def.armor > 0) {
+        armor += def.armor * mult;
+      }
+      if (def.category === 'shield' || (key === 'offhand' && (def.blockReduction ?? 0) > 0)) {
+        hasShield = true;
+        const red = (def.blockReduction ?? 0) * mult;
+        if (red > blockReduction) {
+          blockReduction = red;
+        }
+      }
+    }
+  }
+
+  return {
+    maxHp: Math.max(1, Math.round(baseMaxHp + gearMaxHp + permanentMaxHpBonus)),
+    armor: Math.max(0, Math.round(armor)),
+    hasShield,
+    blockReduction: Math.min(0.9, Math.max(0, blockReduction)),
+    permanentMaxHpBonus,
+  };
+}
+
