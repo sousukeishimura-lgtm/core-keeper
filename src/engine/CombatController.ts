@@ -672,8 +672,11 @@ export class CombatController {
         continue;
       }
 
-      if (getWallId(this.host.getTile(Math.floor(p.x), Math.floor(p.y))) !== WallId.None) {
-        this.host.renderer.spawnParticles(p.x, 0.45, p.y, p.colorHex, 6, 2.0);
+      const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
+      if (cell === 0 || getWallId(cell) !== WallId.None) {
+        if (cell !== 0) {
+          this.host.renderer.spawnParticles(p.x, 0.45, p.y, p.colorHex, 6, 2.0);
+        }
         this.projectiles.splice(i, 1);
         continue;
       }
@@ -976,7 +979,8 @@ export class CombatController {
   public tryPerformCombatAttack(aimX: number, aimZ: number): boolean {
     const player = this.host.getPlayer();
     const slot = player.hotbar[player.selectedHotbarIndex];
-    const item = slot ? getItemDef(slot.itemId) : undefined;
+    const isBroken = Boolean(slot && slot.durability !== undefined && slot.durability <= 0);
+    const item = slot && !isBroken ? getItemDef(slot.itemId) : undefined;
     const isWeapon = item?.category === 'weapon';
 
     // Phase 5 Bomb deployment on primary click/button (prevent placement inside solid walls)
@@ -1089,7 +1093,7 @@ export class CombatController {
       player.y + ny * 0.55,
       yaw,
       item?.accentHex ?? '#f59e0b',
-      resolveHeldVisualKind(slot?.itemId),
+      resolveHeldVisualKind(item ? slot?.itemId : undefined),
     );
     this.host.audio.playSwordSwing(nx);
 
@@ -1103,7 +1107,9 @@ export class CombatController {
         });
         this.damageEnemy(e, roll.damage, roll.isCrit, e.x - player.x, e.y - player.y);
       }
-      consumeSlotDurability(slot, 1);
+      if (!isBroken) {
+        consumeSlotDurability(slot, 1);
+      }
       this.host.grantSkillXp('melee', 2 * targets.length);
     }
     return true;

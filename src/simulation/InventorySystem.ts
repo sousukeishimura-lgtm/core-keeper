@@ -569,6 +569,191 @@ export function craftRecipe(
   return { ok: true };
 }
 
+const MAX_BATCH_CRAFT = 999;
+
+export function isIngotRecipe(recipe: RecipeDef): boolean {
+  return recipe.station === 'furnace' && recipe.outputItemId.endsWith('_ingot');
+}
+
+export function getMaxCraftableCount(
+  recipe: RecipeDef,
+  available: Map<string, number>,
+): number {
+  if (recipe.ingredients.length === 0) return 0;
+  let maxTimes = MAX_BATCH_CRAFT;
+  for (const ing of recipe.ingredients) {
+    if (ing.count <= 0) continue;
+    const have = available.get(ing.itemId) ?? 0;
+    const possible = Math.floor(have / ing.count);
+    if (possible < maxTimes) maxTimes = possible;
+    if (maxTimes <= 0) return 0;
+  }
+  return maxTimes;
+}
+
+export function craftRecipeBatch(
+  recipe: RecipeDef,
+  requestedCount: number,
+  player: PlayerState,
+  nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
+): { ok: boolean; craftedTimes: number; outputTotal: number; reason?: string } {
+  const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
+  const maxPossible = getMaxCraftableCount(recipe, counts);
+  if (maxPossible <= 0) {
+    return { ok: false, craftedTimes: 0, outputTotal: 0, reason: '素材が不足しています' };
+  }
+
+  const targetCount = Math.min(
+    maxPossible,
+    Math.max(1, Math.min(MAX_BATCH_CRAFT, Math.floor(requestedCount))),
+  );
+
+  const tryAtomicCount = (times: number): boolean => {
+    const prevHotbar = cloneSlots(player.hotbar);
+    const prevInventory = cloneSlots(player.inventory);
+    const prevChests = nearbyChests.map((c) => cloneSlots(c.slots));
+    const prevPouches = pouches
+      ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
+      : null;
+
+    for (const ing of recipe.ingredients) {
+      consumeItemAcrossSources(
+        ing.itemId,
+        ing.count * times,
+        player.hotbar,
+        player.inventory,
+        nearbyChests,
+        pouches,
+      );
+    }
+
+    const totalOut = recipe.outputCount * times;
+    let rem = addItemToSlots(player.hotbar, recipe.outputItemId, totalOut);
+    if (rem > 0) {
+      rem = addItemToSlots(player.inventory, recipe.outputItemId, rem);
+    }
+    if (rem > 0 && pouches) {
+      rem = addItemToPouches(pouches, recipe.outputItemId, rem);
+    }
+    if (rem > 0) {
+      for (let i = 0; i < prevHotbar.length; i++) player.hotbar[i] = prevHotbar[i];
+      for (let i = 0; i < prevInventory.length; i++) player.inventory[i] = prevInventory[i];
+      for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
+        const target = nearbyChests[cIdx].slots;
+        const snap = prevChests[cIdx];
+        for (let i = 0; i < snap.length; i++) target[i] = snap[i];
+      }
+      if (pouches && prevPouches) {
+        for (const entry of prevPouches) {
+          for (let i = 0; i < entry.slots.length; i++) {
+            pouches[entry.kind].slots[i] = entry.slots[i];
+          }
+        }
+      }
+      return false;
+    }
+    return true;
+  };
+
+  if (tryAtomicCount(targetCount)) {
+    return {
+      ok: true,
+      craftedTimes: targetCount,
+      outputTotal: recipe.outputCount * targetCount,
+    };
+  }
+
+  // Binary search the maximum batch that fits into available slots
+  let lo = 1;
+  let hi = targetCount - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const snapHotbar = cloneSlots(player.hotbar);
+    const snapInv = cloneSlots(player.inventory);
+    const snapChests = nearbyChests.map((c) => cloneSlots(c.slots));
+    const snapPouches = pouches
+      ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
+      : null;
+
+    if (tryAtomicCount(mid)) {
+      best = mid;
+      // Restore before testing larger mid
+      for (let i = 0; i < snapHotbar.length; i++) player.hotbar[i] = snapHotbar[i];
+      for (let i = 0; i < snapInv.length; i++) player.inventory[i] = snapInv[i];
+      for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
+        const target = nearbyChests[cIdx].slots;
+        const snap = snapChests[cIdx];
+        for (let i = 0; i < snap.length; i++) target[i] = snap[i];
+      }
+      if (pouches && snapPouches) {
+        for (const entry of snapPouches) {
+          for (let i = 0; i < entry.slots.length; i++) {
+            pouches[entry.kind].slots[i] = entry.slots[i];
+          }
+        }
+      }
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (best > 0 && tryAtomicCount(best)) {
+    return {
+      ok: true,
+      craftedTimes: best,
+      outputTotal: recipe.outputCount * best,
+    };
+  }
+
+  return { ok: false, craftedTimes: 0, outputTotal: 0, reason: 'インベントリに空きがありません' };
+}
+
+export function craftAllIngotsFromInventory(
+  player: PlayerState,
+  nearbyChests: ChestEntity[],
+  pouches?: PlayerPouchesState,
+): {
+  ok: boolean;
+  totalIngots: number;
+  craftedByItem: { itemId: string; count: number }[];
+  reason?: string;
+} {
+  const ingotRecipes = ALL_RECIPES.filter(isIngotRecipe);
+  const craftedByItem: { itemId: string; count: number }[] = [];
+  let totalIngots = 0;
+  let hadCraftableOre = false;
+  let lastReason: string | undefined;
+
+  for (const recipe of ingotRecipes) {
+    const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
+    const maxTimes = getMaxCraftableCount(recipe, counts);
+    if (maxTimes <= 0) continue;
+    hadCraftableOre = true;
+    const res = craftRecipeBatch(recipe, maxTimes, player, nearbyChests, pouches);
+    if (res.ok && res.outputTotal > 0) {
+      totalIngots += res.outputTotal;
+      craftedByItem.push({ itemId: recipe.outputItemId, count: res.outputTotal });
+    } else if (res.reason) {
+      lastReason = res.reason;
+    }
+  }
+
+  if (totalIngots > 0) {
+    return { ok: true, totalIngots, craftedByItem };
+  }
+  return {
+    ok: false,
+    totalIngots: 0,
+    craftedByItem: [],
+    reason: hadCraftableOre
+      ? (lastReason ?? 'インベントリに空きがありません')
+      : '精錬できる鉱石がインベントリにありません',
+  };
+}
+
 /**
  * Exact Section 5.2 Reinforcement rule:
  * Consumes base material -> +15% stats (excluding attack speed), durability -> 200% (auto-repairs).

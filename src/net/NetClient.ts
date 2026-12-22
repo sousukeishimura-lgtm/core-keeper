@@ -1,3 +1,4 @@
+import { NET_INPUT_BACKPRESSURE_BYTES } from '../../shared/constants';
 import {
   ClientToServerMessage,
   OnlineConnectionStatus,
@@ -154,6 +155,9 @@ export class NetClient {
 
   public send(msg: ClientToServerMessage): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (msg.type === 'input' && this.ws.bufferedAmount > NET_INPUT_BACKPRESSURE_BYTES) {
       return false;
     }
     try {

@@ -1,4 +1,4 @@
-import { getItemDef, getOverlayDef } from '../src/data/registry';
+import { getGroundDef, getItemDef, getOverlayDef } from '../src/data/registry';
 import { GroundId, OverlayId, WallId, getGroundId, getOverlayId, getWallId } from '../src/types/world';
 import {
   DEFAULT_SPAWN_X,
@@ -8,48 +8,30 @@ import {
 } from './constants';
 
 export type TileLookupFn = (tx: number, ty: number) => number;
+export type DoorOpenLookupFn = (tx: number, ty: number) => boolean;
 
 /**
- * Pure tile walkability check shared verbatim by both client prediction
- * and server-authoritative movement validation to prevent rubber-banding.
+ * Data-driven tile walkability check shared verbatim by both client prediction
+ * and server-authoritative movement validation to prevent rubber-banding and desync.
  */
-export function isCellWalkableShared(cell: number): boolean {
+export function isCellWalkableShared(cell: number, isDoorOpen = false): boolean {
   if (cell === 0) return false;
   const wallId = getWallId(cell);
   if (wallId !== WallId.None) return false;
 
   const ovId = getOverlayId(cell);
-  // Solid blocking overlays (boulders, crafting stations, chests, core pedestal)
-  if (
-    ovId === OverlayId.CorePedestal ||
-    ovId === OverlayId.WoodenChest ||
-    ovId === OverlayId.Furnace ||
-    ovId === OverlayId.ReinforceBench ||
-    ovId === OverlayId.WorkbenchBasic ||
-    ovId === OverlayId.WorkbenchCopper ||
-    ovId === OverlayId.WorkbenchTin ||
-    ovId === OverlayId.WorkbenchIron ||
-    ovId === OverlayId.WorkbenchCrimson ||
-    ovId === OverlayId.WorkbenchAzure ||
-    ovId === OverlayId.WorkbenchStardust ||
-    ovId === OverlayId.WorkbenchSolar ||
-    ovId === OverlayId.CookingPot ||
-    ovId === OverlayId.Drill ||
-    ovId === OverlayId.OreBoulderCopper ||
-    ovId === OverlayId.OreBoulderTin ||
-    ovId === OverlayId.OreBoulderIron ||
-    ovId === OverlayId.OreBoulderGold ||
-    ovId === OverlayId.OreBoulderCrimson
-  ) {
-    return false;
+  const ovDef = getOverlayDef(ovId);
+  if (ovDef?.blocksMovement) {
+    if (ovId !== OverlayId.ElectricDoor || !isDoorOpen) {
+      return false;
+    }
+  }
+  if (ovDef?.isBridge) {
+    return true;
   }
 
-  const groundId = getGroundId(cell);
-  if (groundId === GroundId.Void || groundId === GroundId.Water) {
-    return ovId === OverlayId.WoodBridge;
-  }
-
-  return true;
+  const groundDef = getGroundDef(getGroundId(cell));
+  return groundDef.walkable;
 }
 
 /**
@@ -60,6 +42,7 @@ export function canOccupyShared(
   wy: number,
   getTile: TileLookupFn,
   radius = ONLINE_PLAYER_RADIUS,
+  isDoorOpenAt?: DoorOpenLookupFn,
 ): boolean {
   const minX = Math.floor(wx - radius);
   const maxX = Math.floor(wx + radius);
@@ -69,7 +52,8 @@ export function canOccupyShared(
   for (let ty = minY; ty <= maxY; ty++) {
     for (let tx = minX; tx <= maxX; tx++) {
       const cell = getTile(tx, ty);
-      if (!isCellWalkableShared(cell)) {
+      const doorOpen = isDoorOpenAt ? isDoorOpenAt(tx, ty) : false;
+      if (!isCellWalkableShared(cell, doorOpen)) {
         return false;
       }
     }
@@ -101,6 +85,7 @@ export function stepPlayerPositionShared(
   input: SharedMoveInput,
   getTile: TileLookupFn,
   radius = ONLINE_PLAYER_RADIUS,
+  isDoorOpenAt?: DoorOpenLookupFn,
 ): SharedMoveResult {
   const safeDt = Math.max(0, Math.min(0.15, Number.isFinite(input.dt) ? input.dt : 0));
   let mx = Number.isFinite(input.moveX) ? input.moveX : 0;
@@ -118,14 +103,14 @@ export function stepPlayerPositionShared(
   let collidedY = false;
 
   const tryX = nextX + mx * speed * safeDt;
-  if (canOccupyShared(tryX, nextY, getTile, radius)) {
+  if (canOccupyShared(tryX, nextY, getTile, radius, isDoorOpenAt)) {
     nextX = tryX;
   } else {
     collidedX = true;
   }
 
   const tryY = nextY + my * speed * safeDt;
-  if (canOccupyShared(nextX, tryY, getTile, radius)) {
+  if (canOccupyShared(nextX, tryY, getTile, radius, isDoorOpenAt)) {
     nextY = tryY;
   } else {
     collidedY = true;

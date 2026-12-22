@@ -350,6 +350,7 @@ export default function App() {
           onDepositAll={() => engineRef.current?.depositAllToOpenChest()}
           onStoreToPouches={() => engineRef.current?.storeToPouches()}
           onUpgradePouch={(kind) => engineRef.current?.upgradePouch(kind)}
+          onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
         />
       )}
 
@@ -358,7 +359,8 @@ export default function App() {
           hud={hud}
           iconUrls={iconUrls}
           onClose={() => engineRef.current?.setActiveModal('none')}
-          onCraft={(id) => engineRef.current?.craftById(id)}
+          onCraft={(id, count) => engineRef.current?.craftById(id, count)}
+          onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
           onReinforce={(ref) => engineRef.current?.reinforceByRef(ref)}
         />
       )}

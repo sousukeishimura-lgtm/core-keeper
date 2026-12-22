@@ -191,8 +191,18 @@ export class InputManager {
   private onKeyDown = (e: KeyboardEvent): void => {
     this.cb.onUserGesture();
     if (this.isTypingInInput(e)) return;
+    if (e.isComposing) return;
 
     const code = e.code;
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && code === 'KeyS') {
+      e.preventDefault();
+      if (e.repeat) return;
+      this.cb.onQuickSave();
+      return;
+    }
+
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     if (code === 'F3') {
       e.preventDefault();
@@ -292,13 +302,6 @@ export class InputManager {
     if (code === 'KeyN') {
       if (e.repeat) return;
       this.cb.onToggleMute();
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && code === 'KeyS') {
-      e.preventDefault();
-      if (e.repeat) return;
-      this.cb.onQuickSave();
       return;
     }
 

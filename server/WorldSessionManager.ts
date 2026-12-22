@@ -1,25 +1,62 @@
 import type { RawData, WebSocket } from 'ws';
 import {
+  AUTH_CREATE_MAX_PER_IP_PER_MIN,
   DEFAULT_SPAWN_X,
   DEFAULT_SPAWN_Y,
   EMPTY_WORLD_UNLOAD_GRACE_MS,
   RATE_LIMIT_MAX_PER_SEC,
+  WS_AUTH_TIMEOUT_MS,
+  WS_MAX_CONNECTIONS,
 } from '../shared/constants';
 import {
   ClientToServerMessage,
+  OnlineSlotRef,
   ServerToClientMessage,
   sanitizeNickname,
 } from '../shared/protocol';
+import type { EquipSlotKey } from '../src/types/item';
 import { Direction } from '../src/types/world';
 import { WorldSimulation } from './WorldSimulation';
 import { WorldRepository } from './storage/WorldRepository';
 
+export interface WorldSessionManagerOptions {
+  authTimeoutMs?: number;
+  maxConnections?: number;
+  maxCreatesPerIpPerMin?: number;
+}
+
 interface ClientSession {
   ws: WebSocket;
+  clientIp: string;
   playerId: string | null;
   authenticated: boolean;
   isAlive: boolean;
   lastRateNoticeMs: number;
+  authTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const VALID_EQUIP_SLOT_KEYS = new Set<EquipSlotKey>([
+  'helmet',
+  'chest',
+  'legs',
+  'offhand',
+  'ring1',
+  'ring2',
+]);
+
+function isValidOnlineSlotRef(raw: unknown): raw is OnlineSlotRef {
+  if (!raw || typeof raw !== 'object') return false;
+  const ref = raw as Partial<OnlineSlotRef>;
+  if (ref.container === 'hotbar') {
+    return typeof ref.index === 'number' && Number.isInteger(ref.index) && ref.index >= 0 && ref.index < 10;
+  }
+  if (ref.container === 'inventory') {
+    return typeof ref.index === 'number' && Number.isInteger(ref.index) && ref.index >= 0 && ref.index < 30;
+  }
+  if (ref.container === 'equip') {
+    return typeof ref.slotKey === 'string' && VALID_EQUIP_SLOT_KEYS.has(ref.slotKey as EquipSlotKey);
+  }
+  return false;
 }
 
 export class SlidingRateLimiter {
@@ -49,7 +86,8 @@ export class SlidingRateLimiter {
 
 /**
  * Manages WebSocket sessions, token-hashed player authentication & reconnection,
- * per-socket rate limiting, heartbeat checks, and safe empty-world unloading.
+ * auth timeouts, per-IP account creation rate limits, per-socket rate limiting,
+ * heartbeat checks, and safe empty-world unloading.
  */
 export class WorldSessionManager {
   private readonly repo: WorldRepository;
@@ -57,18 +95,59 @@ export class WorldSessionManager {
   private readonly sessions = new Map<WebSocket, ClientSession>();
   private readonly playerSockets = new Map<string, WebSocket>();
   private readonly rateLimiters = new Map<WebSocket, SlidingRateLimiter>();
+  private readonly ipCreateHistory = new Map<string, number[]>();
+
+  private readonly authTimeoutMs: number;
+  private readonly maxConnections: number;
+  private readonly maxCreatesPerIpPerMin: number;
 
   private emptyUnloadTimer: ReturnType<typeof setTimeout> | null = null;
   private shuttingDown = false;
 
-  constructor(repo: WorldRepository, simulation: WorldSimulation) {
+  constructor(
+    repo: WorldRepository,
+    simulation: WorldSimulation,
+    options: WorldSessionManagerOptions = {},
+  ) {
     this.repo = repo;
     this.simulation = simulation;
+    this.authTimeoutMs = options.authTimeoutMs ?? WS_AUTH_TIMEOUT_MS;
+    this.maxConnections = options.maxConnections ?? WS_MAX_CONNECTIONS;
+    this.maxCreatesPerIpPerMin = options.maxCreatesPerIpPerMin ?? AUTH_CREATE_MAX_PER_IP_PER_MIN;
   }
 
-  public handleConnection(ws: WebSocket): void {
+  public getConnectionCount(): number {
+    return this.sessions.size;
+  }
+
+  private tryConsumeIpCreateQuota(clientIp: string, nowMs: number): boolean {
+    const cutoff = nowMs - 60_000;
+    const prev = this.ipCreateHistory.get(clientIp) ?? [];
+    const active = prev.filter((ts) => ts > cutoff);
+    if (active.length >= this.maxCreatesPerIpPerMin) {
+      this.ipCreateHistory.set(clientIp, active);
+      return false;
+    }
+    active.push(nowMs);
+    this.ipCreateHistory.set(clientIp, active);
+    if (this.ipCreateHistory.size > 1024) {
+      for (const [ip, list] of this.ipCreateHistory.entries()) {
+        const fresh = list.filter((ts) => ts > cutoff);
+        if (fresh.length === 0) this.ipCreateHistory.delete(ip);
+        else this.ipCreateHistory.set(ip, fresh);
+      }
+    }
+    return true;
+  }
+
+  public handleConnection(ws: WebSocket, clientIp = 'unknown'): void {
     if (this.shuttingDown) {
       ws.close(1001, 'Server shutting down');
+      return;
+    }
+
+    if (this.sessions.size >= this.maxConnections) {
+      ws.close(1013, 'Server full');
       return;
     }
 
@@ -79,11 +158,28 @@ export class WorldSessionManager {
 
     const session: ClientSession = {
       ws,
+      clientIp,
       playerId: null,
       authenticated: false,
       isAlive: true,
       lastRateNoticeMs: 0,
+      authTimer: null,
     };
+
+    if (this.authTimeoutMs > 0) {
+      session.authTimer = setTimeout(() => {
+        session.authTimer = null;
+        if (!session.authenticated) {
+          try {
+            ws.close(4002, 'Auth timeout');
+          } catch {
+            // Ignore
+          }
+          this.handleDisconnect(ws);
+        }
+      }, this.authTimeoutMs);
+    }
+
     this.sessions.set(ws, session);
     this.rateLimiters.set(ws, new SlidingRateLimiter(RATE_LIMIT_MAX_PER_SEC));
 
@@ -180,7 +276,7 @@ export class WorldSessionManager {
     }
 
     if (msg.type === 'auth') {
-      this.handleAuth(ws, session, msg);
+      this.handleAuth(ws, session, msg, nowMs);
       return;
     }
 
@@ -214,6 +310,10 @@ export class WorldSessionManager {
         facingX = 0;
         facingY = 1;
       }
+      const teleportEpoch =
+        typeof msg.teleportEpoch === 'number' && Number.isInteger(msg.teleportEpoch) && msg.teleportEpoch >= 0
+          ? msg.teleportEpoch
+          : undefined;
       this.simulation.enqueueInput(session.playerId, {
         seq: msg.seq,
         moveX: Math.max(-1, Math.min(1, Number.isFinite(msg.moveX) ? msg.moveX : 0)),
@@ -222,6 +322,7 @@ export class WorldSessionManager {
         facingX,
         facingY,
         dash: Boolean(msg.dash),
+        teleportEpoch,
       });
       return;
     }
@@ -258,6 +359,64 @@ export class WorldSessionManager {
 
     if (msg.type === 'sync_inventory') {
       this.simulation.syncPlayerInventory(session.playerId, msg.inventoryState);
+      return;
+    }
+
+    if (msg.type === 'select_hotbar') {
+      if (typeof msg.index === 'number' && Number.isInteger(msg.index)) {
+        this.simulation.handleSelectHotbar(session.playerId, msg.index);
+      }
+      return;
+    }
+
+    if (msg.type === 'switch_loadout') {
+      if (typeof msg.index === 'number' && Number.isInteger(msg.index)) {
+        this.simulation.handleSwitchLoadout(session.playerId, msg.index);
+      }
+      return;
+    }
+
+    if (msg.type === 'swap_inv_slot') {
+      if (isValidOnlineSlotRef(msg.a) && isValidOnlineSlotRef(msg.b)) {
+        this.simulation.handleSwapInvSlot(session.playerId, msg.a, msg.b);
+      }
+      return;
+    }
+
+    if (msg.type === 'quick_equip') {
+      if (isValidOnlineSlotRef(msg.ref)) {
+        this.simulation.handleQuickEquip(session.playerId, msg.ref);
+      }
+      return;
+    }
+
+    if (msg.type === 'craft_recipe') {
+      if (typeof msg.recipeId === 'string' && msg.recipeId.length > 0 && msg.recipeId.length <= 64) {
+        const count =
+          typeof msg.count === 'number' && Number.isFinite(msg.count)
+            ? Math.max(1, Math.min(999, Math.floor(msg.count)))
+            : 1;
+        this.simulation.handleCraftRecipe(session.playerId, msg.recipeId, count);
+      }
+      return;
+    }
+
+    if (msg.type === 'craft_all_ingots') {
+      this.simulation.handleCraftAllIngots(session.playerId);
+      return;
+    }
+
+    if (msg.type === 'reinforce_slot') {
+      if (isValidOnlineSlotRef(msg.ref)) {
+        this.simulation.handleReinforceSlot(session.playerId, msg.ref);
+      }
+      return;
+    }
+
+    if (msg.type === 'socket_core') {
+      if (typeof msg.coreItemId === 'string' && msg.coreItemId.length > 0 && msg.coreItemId.length <= 64) {
+        this.simulation.handleSocketCore(session.playerId, msg.coreItemId);
+      }
       return;
     }
 
@@ -352,19 +511,31 @@ export class WorldSessionManager {
     ws: WebSocket,
     session: ClientSession,
     msg: Extract<ClientToServerMessage, { type: 'auth' }>,
+    nowMs: number,
   ): void {
     const requestedNickname = sanitizeNickname(msg.nickname);
     const rawToken = typeof msg.token === 'string' ? msg.token.trim() : '';
 
-    // If this socket is already authenticated and sends auth without a new token,
-    // seamlessly rebind in place instead of spawning a ghost player record.
-    if (session.authenticated && session.playerId && rawToken.length < 16) {
+    // C-2: Once authenticated, a socket may only update/rebind its own playerId;
+    // it may NEVER switch to a different account or trigger new DB createPlayer calls.
+    if (session.authenticated && session.playerId) {
+      if (rawToken.length >= 16) {
+        const tokenRecord = this.repo.getPlayerByToken(rawToken);
+        if (!tokenRecord || tokenRecord.playerId !== session.playerId) {
+          this.sendJson(ws, {
+            type: 'error',
+            code: 'ALREADY_AUTHENTICATED',
+            message: '接続済みソケットから別アカウントへ切替できません',
+          });
+          return;
+        }
+      }
       const existingRecord = this.repo.getPlayerById(session.playerId);
       if (existingRecord) {
         const rebound = this.simulation.rebindPlayer(
           session.playerId,
           requestedNickname || existingRecord.nickname,
-          '',
+          rawToken.length >= 16 ? rawToken : '',
           (outbound) => {
             this.sendJson(ws, outbound);
           },
@@ -372,8 +543,8 @@ export class WorldSessionManager {
         if (rebound && requestedNickname) {
           this.repo.savePlayerImmediate(rebound.record);
         }
-        return;
       }
+      return;
     }
 
     let record = rawToken.length >= 16 ? this.repo.getPlayerByToken(rawToken) : null;
@@ -385,19 +556,19 @@ export class WorldSessionManager {
         this.repo.savePlayerImmediate(record);
       }
     } else {
+      if (!this.tryConsumeIpCreateQuota(session.clientIp, nowMs)) {
+        this.sendJson(ws, {
+          type: 'error',
+          code: 'ACCOUNT_RATE_LIMITED',
+          message: '新規キャラクター作成の回数制限に達しました。しばらくお待ちください',
+        });
+        return;
+      }
       const fallbackName =
         requestedNickname || `探掘者${Math.floor(100 + Math.random() * 900)}`;
       const created = this.repo.createPlayer(fallbackName, DEFAULT_SPAWN_X, DEFAULT_SPAWN_Y);
       record = created.player;
       issuedToken = created.rawToken;
-    }
-
-    // If this same socket switched to a different playerId, cleanly detach the old player first
-    if (session.authenticated && session.playerId && session.playerId !== record.playerId) {
-      if (this.playerSockets.get(session.playerId) === ws) {
-        this.playerSockets.delete(session.playerId);
-      }
-      this.simulation.detachPlayer(session.playerId, Date.now());
     }
 
     // If this player already has an active socket, cleanly displace the older socket
@@ -406,6 +577,10 @@ export class WorldSessionManager {
     if (prevWs && prevWs !== ws) {
       const prevSession = this.sessions.get(prevWs);
       if (prevSession) {
+        if (prevSession.authTimer) {
+          clearTimeout(prevSession.authTimer);
+          prevSession.authTimer = null;
+        }
         prevSession.playerId = null;
         prevSession.authenticated = false;
       }
@@ -418,6 +593,10 @@ export class WorldSessionManager {
       }
     }
 
+    if (session.authTimer) {
+      clearTimeout(session.authTimer);
+      session.authTimer = null;
+    }
     session.playerId = record.playerId;
     session.authenticated = true;
     this.playerSockets.set(record.playerId, ws);
@@ -439,6 +618,10 @@ export class WorldSessionManager {
   private handleDisconnect(ws: WebSocket): void {
     const session = this.sessions.get(ws);
     if (!session) return;
+    if (session.authTimer) {
+      clearTimeout(session.authTimer);
+      session.authTimer = null;
+    }
     this.sessions.delete(ws);
     this.rateLimiters.delete(ws);
 
@@ -467,7 +650,11 @@ export class WorldSessionManager {
       clearTimeout(this.emptyUnloadTimer);
       this.emptyUnloadTimer = null;
     }
-    for (const ws of this.sessions.keys()) {
+    for (const [ws, session] of this.sessions.entries()) {
+      if (session.authTimer) {
+        clearTimeout(session.authTimer);
+        session.authTimer = null;
+      }
       try {
         ws.close(1001, 'Server shutting down');
       } catch {

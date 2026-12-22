@@ -1,10 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { getItemDef } from '../data/registry';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ALL_RECIPES, getItemDef } from '../data/registry';
 import { SlotLocationRef } from '../engine/GameEngine';
 import {
   POUCH_KINDS,
   POUCH_LABELS,
+  countAvailableMaterials,
+  getMaxCraftableCount,
   getPouchUpgradeCost,
+  isIngotRecipe,
 } from '../simulation/InventorySystem';
 import { HudSnapshot } from '../types/entity';
 import { EquipSlotKey, InventorySlot, PouchKind } from '../types/item';
@@ -20,6 +23,7 @@ interface InventoryModalProps {
   onDepositAll: () => void;
   onStoreToPouches: () => void;
   onUpgradePouch: (kind: PouchKind) => void;
+  onCraftAllIngots: () => void;
 }
 
 const EQUIP_LABELS: { key: EquipSlotKey; label: string }[] = [
@@ -61,9 +65,27 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   onDepositAll,
   onStoreToPouches,
   onUpgradePouch,
+  onCraftAllIngots,
 }) => {
   const [selectedRef, setSelectedRef] = useState<SlotLocationRef | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<InventorySlot | null>(null);
+
+  const isOnline = hud.playMode === 'online';
+  const canSmeltHere = Boolean(hud.nearbyHasFurnace);
+  const craftableIngotTotal = useMemo(() => {
+    const avail = countAvailableMaterials(
+      hud.hotbar,
+      hud.inventory,
+      [],
+      isOnline ? undefined : hud.pouches,
+    );
+    let total = 0;
+    for (const r of ALL_RECIPES) {
+      if (!isIngotRecipe(r)) continue;
+      total += getMaxCraftableCount(r, avail) * r.outputCount;
+    }
+    return total;
+  }, [hud.hotbar, hud.inventory, hud.pouches, isOnline]);
 
   const activeLoadout = hud.loadouts[hud.activeLoadoutIndex] ?? hud.loadouts[0];
   const openChest = hud.openChestId
@@ -434,14 +456,38 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                 鉱石・種・魚・貴重品を自動で分別収納。製作や調理、補強時にそのまま消費できます。
               </p>
             </div>
-            <button
-              type="button"
-              data-testid="pouch-autostore-btn"
-              onClick={onStoreToPouches}
-              className="px-3 py-1.5 text-xs font-bold rounded bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer shrink-0"
-            >
-              対応アイテムを自動収納
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="inventory-craft-all-ingots-btn"
+                disabled={!canSmeltHere || craftableIngotTotal <= 0}
+                onClick={onCraftAllIngots}
+                title={
+                  canSmeltHere
+                    ? 'インベントリと鉱石ポーチ内の鉱石をまとめてインゴットに精錬します'
+                    : '精錬炉を設置し、その近くで使用できます'
+                }
+                className={`px-3 py-1.5 text-xs font-bold rounded shrink-0 transition-colors ${
+                  canSmeltHere && craftableIngotTotal > 0
+                    ? 'bg-[#f59e0b] hover:bg-[#fbbf24] text-[#13110d] cursor-pointer'
+                    : 'bg-[#1a1f29] text-[#7a7364] border border-[#8c7e66]/25 cursor-not-allowed'
+                }`}
+              >
+                {!canSmeltHere
+                  ? 'インゴット一括製作 (精錬炉が必要)'
+                  : craftableIngotTotal > 0
+                    ? `インゴット一括製作 (×${craftableIngotTotal})`
+                    : 'インゴット一括製作 (鉱石なし)'}
+              </button>
+              <button
+                type="button"
+                data-testid="pouch-autostore-btn"
+                onClick={onStoreToPouches}
+                className="px-3 py-1.5 text-xs font-bold rounded bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer shrink-0"
+              >
+                対応アイテムを自動収納
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">

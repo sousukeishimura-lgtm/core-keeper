@@ -83,8 +83,9 @@ export const CookingModal: React.FC<CookingModalProps> = ({
     return (ownedCounts.get(id1) ?? 0) >= 1 && (ownedCounts.get(id2) ?? 0) >= 1;
   })();
 
+  const hasCookingPot = Boolean(hud.nearbyHasCookingPot);
   const hasOutput = Boolean(hud.cookingPot.outputDish && hud.cookingPot.outputCount > 0);
-  const canCook = hasEnoughInputs && !hasOutput;
+  const canCook = hasCookingPot && hasEnoughInputs && !hasOutput;
 
   const handlePickIngredient = (itemId: string) => {
     onSetInput(activeSlot, itemId);
@@ -156,6 +157,17 @@ export const CookingModal: React.FC<CookingModalProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] gap-5">
             {/* Left: 2-Slot Pot + Live Preview + Output Slot */}
             <div className="space-y-4">
+              {!hasCookingPot && (
+                <div
+                  data-testid="cooking-station-required"
+                  className="text-xs text-[#fde68a] bg-[#2a1f10] border border-[#f59e0b]/45 rounded px-3 py-2.5 space-y-1"
+                >
+                  <div className="font-bold">調理鍋が近くにありません</div>
+                  <p className="text-[#e2cfa2]">
+                    基本の作業台 (Tier 1) で「調理鍋」を製作・設置して近づくと調理できます（料理図鑑はどこでも閲覧可能です）。
+                  </p>
+                </div>
+              )}
               {/* Pot Workbench Row */}
               <div className="bg-[#0e121a] border border-[#c89a4b]/25 rounded-md p-4 space-y-4">
                 <div className="flex items-center justify-between gap-3">
@@ -279,7 +291,7 @@ export const CookingModal: React.FC<CookingModalProps> = ({
                         : 'bg-[#1a1f2b] text-[#6d675b] cursor-not-allowed'
                     }`}
                   >
-                    調理する
+                    {hasCookingPot ? '調理する' : '調理鍋が必要'}
                   </button>
                   <button
                     type="button"

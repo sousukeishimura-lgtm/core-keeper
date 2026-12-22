@@ -54,12 +54,15 @@ import {
   consumeItemAcrossSources,
   consumeSlotDurability,
   countAvailableMaterials,
+  craftAllIngotsFromInventory,
   craftRecipe,
+  craftRecipeBatch,
   createChestEntity,
   createInitialPouches,
   createInventorySlot,
   findNearbyEligibleChests,
   getActiveLoadout,
+  getMaxCraftableCount,
   isRecipeAllowedAtStation,
   isValidArc1BossCoreId,
   normalizePouches,
@@ -176,6 +179,7 @@ import {
   ChatMessageEntry,
   OnlineConnectionStatus,
   OnlinePlayerInventoryState,
+  OnlineSlotRef,
   RemotePlayerSnapshot,
   ServerToClientMessage,
 } from '../../shared/protocol';
@@ -406,6 +410,7 @@ export class GameEngine {
   private chatOpenSignal = 0;
   private onlineServerChunks = new Map<string, { scx: number; scy: number }>();
   private onlineInputAccum = 0;
+  private onlineTeleportEpoch = 0;
   private onlinePrevX = 0;
   private onlinePrevY = 0;
   private onlineLogicX = 0;
@@ -1304,6 +1309,34 @@ export class GameEngine {
     this.setActiveModal('crafting');
   }
 
+  private getNearbyStationFlags(): {
+    hasFurnace: boolean;
+    hasReinforce: boolean;
+    hasCookingPot: boolean;
+  } {
+    let hasFurnace = false;
+    let hasReinforce = false;
+    let hasCookingPot = false;
+    const px = Math.floor(this.player.x);
+    const py = Math.floor(this.player.y);
+    const maxDist = 4.5;
+
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const tx = px + dx;
+        const ty = py + dy;
+        if (Math.hypot(tx + 0.5 - this.player.x, ty + 0.5 - this.player.y) > maxDist) continue;
+        const ovId = getOverlayId(this.getLoadedTileFast(tx, ty));
+        const ov = getOverlayDef(ovId);
+        if (!ov?.isStation) continue;
+        if (ov.stationKind === 'furnace') hasFurnace = true;
+        else if (ov.stationKind === 'reinforce') hasReinforce = true;
+        else if (ov.stationKind === 'cooking') hasCookingPot = true;
+      }
+    }
+    return { hasFurnace, hasReinforce, hasCookingPot };
+  }
+
   public openChest(chestId: string): void {
     if (!this.chests.has(chestId)) return;
     this.openChestId = chestId;
@@ -1628,6 +1661,23 @@ export class GameEngine {
 
   private unloadOnlineChunk(scx: number, scy: number): void {
     this.onlineServerChunks.delete(serverChunkKey(scx, scy));
+    // [M-2] Clean up client chest cache entries residing inside the unloaded server chunk
+    let chestRemoved = false;
+    for (const [chestId, chest] of this.chests.entries()) {
+      if (
+        Math.floor(chest.tx / SERVER_CHUNK_SIZE) === scx &&
+        Math.floor(chest.ty / SERVER_CHUNK_SIZE) === scy
+      ) {
+        this.chests.delete(chestId);
+        if (this.openChestId === chestId) {
+          this.openChestId = null;
+        }
+        chestRemoved = true;
+      }
+    }
+    if (chestRemoved) {
+      this.invalidateHeavyHudCache();
+    }
     const rcx = Math.floor(scx / 4);
     const rcy = Math.floor(scy / 4);
     const subX = ((scx % 4) + 4) % 4;
@@ -1681,11 +1731,14 @@ export class GameEngine {
         this.onlineNickname = msg.nickname;
         this.onlinePlayerCount = msg.onlineCount;
         this.onlineInputAccum = 0;
+        this.onlineTeleportEpoch = msg.teleportEpoch ?? 0;
         this.onlineVisualErrorX = 0;
         this.onlineVisualErrorY = 0;
         this.onlinePlaceCooldownUntilMs = 0;
         this.pendingOnlineMineTools = [];
         this.pendingOnlineDash = false;
+        this.socketedCoreIds = new Set(msg.socketedCoreIds ?? []);
+        this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
         this.worldConfig = { ...DEFAULT_WORLD_CONFIG, seed: msg.seed, hardMode: false };
         this.player.x = msg.x;
         this.player.y = msg.y;
@@ -1969,34 +2022,48 @@ export class GameEngine {
         if (msg.activeBoss !== undefined) {
           this.onlineActiveBoss = msg.activeBoss;
         }
-        const reconciled = this.predictionBuffer.reconcile(
-          this.onlineLogicX,
-          this.onlineLogicY,
-          msg.self.x,
-          msg.self.y,
-          msg.self.lastProcessedSeq,
-          (tx, ty) => this.getLoadedTileFast(tx, ty),
-          1.0,
-        );
-        if (reconciled.snapped) {
-          this.onlinePrevX = reconciled.x;
-          this.onlinePrevY = reconciled.y;
-          this.onlineLogicX = reconciled.x;
-          this.onlineLogicY = reconciled.y;
+        const nextEpoch = msg.self.teleportEpoch ?? this.onlineTeleportEpoch;
+        if (nextEpoch !== this.onlineTeleportEpoch) {
+          this.onlineTeleportEpoch = nextEpoch;
+          this.predictionBuffer.reset();
+          this.onlinePrevX = msg.self.x;
+          this.onlinePrevY = msg.self.y;
+          this.onlineLogicX = msg.self.x;
+          this.onlineLogicY = msg.self.y;
           this.onlineVisualErrorX = 0;
           this.onlineVisualErrorY = 0;
-          this.player.x = reconciled.x;
-          this.player.y = reconciled.y;
+          this.player.x = msg.self.x;
+          this.player.y = msg.self.y;
         } else {
-          const dx = reconciled.x - this.onlineLogicX;
-          const dy = reconciled.y - this.onlineLogicY;
-          this.onlinePrevX += dx;
-          this.onlinePrevY += dy;
-          this.onlineLogicX = reconciled.x;
-          this.onlineLogicY = reconciled.y;
-          // Preserve continuous visual position; exponential decay handles correction smoothly
-          this.onlineVisualErrorX -= dx;
-          this.onlineVisualErrorY -= dy;
+          const reconciled = this.predictionBuffer.reconcile(
+            this.onlineLogicX,
+            this.onlineLogicY,
+            msg.self.x,
+            msg.self.y,
+            msg.self.lastProcessedSeq,
+            (tx, ty) => this.getLoadedTileFast(tx, ty),
+            1.0,
+          );
+          if (reconciled.snapped) {
+            this.onlinePrevX = reconciled.x;
+            this.onlinePrevY = reconciled.y;
+            this.onlineLogicX = reconciled.x;
+            this.onlineLogicY = reconciled.y;
+            this.onlineVisualErrorX = 0;
+            this.onlineVisualErrorY = 0;
+            this.player.x = reconciled.x;
+            this.player.y = reconciled.y;
+          } else {
+            const dx = reconciled.x - this.onlineLogicX;
+            const dy = reconciled.y - this.onlineLogicY;
+            this.onlinePrevX += dx;
+            this.onlinePrevY += dy;
+            this.onlineLogicX = reconciled.x;
+            this.onlineLogicY = reconciled.y;
+            // Preserve continuous visual position; exponential decay handles correction smoothly
+            this.onlineVisualErrorX -= dx;
+            this.onlineVisualErrorY -= dy;
+          }
         }
         const prevHp = this.player.hp;
         const prevMaxHp = this.player.maxHp;
@@ -2179,6 +2246,24 @@ export class GameEngine {
         this.emitHud(true);
         break;
       }
+      case 'world_meta_sync': {
+        const wasUnlocked = this.greatBarrierUnlocked;
+        const prevCoreCount = this.socketedCoreIds.size;
+        this.socketedCoreIds = new Set(msg.socketedCoreIds);
+        this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
+        if (!wasUnlocked && this.greatBarrierUnlocked) {
+          this.audio.playCoreAwaken();
+          this.renderer.spawnParticles(0.5, 1.15, 0.5, '#38bdf8', 24, 3.8);
+          this.renderer.addCameraTrauma(0.6);
+          this.showToast('アビサル・コア完全覚醒! 封印の大障壁(外周)が解除されました!');
+        } else if (this.socketedCoreIds.size > prevCoreCount) {
+          this.audio.playCoreAwaken();
+          this.renderer.spawnParticles(0.5, 1.15, 0.5, '#38bdf8', 20, 3.4);
+          this.showToast(`アビサル・コア奉納 (${this.socketedCoreIds.size}/3)`);
+        }
+        this.emitHud(true);
+        break;
+      }
       case 'error': {
         this.showToast(`サーバー通知: ${msg.message}`);
         break;
@@ -2314,7 +2399,9 @@ export class GameEngine {
     if (this.player.selectedHotbarIndex === index) return;
     this.player.selectedHotbarIndex = index;
     this.touchHoldLastPlace = null;
-    this.scheduleOnlineInventorySync();
+    if (this.playMode === 'online' && this.onlineStatus === 'connected') {
+      this.netClient.send({ type: 'select_hotbar', index });
+    }
     this.emitHud(true);
   }
 
@@ -2325,12 +2412,22 @@ export class GameEngine {
 
   public switchLoadout(index: number): void {
     if (index < 0 || index > 2) return;
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') return;
+      this.player.activeLoadoutIndex = index;
+      const stats = this.getPlayerStats();
+      this.player.maxHp = stats.maxHp;
+      this.player.hp = Math.min(this.player.hp, stats.maxHp);
+      this.netClient.send({ type: 'switch_loadout', index });
+      this.showToast(`装備セット ${index + 1} に切替`);
+      this.emitHud(true);
+      return;
+    }
     this.player.activeLoadoutIndex = index;
     const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.markMetaDirty();
-    this.scheduleOnlineInventorySync();
     this.showToast(`装備セット ${index + 1} に切替`);
     this.emitHud(true);
   }
@@ -2396,6 +2493,13 @@ export class GameEngine {
     }
   }
 
+  private toOnlineSlotRef(ref: SlotLocationRef): OnlineSlotRef | null {
+    if (ref.container === 'hotbar') return { container: 'hotbar', index: ref.index };
+    if (ref.container === 'inventory') return { container: 'inventory', index: ref.index };
+    if (ref.container === 'equip') return { container: 'equip', slotKey: ref.slotKey };
+    return null;
+  }
+
   public swapSlots(a: SlotLocationRef, b: SlotLocationRef): void {
     // Online server-authoritative chest transfers prevent item duplication & desync
     if (this.playMode === 'online' && (a.container === 'chest' || b.container === 'chest')) {
@@ -2408,7 +2512,6 @@ export class GameEngine {
       const chestId = a.container === 'chest' ? a.chestId : b.container === 'chest' ? b.chestId : '';
       if (!chestId || this.onlineStatus !== 'connected') return;
       if (a.container === 'chest' && b.container === 'chest' && a.chestId !== b.chestId) return;
-      this.flushOnlineInventorySync();
       this.netClient.send({
         type: 'chest_action',
         action: 'swap',
@@ -2416,6 +2519,19 @@ export class GameEngine {
         a: { container: a.container, index: a.index },
         b: { container: b.container, index: b.index },
       });
+      return;
+    }
+
+    // [C-1] Online server-authoritative inventory/hotbar/equipment swap
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') return;
+      const refA = this.toOnlineSlotRef(a);
+      const refB = this.toOnlineSlotRef(b);
+      if (!refA || !refB) {
+        this.showToast('オンラインモードではポーチへの移動は利用できません');
+        return;
+      }
+      this.netClient.send({ type: 'swap_inv_slot', a: refA, b: refB });
       return;
     }
 
@@ -2457,7 +2573,6 @@ export class GameEngine {
         slotA.count -= move;
         if (slotA.count <= 0) this.writeSlot(a, null);
         this.markMetaDirty();
-        this.scheduleOnlineInventorySync();
         this.emitHud(true);
         return;
       }
@@ -2469,7 +2584,6 @@ export class GameEngine {
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
     this.markMetaDirty();
-    this.scheduleOnlineInventorySync();
     this.emitHud(true);
   }
 
@@ -2481,6 +2595,11 @@ export class GameEngine {
 
     // 1. If clicking an equipped slot, move back to bag/hotbar preserving exact durability & reinforcement
     if (ref.container === 'equip') {
+      if (this.playMode === 'online') {
+        if (this.onlineStatus !== 'connected') return;
+        this.netClient.send({ type: 'quick_equip', ref: { container: 'equip', slotKey: ref.slotKey } });
+        return;
+      }
       let rem = transferSlotToSlots(this.player.inventory, slot);
       if (rem > 0) {
         rem = transferSlotToSlots(this.player.hotbar, { ...slot, count: rem });
@@ -2491,7 +2610,6 @@ export class GameEngine {
         this.player.maxHp = stats.maxHp;
         this.player.hp = Math.min(this.player.hp, stats.maxHp);
         this.markMetaDirty();
-        this.scheduleOnlineInventorySync();
         this.emitHud(true);
       } else {
         this.showToast('インベントリに空きがありません');
@@ -2501,12 +2619,15 @@ export class GameEngine {
 
     // 1.5 If clicking a pouch slot, move back to inventory/hotbar
     if (ref.container === 'pouch') {
+      if (this.playMode === 'online') {
+        this.showToast('オンラインモードではポーチ操作は利用できません');
+        return;
+      }
       let rem = transferSlotToSlots(this.player.inventory, slot);
       if (rem > 0) rem = transferSlotToSlots(this.player.hotbar, { ...slot, count: rem });
       if (rem === 0) this.writeSlot(ref, null);
       else slot.count = rem;
       this.markMetaDirty();
-      this.scheduleOnlineInventorySync();
       this.audio.playPickup();
       this.emitHud(true);
       return;
@@ -2522,7 +2643,6 @@ export class GameEngine {
             ((ref.container === 'inventory' || ref.container === 'hotbar') && !def.equipSlot)
           ) {
             if (this.onlineStatus !== 'connected') return;
-            this.flushOnlineInventorySync();
             this.netClient.send({
               type: 'chest_action',
               action: 'quick_transfer',
@@ -2555,6 +2675,14 @@ export class GameEngine {
 
     // 3. Equip armor / shield / ring directly into active loadout
     if (def.equipSlot) {
+      if (this.playMode === 'online') {
+        if (this.onlineStatus !== 'connected') return;
+        const onlineRef = this.toOnlineSlotRef(ref);
+        if (!onlineRef) return;
+        this.netClient.send({ type: 'quick_equip', ref: onlineRef });
+        this.audio.playPickup();
+        return;
+      }
       const loadout = getActiveLoadout(this.player);
       let targetKey: EquipSlotKey = def.equipSlot;
       if (def.category === 'ring' && loadout.ring1 && !loadout.ring2) {
@@ -2567,7 +2695,6 @@ export class GameEngine {
       this.player.maxHp = stats.maxHp;
       this.player.hp = Math.min(this.player.hp, stats.maxHp);
       this.markMetaDirty();
-      this.scheduleOnlineInventorySync();
       this.audio.playPickup();
       this.emitHud(true);
       return;
@@ -2660,6 +2787,10 @@ export class GameEngine {
   }
 
   public cookInPot(): void {
+    if (!this.getNearbyStationFlags().hasCookingPot) {
+      this.showToast('調理鍋を設置し、近くで調理してください');
+      return;
+    }
     if (this.cookingPot.outputDish && this.cookingPot.outputCount > 0) {
       this.showToast('先に完成した料理を手動で取り出してください');
       return;
@@ -2828,9 +2959,6 @@ export class GameEngine {
       if (ref.container !== 'hotbar' && ref.container !== 'inventory') {
         return;
       }
-      if (this.onlineInvSyncTimer !== null) {
-        this.flushOnlineInventorySync();
-      }
       const sent = this.netClient.send({
         type: 'use_item',
         container: ref.container,
@@ -2972,7 +3100,6 @@ export class GameEngine {
     if (!chest) return;
     if (this.playMode === 'online') {
       if (this.onlineStatus !== 'connected') return;
-      this.flushOnlineInventorySync();
       this.netClient.send({
         type: 'chest_action',
         action: 'deposit_all',
@@ -3015,23 +3142,104 @@ export class GameEngine {
     return findNearbyEligibleChests(origin.x, origin.y, Array.from(this.chests.values()));
   }
 
-  public craftById(recipeId: string): void {
+  public craftById(recipeId: string, requestedCount = 1): void {
     const recipe = RECIPE_DEFS.get(recipeId);
     if (!recipe) return;
     if (!isRecipeAllowedAtStation(recipe, this.craftStationKind, this.craftStationTier)) {
       this.showToast('現在の作業台ではこのレシピを製作できません');
       return;
     }
+    if (recipe.station === 'furnace' && !this.getNearbyStationFlags().hasFurnace) {
+      this.showToast('精錬炉を設置し、近くで精錬してください');
+      return;
+    }
+    const batchCount = Math.max(1, Math.min(999, Math.floor(requestedCount)));
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      const available = countAvailableMaterials(this.player.hotbar, this.player.inventory, []);
+      const maxPossible = getMaxCraftableCount(recipe, available);
+      if (maxPossible <= 0) {
+        this.showToast('素材が不足しています');
+        return;
+      }
+      const actualReq = Math.min(maxPossible, batchCount);
+      const sent = this.netClient.send({
+        type: 'craft_recipe',
+        recipeId,
+        count: actualReq,
+      });
+      if (sent) {
+        this.grantSkillXp('crafting', Math.min(40, actualReq * 3));
+        const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
+        this.audio.playCraftChime();
+        this.showToast(`${outName} ×${recipe.outputCount * actualReq} を製作しました`);
+      }
+      return;
+    }
     const nearbyChests = this.getNearbyChestsForCrafting();
-    const res = craftRecipe(recipe, this.player, nearbyChests, this.pouches);
-    if (res.ok) {
-      this.grantSkillXp('crafting', 3);
+    if (batchCount <= 1) {
+      const res = craftRecipe(recipe, this.player, nearbyChests, this.pouches);
+      if (res.ok) {
+        this.grantSkillXp('crafting', 3);
+        this.invalidateHeavyHudCache();
+        this.markMetaDirty();
+        const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
+        this.audio.playCraftChime();
+        this.showToast(`${outName} ×${recipe.outputCount} を製作しました`);
+        this.emitHud(true);
+      } else if (res.reason) {
+        this.showToast(res.reason);
+      }
+      return;
+    }
+    const res = craftRecipeBatch(recipe, batchCount, this.player, nearbyChests, this.pouches);
+    if (res.ok && res.outputTotal > 0) {
+      this.grantSkillXp('crafting', Math.min(40, res.craftedTimes * 2));
       this.invalidateHeavyHudCache();
       this.markMetaDirty();
-      this.flushOnlineInventorySync();
       const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
       this.audio.playCraftChime();
-      this.showToast(`${outName} ×${recipe.outputCount} を製作しました`);
+      this.showToast(`${outName} ×${res.outputTotal} を一括製作しました`);
+      this.emitHud(true);
+    } else if (res.reason) {
+      this.showToast(res.reason);
+    }
+  }
+
+  public craftAllIngots(): void {
+    if (!this.getNearbyStationFlags().hasFurnace) {
+      this.showToast('精錬炉を設置し、近くでインゴットを一括製作してください');
+      return;
+    }
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      const sent = this.netClient.send({ type: 'craft_all_ingots' });
+      if (sent) {
+        this.grantSkillXp('crafting', 6);
+        this.audio.playCraftChime();
+        this.showToast('手持ち鉱石のインゴット一括精錬をリクエストしました');
+      }
+      return;
+    }
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = craftAllIngotsFromInventory(this.player, nearbyChests, this.pouches);
+    if (res.ok && res.totalIngots > 0) {
+      this.grantSkillXp('crafting', Math.min(40, res.totalIngots * 2));
+      this.invalidateHeavyHudCache();
+      this.markMetaDirty();
+      this.audio.playCraftChime();
+      const summary = res.craftedByItem
+        .slice(0, 3)
+        .map((e) => `${getItemDef(e.itemId)?.name ?? e.itemId}×${e.count}`)
+        .join('・');
+      const extra = res.craftedByItem.length > 3 ? ` 他` : '';
+      this.showToast(`インゴット一括製作: ${summary}${extra} (計${res.totalIngots}個)`);
       this.emitHud(true);
     } else if (res.reason) {
       this.showToast(res.reason);
@@ -3039,15 +3247,37 @@ export class GameEngine {
   }
 
   public reinforceByRef(ref: SlotLocationRef): void {
+    if (!this.getNearbyStationFlags().hasReinforce) {
+      this.showToast('修理・補強作業台を設置し、近くで修理・補強してください');
+      return;
+    }
     const slot = this.readSlot(ref);
     if (!slot) return;
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      const onlineRef = this.toOnlineSlotRef(ref);
+      if (!onlineRef) {
+        this.showToast('オンラインモードではバッグまたは装備欄のアイテムのみ補強できます');
+        return;
+      }
+      const sent = this.netClient.send({ type: 'reinforce_slot', ref: onlineRef });
+      if (sent) {
+        this.grantSkillXp('crafting', 5);
+        const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
+        this.audio.playCraftChime();
+        this.showToast(`${name} の補強をリクエストしました`);
+      }
+      return;
+    }
     const nearbyChests = this.getNearbyChestsForCrafting();
     const res = reinforceEquipmentSlot(slot, this.player, nearbyChests, this.pouches);
     if (res.ok) {
       this.grantSkillXp('crafting', 5);
       this.invalidateHeavyHudCache();
       this.markMetaDirty();
-      this.flushOnlineInventorySync();
       const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
       this.audio.playCraftChime();
       this.showToast(`${name} を補強 (+15%性能 / 耐久200%)`);
@@ -3065,6 +3295,14 @@ export class GameEngine {
       return;
     }
     if (this.socketedCoreIds.has(coreItemId)) return;
+    if (this.playMode === 'online') {
+      if (this.onlineStatus !== 'connected') {
+        this.showToast('サーバーへ接続中です');
+        return;
+      }
+      this.netClient.send({ type: 'socket_core', coreItemId });
+      return;
+    }
     // Check player holds the Boss Core in hotbar or inventory
     let removed = false;
     for (const arr of [this.player.hotbar, this.player.inventory]) {
@@ -4431,6 +4669,7 @@ export class GameEngine {
           facingX: this.player.facingX,
           facingY: this.player.facingY,
           dash: sendDash || undefined,
+          teleportEpoch: this.onlineTeleportEpoch,
         });
         if (!sent) {
           this.predictionBuffer.reset();
@@ -5427,9 +5666,6 @@ export class GameEngine {
       if (loadedWall === WallId.None && (loadedOv === OverlayId.None || loadedOv === OverlayId.CorePedestal)) {
         return;
       }
-      if (this.onlineInvSyncTimer !== null) {
-        this.flushOnlineInventorySync();
-      }
       if (!isBareHand && slot) {
         if (this.pendingOnlineMineTools.length >= 16) {
           this.pendingOnlineMineTools.shift();
@@ -5836,9 +6072,6 @@ export class GameEngine {
             this.showToast('リスポーン地点の周辺(1マス以内)は保護されています。少し離れてから設置してください');
           }
           return false;
-        }
-        if (this.onlineInvSyncTimer !== null) {
-          this.flushOnlineInventorySync();
         }
         const sent = this.netClient.send({
           type: 'place',
@@ -6291,6 +6524,7 @@ export class GameEngine {
       this.cachedAutomationSummary = this.automation.getHudSummary();
     }
 
+    const nearbyStations = this.getNearbyStationFlags();
     this.cb.onHudUpdate({
       phase: this.phase,
       activeModal: this.activeModal,
@@ -6298,6 +6532,9 @@ export class GameEngine {
       craftStationKind: this.craftStationKind,
       craftStationTier: this.craftStationTier,
       craftStationCoords: this.craftStationCoords ? { ...this.craftStationCoords } : null,
+      nearbyHasFurnace: nearbyStations.hasFurnace,
+      nearbyHasReinforce: nearbyStations.hasReinforce,
+      nearbyHasCookingPot: nearbyStations.hasCookingPot,
       nearbyChestCount: this.cachedNearbyChestCount,
       hp: Math.round(this.player.hp),
       maxHp: this.playMode === 'online' ? Math.round(this.player.maxHp) : Math.round(stats.maxHp),

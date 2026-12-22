@@ -69,6 +69,7 @@ export interface SelfPlayerSnapshot {
   hasShield?: boolean;
   blockReduction?: number;
   permanentMaxHpBonus?: number;
+  teleportEpoch?: number;
 }
 
 export interface EnemySnapshot {
@@ -172,6 +173,12 @@ export type ChestActionMessage =
       b: ChestSwapEndpoint;
     };
 
+export interface OnlineSlotRef {
+  container: 'hotbar' | 'inventory' | 'equip';
+  index?: number;
+  slotKey?: EquipSlotKey;
+}
+
 export type ClientToServerMessage =
   | {
       type: 'auth';
@@ -187,6 +194,7 @@ export type ClientToServerMessage =
       facingX: number;
       facingY: number;
       dash?: boolean;
+      teleportEpoch?: number;
     }
   | {
       type: 'mine';
@@ -206,6 +214,14 @@ export type ClientToServerMessage =
       type: 'sync_inventory';
       inventoryState: OnlinePlayerInventoryState;
     }
+  | { type: 'select_hotbar'; index: number }
+  | { type: 'switch_loadout'; index: number }
+  | { type: 'swap_inv_slot'; a: OnlineSlotRef; b: OnlineSlotRef }
+  | { type: 'quick_equip'; ref: OnlineSlotRef }
+  | { type: 'craft_recipe'; recipeId: string; count?: number }
+  | { type: 'craft_all_ingots' }
+  | { type: 'reinforce_slot'; ref: OnlineSlotRef }
+  | { type: 'socket_core'; coreItemId: string }
   | { type: 'chest_open'; chestId: string }
   | ChestActionMessage
   | { type: 'use_item'; container: 'hotbar' | 'inventory'; index: number }
@@ -236,6 +252,9 @@ export type ServerToClientMessage =
       color: string;
       onlineCount: number;
       dead?: boolean;
+      teleportEpoch?: number;
+      socketedCoreIds?: string[];
+      greatBarrierUnlocked?: boolean;
       inventoryState?: OnlinePlayerInventoryState;
     }
   | {
@@ -254,6 +273,7 @@ export type ServerToClientMessage =
       tx: number;
       ty: number;
       cell: number;
+      dir?: Direction;
       damaged?: boolean;
       destroyed?: boolean;
       resisted?: boolean;
@@ -277,6 +297,7 @@ export type ServerToClientMessage =
       drops?: DropSnapshot[];
       activeBoss?: ActiveBossHud | null;
     }
+  | { type: 'world_meta_sync'; socketedCoreIds: string[]; greatBarrierUnlocked: boolean }
   | { type: 'chat_message'; entry: ChatMessageEntry }
   | { type: 'chest_sync'; chest: ChestEntity }
   | { type: 'chest_remove'; chestId: string }

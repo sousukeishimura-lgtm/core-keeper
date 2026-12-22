@@ -190,6 +190,7 @@ export interface ProjectileInstance {
   armorIgnoring?: boolean;
   isCrit?: boolean;
   skillId?: 'magic' | 'ranged';
+  ownerPlayerId?: string;
 }
 
 export interface PlayerState {
@@ -486,6 +487,9 @@ export interface HudSnapshot {
   craftStationKind: 'hand' | 'workbench' | 'furnace' | 'reinforce';
   craftStationTier: number;
   craftStationCoords: { x: number; y: number } | null;
+  nearbyHasFurnace?: boolean;
+  nearbyHasReinforce?: boolean;
+  nearbyHasCookingPot?: boolean;
   nearbyChestCount: number;
   hp: number;
   maxHp: number;

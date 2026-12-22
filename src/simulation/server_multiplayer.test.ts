@@ -201,8 +201,9 @@ test('WorldSimulation: authoritative mining persists across DB restart & idle ch
     // Place player within reach of that wall and mine until destroyed
     runtime.record.x = wallTx - 0.8;
     runtime.record.y = wallTy + 0.5;
+    const mineBaseNow = Date.now();
     for (let i = 0; i < 6; i++) {
-      sim1.handleMine(created.player.playerId, wallTx, wallTy, 90, false);
+      sim1.handleMine(created.player.playerId, wallTx, wallTy, 90, false, mineBaseNow + i * 500);
       if (getWallId(sim1.getTile(wallTx, wallTy)) === WallId.None) break;
     }
     assert.equal(getWallId(sim1.getTile(wallTx, wallTy)), WallId.None);
@@ -640,7 +641,8 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     assert.ok(startDirt > 0);
 
     // handlePlace consumes dirt_block and includes itemId in tile_delta
-    assert.equal(sim.handlePlace(p1.player.playerId, 2, 3, 'dirt_block', 1), true);
+    const tPlaceBase = Date.now();
+    assert.equal(sim.handlePlace(p1.player.playerId, 2, 3, 'dirt_block', 1, tPlaceBase), true);
     assert.equal(rt1.inventoryState.hotbar[dirtSlotIdx]?.count, startDirt - 1);
     assert.equal(rt1.inventoryState.blocksPlaced, 1);
     const placeDelta = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.placed);
@@ -648,8 +650,8 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     assert.equal(placeDelta.itemId, 'dirt_block');
 
     // handlePlace rejects unowned items with NO_ITEM error
-    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'torch_nonexistent_check', 1), false);
-    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'stone_block', 1), false);
+    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'torch_nonexistent_check', 1, tPlaceBase + 200), false);
+    assert.equal(sim.handlePlace(p1.player.playerId, 3, 3, 'stone_block', 1, tPlaceBase + 400), false);
     const noItemErr = inbox1.find((m) => m.type === 'error' && m.code === 'NO_ITEM');
     assert.ok(noItemErr, 'expected NO_ITEM error for unowned placeable');
 
@@ -658,7 +660,8 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     rt1.record.y = 3.5;
     inbox1.length = 0;
     inbox2.length = 0;
-    assert.equal(sim.handleMine(p1.player.playerId, 2, 3, 25, false), true);
+    const tMineBase = tPlaceBase + 1000;
+    assert.equal(sim.handleMine(p1.player.playerId, 2, 3, 25, false, tMineBase), true);
     assert.equal(rt1.inventoryState.hotbar[0]?.durability, startDur - 1);
     const dmg1 = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.damaged);
     const dmg2 = inbox2.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.damaged);
@@ -668,7 +671,7 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     inbox1.length = 0;
     inbox2.length = 0;
     for (let i = 0; i < 6; i++) {
-      sim.handleMine(p1.player.playerId, 2, 3, 90, false);
+      sim.handleMine(p1.player.playerId, 2, 3, 90, false, tMineBase + (i + 1) * 500);
       if (getWallId(sim.getTile(2, 3)) === WallId.None) break;
     }
     const brk1 = inbox1.find((m) => m.type === 'tile_delta' && m.tx === 2 && m.ty === 3 && m.destroyed);
@@ -999,8 +1002,9 @@ test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-
     rt1Re.record.y = 3.2;
     inboxRe.length = 0;
     sim2.combat.drops.length = 0;
+    const chestMineBase = Date.now();
     for (let i = 0; i < 6; i++) {
-      sim2.handleMine(p1Re.playerId, 2, 3, 120, false);
+      sim2.handleMine(p1Re.playerId, 2, 3, 120, false, chestMineBase + i * 500);
       if (getWallId(sim2.getTile(2, 3)) === WallId.None) break;
     }
     assert.ok(inboxRe.some((m) => m.type === 'chest_remove' && m.chestId === chestId));
@@ -1069,11 +1073,7 @@ test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item h
     const inbox: ServerToClientMessage[] = [];
     const rt = sim1.attachPlayer(p1.player, p1.rawToken, (m) => inbox.push(m));
 
-    // Equip copper_helm (+15 maxHp, +10 armor) and copper_chest (+25 maxHp, +16 armor)
-    const synced = structuredClone(rt.inventoryState);
-    synced.loadouts[0].helmet = { itemId: 'copper_helm', count: 1, durability: 120, maxDurability: 120 };
-    synced.loadouts[0].chest = { itemId: 'copper_chest', count: 1, durability: 140, maxDurability: 140 };
-    synced.loadouts[0].offhand = null;
+    // Seed server-owned items & equip copper_helm (+15 maxHp, +10 armor) and copper_chest (+25 maxHp, +16 armor)
     const cookedDish = {
       pairKey: 'cave_berry|slime_meat',
       ingredientIds: ['cave_berry', 'slime_meat'] as [string, string],
@@ -1086,9 +1086,13 @@ test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item h
       permanentHpSourceIds: [],
       buffs: { damagePct: 0.1, durationSec: 90 },
     };
-    synced.inventory[0] = { itemId: 'cooked_dish', count: 2, cookedData: cookedDish };
-    synced.inventory[1] = { itemId: 'amber_larva', count: 2 };
-    assert.equal(sim1.syncPlayerInventory(p1.player.playerId, synced), true);
+    rt.inventoryState.inventory[0] = { itemId: 'cooked_dish', count: 2, cookedData: cookedDish };
+    rt.inventoryState.inventory[1] = { itemId: 'amber_larva', count: 2 };
+    rt.inventoryState.inventory[2] = { itemId: 'copper_helm', count: 1, durability: 120, maxDurability: 120 };
+    rt.inventoryState.inventory[3] = { itemId: 'copper_chest', count: 1, durability: 140, maxDurability: 140 };
+    assert.equal(sim1.handleQuickEquip(p1.player.playerId, { container: 'inventory', index: 2 }), true);
+    assert.equal(sim1.handleQuickEquip(p1.player.playerId, { container: 'inventory', index: 3 }), true);
+    assert.equal(sim1.handleQuickEquip(p1.player.playerId, { container: 'equip', slotKey: 'offhand' }), true);
 
     // State snapshot reflects maxHp > 100 and armor > 0
     inbox.length = 0;

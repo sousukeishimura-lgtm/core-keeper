@@ -7,7 +7,10 @@ import {
   MAX_WS_PAYLOAD_BYTES,
   WS_HEARTBEAT_INTERVAL_MS,
 } from '../shared/constants';
-import { WorldSessionManager } from './WorldSessionManager';
+import {
+  WorldSessionManager,
+  type WorldSessionManagerOptions,
+} from './WorldSessionManager';
 import { WorldSimulation } from './WorldSimulation';
 import { WorldRepository } from './storage/WorldRepository';
 
@@ -29,6 +32,69 @@ export interface CreateServerOptions {
   seed?: number;
   attachVite?: boolean;
   registerSignalHandlers?: boolean;
+  allowedOrigins?: string;
+  sessionOptions?: WorldSessionManagerOptions;
+}
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function extractHostname(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    return closeIdx >= 0 ? trimmed.slice(0, closeIdx + 1) : trimmed;
+  }
+  const colonIdx = trimmed.indexOf(':');
+  return colonIdx >= 0 ? trimmed.slice(0, colonIdx) : trimmed;
+}
+
+/**
+ * Validates the WebSocket HTTP Upgrade Origin header to prevent cross-site WebSocket hijacking (CSWSH).
+ * Non-browser clients without an Origin header are allowed; browser Origin headers must match the Host,
+ * an entry in ALLOWED_ORIGINS, or loopback-to-loopback in non-production environments.
+ */
+export function isAllowedWebSocketOrigin(
+  originHeader: string | undefined,
+  hostHeader: string | undefined,
+  allowedOriginsRaw?: string,
+  nodeEnv = process.env.NODE_ENV,
+): boolean {
+  if (!originHeader) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  if (allowedOriginsRaw) {
+    const allowList = allowedOriginsRaw
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0);
+    if (allowList.includes(parsed.origin.toLowerCase())) {
+      return true;
+    }
+  }
+
+  if (hostHeader) {
+    const primaryHost = hostHeader.split(',')[0].trim().toLowerCase();
+    if (parsed.host.toLowerCase() === primaryHost) {
+      return true;
+    }
+    if (
+      nodeEnv !== 'production' &&
+      LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase()) &&
+      LOOPBACK_HOSTNAMES.has(extractHostname(primaryHost))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export async function createAbyssalServer(
@@ -44,7 +110,7 @@ export async function createAbyssalServer(
     baseDataDir: options.baseDataDir,
   });
   const simulation = new WorldSimulation(repo, options.seed ?? DEFAULT_ONLINE_SEED);
-  const sessions = new WorldSessionManager(repo, simulation);
+  const sessions = new WorldSessionManager(repo, simulation, options.sessionOptions);
 
   const app = express();
   app.disable('x-powered-by');
@@ -91,18 +157,32 @@ export async function createAbyssalServer(
   }
 
   const httpServer = http.createServer(app);
+  const allowedOrigins = options.allowedOrigins ?? process.env.ALLOWED_ORIGINS;
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
     maxPayload: MAX_WS_PAYLOAD_BYTES,
+    verifyClient: (info, callback) => {
+      const origin = info.req.headers.origin;
+      const fwdHost = info.req.headers['x-forwarded-host'];
+      const hostHeader =
+        (typeof fwdHost === 'string' && fwdHost.length > 0 ? fwdHost : undefined) ??
+        info.req.headers.host;
+      if (isAllowedWebSocketOrigin(origin, hostHeader, allowedOrigins)) {
+        callback(true);
+      } else {
+        callback(false, 403, 'Forbidden Origin');
+      }
+    },
   });
 
   wss.on('error', (err) => {
     console.error('[AbyssalServer] WebSocketServer error:', err);
   });
 
-  wss.on('connection', (ws) => {
-    sessions.handleConnection(ws);
+  wss.on('connection', (ws, req) => {
+    const clientIp = req.socket?.remoteAddress || 'unknown';
+    sessions.handleConnection(ws, clientIp);
   });
 
   simulation.start();

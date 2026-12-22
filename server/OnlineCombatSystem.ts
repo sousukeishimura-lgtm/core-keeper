@@ -38,6 +38,7 @@ import type {
   EnemyInstance,
   ProjectileInstance,
 } from '../src/types/entity';
+import type { CookedDishData } from '../src/types/item';
 import { WallId, type WorldConfig, getWallId } from '../src/types/world';
 
 export interface OnlineCombatPlayerView {
@@ -59,8 +60,29 @@ export interface OnlineCombatPlayerView {
   swingUntilMs: number;
 }
 
+export interface OnlineDropSlotMeta {
+  durability?: number;
+  maxDurability?: number;
+  reinforced?: boolean;
+  cookedData?: CookedDishData;
+  priority?: boolean;
+}
+
 export interface OnlineDropEntry extends DropSnapshot {
   age: number;
+  durability?: number;
+  maxDurability?: number;
+  reinforced?: boolean;
+  cookedData?: CookedDishData;
+  priority?: boolean;
+}
+
+interface EnemyStageCacheEntry {
+  x: number;
+  y: number;
+  defeatedBossCount: number;
+  onlinePlayerCount: number;
+  mult: StagedEnemyMultipliers;
 }
 
 export interface OnlineCombatHost {
@@ -75,7 +97,12 @@ export interface OnlineCombatHost {
   onPlayerArmorDamaged?: (playerId: string) => void;
   onPlayerShieldBlocked?: (playerId: string) => void;
   onPlayerWeaponUsed?: (playerId: string) => void;
-  onPlayerPickupItem: (playerId: string, itemId: string, count: number) => number;
+  onPlayerPickupItem: (
+    playerId: string,
+    itemId: string,
+    count: number,
+    meta?: OnlineDropSlotMeta,
+  ) => number;
   onDefeatedBossChanged: () => void;
   broadcastEventAt: (x: number, y: number, event: CombatEventMessage) => void;
   sendEventToPlayer: (playerId: string, event: CombatEventMessage) => void;
@@ -88,6 +115,7 @@ export class OnlineCombatSystem {
 
   private readonly host: OnlineCombatHost;
   private readonly mobSpawner = new MobSpawnSystem();
+  private readonly enemyStageCache = new Map<number, EnemyStageCacheEntry>();
   private defeatedBossIds = new Set<string>();
   private nextEnemyUid = 1;
   private nextProjectileUid = 1;
@@ -102,6 +130,14 @@ export class OnlineCombatSystem {
 
   public getDefeatedBossIds(): string[] {
     return Array.from(this.defeatedBossIds);
+  }
+
+  public clearTransientEntities(): void {
+    this.enemies.length = 0;
+    this.projectiles.length = 0;
+    this.drops.length = 0;
+    this.enemyStageCache.clear();
+    this.initialMobsSeeded = false;
   }
 
   public getActiveEnemyCount(): number {
@@ -127,9 +163,62 @@ export class OnlineCombatSystem {
     });
   }
 
-  public spawnWorldDrop(x: number, y: number, itemId: string, count: number): void {
-    if (count <= 0) return;
-    if (this.drops.length >= ONLINE_DROP_MAX_COUNT) return;
+  private getCachedEnemyStageMultipliers(e: EnemyInstance): StagedEnemyMultipliers {
+    const defeatedBossCount = this.host.getDefeatedBossCount
+      ? this.host.getDefeatedBossCount()
+      : this.defeatedBossIds.size;
+    const onlinePlayerCount = this.host.getOnlinePlayerCount
+      ? this.host.getOnlinePlayerCount()
+      : 1;
+    const cached = this.enemyStageCache.get(e.uid);
+    if (
+      cached &&
+      cached.defeatedBossCount === defeatedBossCount &&
+      cached.onlinePlayerCount === onlinePlayerCount
+    ) {
+      const dx = e.x - cached.x;
+      const dy = e.y - cached.y;
+      if (dx * dx + dy * dy <= 64) {
+        return cached.mult;
+      }
+    }
+    const mult = computeStagedEnemyMultipliers({
+      distFromCore: Math.hypot(e.x, e.y),
+      defeatedBossCount,
+      hardMode: Boolean(this.host.getWorldConfig().hardMode),
+      onlinePlayerCount,
+    });
+    this.enemyStageCache.set(e.uid, {
+      x: e.x,
+      y: e.y,
+      defeatedBossCount,
+      onlinePlayerCount,
+      mult,
+    });
+    return mult;
+  }
+
+  public spawnWorldDrop(
+    x: number,
+    y: number,
+    itemId: string,
+    count: number,
+    meta?: OnlineDropSlotMeta,
+  ): boolean {
+    if (count <= 0) return false;
+    const isPriority = Boolean(meta?.priority);
+    if (this.drops.length >= ONLINE_DROP_MAX_COUNT) {
+      if (isPriority) {
+        // Evict the oldest non-priority drop so chest-spill items are never silently lost.
+        const evictIdx = this.drops.findIndex((d) => !d.priority);
+        if (evictIdx >= 0) {
+          this.drops.splice(evictIdx, 1);
+        }
+        // If all drops are priority, allow bounded overflow so player gear/loot stays intact.
+      } else {
+        return false;
+      }
+    }
     this.drops.push({
       id: this.nextDropId++,
       itemId,
@@ -139,7 +228,13 @@ export class OnlineCombatSystem {
       vx: (Math.random() - 0.5) * 2.2,
       vy: (Math.random() - 0.5) * 2.2,
       age: 0,
+      durability: meta?.durability,
+      maxDurability: meta?.maxDurability,
+      reinforced: meta?.reinforced,
+      cookedData: meta?.cookedData ? { ...meta.cookedData } : undefined,
+      priority: isPriority || undefined,
     });
+    return true;
   }
 
   public ensureInitialCavernSlimes(): void {
@@ -295,7 +390,10 @@ export class OnlineCombatSystem {
 
       if (e.state === 'dying') {
         e.dyingTimer -= dt;
-        if (e.dyingTimer <= 0) this.enemies.splice(i, 1);
+        if (e.dyingTimer <= 0) {
+          this.enemyStageCache.delete(e.uid);
+          this.enemies.splice(i, 1);
+        }
         continue;
       }
 
@@ -323,6 +421,7 @@ export class OnlineCombatSystem {
       }
 
       if (!e.isBoss && dist > ONLINE_REGULAR_MOB_DESPAWN_RADIUS) {
+        this.enemyStageCache.delete(e.uid);
         this.enemies.splice(i, 1);
         continue;
       }
@@ -339,7 +438,7 @@ export class OnlineCombatSystem {
         continue;
       }
 
-      const stageMult = this.getStageMultipliers(e.x, e.y);
+      const stageMult = this.getCachedEnemyStageMultipliers(e);
 
       if (e.state === 'attack') {
         e.stateTimer -= dt;
@@ -506,11 +605,11 @@ export class OnlineCombatSystem {
 
   private spawnProjectile(
     fromPlayer: boolean, x: number, y: number, vx: number, vy: number,
-    damage: number, radius: number, colorHex: string, isCrit = false,
+    damage: number, radius: number, colorHex: string, isCrit = false, ownerPlayerId?: string,
   ): void {
     if (this.projectiles.length >= ONLINE_PROJECTILE_MAX_COUNT) this.projectiles.shift();
     this.projectiles.push({
-      uid: this.nextProjectileUid++, fromPlayer, x, y, vx, vy, damage, radius, life: 1.8, colorHex, isCrit,
+      uid: this.nextProjectileUid++, fromPlayer, x, y, vx, vy, damage, radius, life: 1.8, colorHex, isCrit, ownerPlayerId,
     });
   }
 
@@ -527,7 +626,7 @@ export class OnlineCombatSystem {
         for (const e of this.enemies) {
           if (e.state === 'dying') continue;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
-            this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy);
+            this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy, p.ownerPlayerId);
             hit = true; break;
           }
         }
@@ -561,7 +660,19 @@ export class OnlineCombatSystem {
         d.y += (dy / Math.max(0.05, dist)) * pull * dt;
       }
       if (dist < 0.6) {
-        const rem = this.host.onPlayerPickupItem(p.playerId, d.itemId, d.count);
+        const meta: OnlineDropSlotMeta | undefined =
+          d.durability !== undefined ||
+          d.maxDurability !== undefined ||
+          d.reinforced ||
+          d.cookedData
+            ? {
+                durability: d.durability,
+                maxDurability: d.maxDurability,
+                reinforced: d.reinforced,
+                cookedData: d.cookedData,
+              }
+            : undefined;
+        const rem = this.host.onPlayerPickupItem(p.playerId, d.itemId, d.count, meta);
         const pickedCount = d.count - rem;
         if (pickedCount > 0) {
           this.host.sendEventToPlayer(p.playerId, {
@@ -602,7 +713,18 @@ export class OnlineCombatSystem {
       player.attackCooldownUntilMs = nowMs + cooldownMs;
       player.swingUntilMs = nowMs + Math.round(cooldownMs * 0.75);
       const roll = computeOutgoingDamage({ baseDamage, critChance, reinforced: opts?.reinforced });
-      this.spawnProjectile(true, player.x + nx * 0.5, player.y + ny * 0.5, nx * 13.5, ny * 13.5, roll.damage, 0.26, item.accentHex, roll.isCrit);
+      this.spawnProjectile(
+        true,
+        player.x + nx * 0.5,
+        player.y + ny * 0.5,
+        nx * 13.5,
+        ny * 13.5,
+        roll.damage,
+        0.26,
+        item.accentHex,
+        roll.isCrit,
+        player.playerId,
+      );
       this.host.onPlayerWeaponUsed?.(player.playerId);
       this.host.broadcastEventAt(player.x, player.y, {
         type: 'combat_event', kind: 'player_slash', x: player.x + nx * 0.55, y: player.y + ny * 0.55,
@@ -706,31 +828,43 @@ export class OnlineCombatSystem {
   }
 
   public projectEnemiesForViewer(isVisible: (x: number, y: number) => boolean): EnemySnapshot[] {
-    return this.enemies
-      .filter((e) => isVisible(e.x, e.y))
-      .map((e) => ({
+    const out: EnemySnapshot[] = [];
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (!isVisible(e.x, e.y)) continue;
+      out.push({
         uid: e.uid, defId: e.defId, name: e.name, isBoss: e.isBoss, policy: e.policy,
         x: e.x, y: e.y, vx: e.vx, vy: e.vy, hp: e.hp, maxHp: e.maxHp, radius: e.radius,
         state: e.state, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
         telegraphX: e.telegraphX, telegraphY: e.telegraphY, telegraphRadius: e.telegraphRadius,
-      }));
+      });
+    }
+    return out;
   }
 
   public projectProjectilesForViewer(isVisible: (x: number, y: number) => boolean): ProjectileSnapshot[] {
-    return this.projectiles
-      .filter((p) => isVisible(p.x, p.y))
-      .map((p) => ({
+    const out: ProjectileSnapshot[] = [];
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (!isVisible(p.x, p.y)) continue;
+      out.push({
         uid: p.uid, fromPlayer: p.fromPlayer, x: p.x, y: p.y,
         vx: p.vx, vy: p.vy, radius: p.radius, colorHex: p.colorHex,
-      }));
+      });
+    }
+    return out;
   }
 
   public projectDropsForViewer(isVisible: (x: number, y: number) => boolean): DropSnapshot[] {
-    return this.drops
-      .filter((d) => isVisible(d.x, d.y))
-      .map((d) => ({
+    const out: DropSnapshot[] = [];
+    for (let i = 0; i < this.drops.length; i++) {
+      const d = this.drops[i];
+      if (!isVisible(d.x, d.y)) continue;
+      out.push({
         id: d.id, itemId: d.itemId, count: d.count, x: d.x, y: d.y, vx: d.vx, vy: d.vy,
-      }));
+      });
+    }
+    return out;
   }
 
   public getActiveBossForPlayer(px: number, py: number): ActiveBossHud | null {

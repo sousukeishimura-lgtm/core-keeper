@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { MINING_CONFIG, getItemDef } from '../data/registry';
+import { ALL_RECIPES, MINING_CONFIG, getItemDef } from '../data/registry';
 import { SlotLocationRef } from '../engine/GameEngine';
 import {
   EQUIP_SLOT_KEYS,
@@ -7,6 +7,8 @@ import {
   countAvailableMaterials,
   findNearbyEligibleChests,
   getAvailableRecipes,
+  getMaxCraftableCount,
+  isIngotRecipe,
 } from '../simulation/InventorySystem';
 import { HudSnapshot } from '../types/entity';
 import { InventorySlot } from '../types/item';
@@ -15,7 +17,8 @@ interface CraftingPanelProps {
   hud: HudSnapshot;
   iconUrls: Map<string, string>;
   onClose: () => void;
-  onCraft: (recipeId: string) => void;
+  onCraft: (recipeId: string, count?: number) => void;
+  onCraftAllIngots: () => void;
   onReinforce: (ref: SlotLocationRef) => void;
 }
 
@@ -43,10 +46,13 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
   iconUrls,
   onClose,
   onCraft,
+  onCraftAllIngots,
   onReinforce,
 }) => {
+  const canReinforceHere = Boolean(hud.nearbyHasReinforce);
+  const canSmeltHere = Boolean(hud.nearbyHasFurnace);
   const [tab, setTab] = useState<'craft' | 'reinforce'>(
-    hud.craftStationKind === 'reinforce' ? 'reinforce' : 'craft',
+    hud.craftStationKind === 'reinforce' && canReinforceHere ? 'reinforce' : 'craft',
   );
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
 
@@ -61,9 +67,24 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
   );
 
   const availableMap = useMemo(
-    () => countAvailableMaterials(hud.hotbar, hud.inventory, nearbyChests, hud.pouches),
-    [hud.hotbar, hud.inventory, nearbyChests, hud.pouches],
+    () =>
+      countAvailableMaterials(
+        hud.hotbar,
+        hud.inventory,
+        nearbyChests,
+        isOnline ? undefined : hud.pouches,
+      ),
+    [hud.hotbar, hud.inventory, nearbyChests, hud.pouches, isOnline],
   );
+
+  const craftableIngotTotal = useMemo(() => {
+    let total = 0;
+    for (const r of ALL_RECIPES) {
+      if (!isIngotRecipe(r)) continue;
+      total += getMaxCraftableCount(r, availableMap) * r.outputCount;
+    }
+    return total;
+  }, [availableMap]);
 
   const recipes = useMemo(() => {
     const base = getAvailableRecipes(
@@ -172,16 +193,43 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
             </button>
             <button
               type="button"
+              data-testid="craft-tab-reinforce"
               onClick={() => setTab('reinforce')}
               className={`px-3 py-1.5 text-xs font-semibold rounded cursor-pointer ${
                 tab === 'reinforce'
-                  ? 'bg-[#34d399] text-[#0c1411]'
-                  : 'bg-[#1a202b] text-[#d6ceb9] hover:bg-[#242d3d]'
+                  ? canReinforceHere
+                    ? 'bg-[#34d399] text-[#0c1411]'
+                    : 'bg-[#2c3340] text-[#cbd5e1] border border-[#f59e0b]/45'
+                  : canReinforceHere
+                    ? 'bg-[#1a202b] text-[#d6ceb9] hover:bg-[#242d3d]'
+                    : 'bg-[#141821] text-[#8d8575] hover:bg-[#1c2230]'
               }`}
             >
-              装備補強 (+15% / 耐久200%)
+              {canReinforceHere
+                ? '装備補強 (+15% / 耐久200%)'
+                : '装備補強 (要: 修理・補強作業台)'}
             </button>
           </div>
+
+          {tab === 'craft' && (hud.craftStationKind === 'furnace' || canSmeltHere) && (
+            <button
+              type="button"
+              data-testid="craft-all-ingots-btn"
+              disabled={!canSmeltHere || craftableIngotTotal <= 0}
+              onClick={onCraftAllIngots}
+              className={`px-3 py-1.5 text-xs font-bold rounded transition-colors shrink-0 ${
+                canSmeltHere && craftableIngotTotal > 0
+                  ? 'bg-[#f59e0b] hover:bg-[#fbbf24] text-[#13110d] cursor-pointer'
+                  : 'bg-[#1a1f29] text-[#6d6658] cursor-not-allowed'
+              }`}
+            >
+              {!canSmeltHere
+                ? 'インゴット一括精錬 (精錬炉が必要)'
+                : craftableIngotTotal > 0
+                  ? `手持ち鉱石を一括精錬 (×${craftableIngotTotal})`
+                  : '手持ち鉱石を一括精錬 (鉱石なし)'}
+            </button>
+          )}
 
           {tab === 'craft' && hud.craftStationKind !== 'furnace' && (
             <div className="flex flex-wrap gap-1">
@@ -223,7 +271,13 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
               recipes.map((recipe) => {
                 const outDef = getItemDef(recipe.outputItemId);
                 const icon = iconUrls.get(recipe.outputItemId);
-                const craftable = canCraftRecipe(recipe, availableMap);
+                const stationReady = recipe.station !== 'furnace' || canSmeltHere;
+                const craftable = stationReady && canCraftRecipe(recipe, availableMap);
+                const maxCraft = stationReady ? getMaxCraftableCount(recipe, availableMap) : 0;
+                const supportsBatch =
+                  isIngotRecipe(recipe) ||
+                  ((recipe.category === 'material' || recipe.category === 'build') &&
+                    (outDef?.maxStack ?? 1) > 1);
 
                 return (
                   <div
@@ -282,28 +336,52 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
                       })}
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={!craftable}
-                      onClick={() => onCraft(recipe.id)}
-                      className={`px-3.5 py-1.5 text-xs font-bold rounded transition-colors ${
-                        craftable
-                          ? 'bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer'
-                          : 'bg-[#1a1f29] text-[#6d6658] cursor-not-allowed'
-                      }`}
-                    >
-                      製作
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {supportsBatch && maxCraft > 1 && (
+                        <button
+                          type="button"
+                          data-testid={`craft-batch-${recipe.id}`}
+                          onClick={() => onCraft(recipe.id, maxCraft)}
+                          className="px-2.5 py-1.5 text-xs font-bold rounded bg-[#f59e0b]/20 hover:bg-[#f59e0b]/35 border border-[#f59e0b]/60 text-[#fde68a] cursor-pointer font-mono-num transition-colors"
+                        >
+                          一括 ×{maxCraft * recipe.outputCount}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!craftable}
+                        onClick={() => onCraft(recipe.id, 1)}
+                        className={`px-3.5 py-1.5 text-xs font-bold rounded transition-colors ${
+                          craftable
+                            ? 'bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer'
+                            : 'bg-[#1a1f29] text-[#6d6658] cursor-not-allowed'
+                        }`}
+                      >
+                        製作
+                      </button>
+                    </div>
                   </div>
                 );
               })
             )
           ) : (
             <div className="space-y-2">
-              <p className="text-xs text-[#a7f3d0] bg-[#10241d] border border-[#34d399]/35 rounded px-3 py-2">
-                補強すると攻撃速度を除く全ステータスが <strong>+15%</strong> 上昇し、耐久値が{' '}
-                <strong>200%</strong> に超過修復されます（耐久100%以下で補強解除・再補強可）。
-              </p>
+              {!canReinforceHere ? (
+                <div
+                  data-testid="reinforce-station-required"
+                  className="text-xs text-[#fde68a] bg-[#2a1f10] border border-[#f59e0b]/45 rounded px-3 py-2.5 space-y-1"
+                >
+                  <div className="font-bold">修理・補強作業台が近くにありません</div>
+                  <p className="text-[#e2cfa2]">
+                    銅の作業台 (Tier 2) で「修理・補強作業台」を製作・設置し、その近くで使用すると装備の修理・補強 (+15% / 耐久200%) が解放されます。
+                  </p>
+                </div>
+              ) : (
+                <p className="text-xs text-[#a7f3d0] bg-[#10241d] border border-[#34d399]/35 rounded px-3 py-2">
+                  補強すると攻撃速度を除く全ステータスが <strong>+15%</strong> 上昇し、耐久値が{' '}
+                  <strong>200%</strong> に超過修復されます（耐久100%以下で補強解除・再補強可）。
+                </p>
+              )}
 
               {reinforceTargets.length === 0 ? (
                 <div className="text-xs text-[#9c9382] py-6 text-center">
@@ -360,15 +438,15 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
                         </span>
                         <button
                           type="button"
-                          disabled={!canAfford}
+                          disabled={!canReinforceHere || !canAfford}
                           onClick={() => onReinforce(ref)}
                           className={`px-3.5 py-1.5 text-xs font-bold rounded transition-colors ${
-                            canAfford
+                            canReinforceHere && canAfford
                               ? 'bg-[#34d399] hover:bg-[#6ee7b7] text-[#0c1411] cursor-pointer'
                               : 'bg-[#1a1f29] text-[#6d6658] cursor-not-allowed'
                           }`}
                         >
-                          補強・修復
+                          {canReinforceHere ? '補強・修復' : '作業台が必要'}
                         </button>
                       </div>
                     </div>
