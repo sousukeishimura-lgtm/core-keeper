@@ -496,16 +496,22 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           );
           continue;
         }
-        // Rich introductory copper ore wall pocket right outside sanctuary
+        // Rich introductory copper ore wall pocket & ancient wood root pockets right outside sanctuary
         const nearOre =
           (tx === 10 && ty === 2) ||
           (tx === 10 && ty === -2) ||
           (tx === -10 && ty === 2) ||
           (tx === 2 && ty === -10) ||
           (tx === -2 && ty === 10);
+        const nearWoodRoot =
+          !nearOre &&
+          ((tx === 10 && ty === 4) ||
+            (tx === -10 && ty === -4) ||
+            (tx === 4 && ty === 10) ||
+            (tx === -4 && ty === -10));
         cells[idx] = packCell(
           GroundId.Dirt,
-          WallId.Dirt,
+          nearWoodRoot ? WallId.Wood : WallId.Dirt,
           nearOre ? OverlayId.OreCopper : OverlayId.None,
         );
         continue;
@@ -587,6 +593,15 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
             oreRoll < threshold * 0.65 && biome.secondaryOreId !== OverlayId.None
               ? biome.secondaryOreId
               : biome.primaryOreId;
+        } else if (biome.id === 'primordial_dirt' || biome.id === 'jade_forest') {
+          // Natural underground tree roots / timber veins
+          const woodCluster = fbm2D(tx * 0.17, ty * 0.17, config.seed + 7331, 2);
+          const woodRoll = hash2D(tx, ty, config.seed + 9127);
+          const isDirtWood = biome.id === 'primordial_dirt' && woodCluster > 0.66 && woodRoll < 0.28;
+          const isForestWood = biome.id === 'jade_forest' && woodCluster > 0.58 && woodRoll < 0.42;
+          if (isDirtWood || isForestWood) {
+            wallId = WallId.Wood;
+          }
         }
       }
 

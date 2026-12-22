@@ -1,8 +1,9 @@
 import * as THREE from 'three';
+import { sampleLightmapBilinear } from '../../shared/appearance';
 import { solveDynamicLightMap } from '../simulation/LightingSolver';
 import { LightSource } from '../types/world';
 
-export const LIGHTMAP_SIZE = 44; // 44x44 tile dynamic shadow-cast window around camera
+export const LIGHTMAP_SIZE = 48; // 48x48 tile dynamic shadow-cast window around camera
 const MOVE_THRESHOLD_SQ = 0.25 * 0.25;
 const FLICKER_INTERVAL_SEC = 0.16;
 
@@ -152,6 +153,25 @@ export class LightingSystem {
 
   public getOrigin(): { x: number; y: number } {
     return { x: this.lastOriginX, y: this.lastOriginY };
+  }
+
+  /**
+   * Samples the wall-occluded dynamic lightmap at world (wx, wz) in XZ space.
+   * Returns perceived luminance and writes HDR-scaled RGB into `out`.
+   */
+  public sampleLight(wx: number, wz: number, out: THREE.Color): number {
+    return sampleLightmapBilinear(
+      this.data,
+      this.lastOriginX,
+      this.lastOriginY,
+      this.size,
+      wx,
+      wz,
+      0.06,
+      0.07,
+      0.11,
+      out,
+    );
   }
 
   public dispose(): void {

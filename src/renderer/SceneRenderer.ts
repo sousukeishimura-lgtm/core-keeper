@@ -1,7 +1,16 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  HeldVisualKind,
+  PlayerAppearance,
+  appearanceKey,
+  getAmbientParticleProfile,
+  getSlashArcStyle,
+  isRareDropItem,
+  resolveHeldVisualKind,
+} from '../../shared/appearance';
+import type { RemotePlayerSnapshot } from '../../shared/protocol';
 import { getEnemyDef, getItemDef } from '../data/registry';
-import { ChunkData, LightSource } from '../types/world';
 import {
   ActiveBomb,
   AutomationDevice,
@@ -13,27 +22,57 @@ import {
   PlayerState,
   ProjectileInstance,
 } from '../types/entity';
+import { ChunkData, LightSource } from '../types/world';
 import { AutomationRenderer } from './AutomationRenderer';
 import { CattleRenderer } from './CattleRenderer';
 import { ChunkMeshManager } from './ChunkMeshManager';
 import { FloatingTextKind, FloatingTextOverlay } from './FloatingTextOverlay';
 import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle, createProceduralAtlas } from './ProceduralAtlas';
-import type { RemotePlayerSnapshot } from '../../shared/protocol';
+import { ProceduralTextureBundle, createProceduralTextures } from './ProceduralTextures';
 
-interface RemotePlayerVisual {
+interface ExplorerRig {
   root: THREE.Group;
   body: THREE.Group;
-  rightArm: THREE.Group;
+  cloak: THREE.Mesh;
   leftLeg: THREE.Mesh;
   rightLeg: THREE.Mesh;
+  leftArm: THREE.Group;
+  rightArm: THREE.Group;
+  heldAnchor: THREE.Group;
+  heldFlame: THREE.Object3D | null;
+  shieldMesh: THREE.Group;
+  hairGroup: THREE.Group;
+  armorHelmGroup: THREE.Group;
+  headlampMat: THREE.MeshBasicMaterial;
+  tunicMat: THREE.MeshStandardMaterial;
+  cloakMat: THREE.MeshStandardMaterial;
+  helmetMat: THREE.MeshStandardMaterial;
+  bootMat: THREE.MeshStandardMaterial;
+  skinMat: THREE.MeshStandardMaterial;
+  faceMat: THREE.MeshStandardMaterial;
+  packMat: THREE.MeshStandardMaterial;
+  hairMat: THREE.MeshStandardMaterial;
+  leatherMat: THREE.MeshStandardMaterial;
+  shieldMat: THREE.MeshStandardMaterial;
+  baseTunicColor: THREE.Color;
+  baseCloakColor: THREE.Color;
+  baseHelmetColor: THREE.Color;
+  baseBootColor: THREE.Color;
+  baseSkinColor: THREE.Color;
+  baseHairColor: THREE.Color;
+  baseLeatherColor: THREE.Color;
+  appearanceHash: string;
+}
+
+interface RemotePlayerVisual {
+  rig: ExplorerRig;
   nameSprite: THREE.Sprite;
   nameTexture: THREE.CanvasTexture;
   nameMat: THREE.SpriteMaterial;
-  cloakMat: THREE.MeshStandardMaterial;
-  tunicMat: THREE.MeshStandardMaterial;
   nickname: string;
   color: string;
+  fallbackTunicHex: string;
   x: number;
   y: number;
   yaw: number;
@@ -44,17 +83,61 @@ interface EnemyVisual {
   root: THREE.Group;
   bodyGroup: THREE.Group;
   bodyMat: THREE.MeshStandardMaterial;
+  accentMat: THREE.MeshStandardMaterial;
+  baseBodyColor: THREE.Color;
+  baseAccentColor: THREE.Color;
   baseEmissive: THREE.Color;
   baseEmissiveIntensity: number;
   telegraphGroup: THREE.Group;
+  telegraphInner: THREE.Mesh;
   telegraphMat: THREE.MeshBasicMaterial;
+  telegraphInnerMat: THREE.MeshBasicMaterial;
+  windupMaxSec: number;
   hpBarBg: THREE.Mesh | null;
   hpBarFill: THREE.Mesh | null;
   segmentMeshes?: THREE.Mesh[];
   orbitOrbs?: THREE.Mesh[];
 }
 
+interface DropVisual {
+  group: THREE.Group;
+  gem: THREE.Mesh;
+  gemMat: THREE.MeshStandardMaterial;
+  baseColor: THREE.Color;
+  halo: THREE.Mesh;
+  haloMat: THREE.MeshBasicMaterial;
+  beacon: THREE.Mesh | null;
+  beaconMat: THREE.MeshBasicMaterial | null;
+  isRare: boolean;
+}
+
+interface ProjectileVisual {
+  group: THREE.Group;
+  core: THREE.Mesh;
+  coreMat: THREE.MeshBasicMaterial;
+  glow: THREE.Sprite;
+  glowMat: THREE.SpriteMaterial;
+  colorHex: string;
+}
+
 interface SlashBurst {
+  group: THREE.Group;
+  outerMat: THREE.MeshBasicMaterial;
+  coreMat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  baseYaw: number;
+}
+
+interface RingBurst {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  maxScale: number;
+}
+
+interface DashGhost {
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   life: number;
@@ -75,7 +158,21 @@ interface Particle {
   color: THREE.Color;
 }
 
+interface AmbientParticle {
+  ox: number;
+  oy: number;
+  oz: number;
+  phase: number;
+  speedMul: number;
+  sizeMul: number;
+  useSecondary: boolean;
+}
+
 const MAX_PARTICLES = 220;
+const MAX_AMBIENT_PARTICLES = 96;
+const AMBIENT_SPREAD_XZ = 24;
+const AMBIENT_HEIGHT_MAX = 3.2;
+
 const _pMat = new THREE.Matrix4();
 const _pPos = new THREE.Vector3();
 const _pQuat = new THREE.Quaternion();
@@ -84,6 +181,8 @@ const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _hitPoint = new THREE.Vector3();
+const _sampleLight = new THREE.Color();
+const _tintLight = new THREE.Color();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -100,9 +199,23 @@ function detectSoftwareGl(): boolean {
   }
 }
 
+function detectReducedMotion(): boolean {
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Three.js 2.5D top-down renderer with composite 3D Explorer, Abyssal Core Monument,
- * pooled particles, dynamic wall-occluded lightmap, and software-WebGL pacing.
+ * Three.js 2.5D top-down renderer inspired by Core Keeper:
+ * - Procedural pixel-textured 2.5D Explorer rigs with dynamic equipment/held-item sync & outlines
+ * - Dynamic wall-occluded lightmap sampling across actors, enemies, and loot drops
+ * - Layered weapon-colored slash arcs, guard bursts, dash afterimages, glow trails & ambient cave particles
  */
 export class SceneRenderer {
   public readonly renderer: THREE.WebGLRenderer;
@@ -110,6 +223,7 @@ export class SceneRenderer {
   public readonly camera: THREE.PerspectiveCamera;
   public readonly isSoftwareGl: boolean;
   public readonly atlas: ProceduralAtlasBundle;
+  public readonly textures: ProceduralTextureBundle;
   public readonly lighting: LightingSystem;
   public readonly chunkMeshes: ChunkMeshManager;
   public readonly automationRenderer: AutomationRenderer;
@@ -119,21 +233,30 @@ export class SceneRenderer {
   private container: HTMLElement;
   private resizeObserver: ResizeObserver;
   private canvasRect = { left: 0, top: 0, width: 1280, height: 720 };
+  private reducedMotion = detectReducedMotion();
 
-  // Composite 3D Hero Entities
-  private explorerGroup: THREE.Group;
-  private explorerBody: THREE.Group;
-  private explorerRightArm: THREE.Group;
-  private explorerLeftLeg: THREE.Mesh;
-  private explorerRightLeg: THREE.Mesh;
+  // Shared outlines & shadow materials
+  private outlineMat: THREE.MeshBasicMaterial;
+  private actorShadowGeo: THREE.PlaneGeometry;
+  private actorShadowMat: THREE.MeshBasicMaterial;
+
+  // Composite 3D Hero Entity
+  private explorerRig: ExplorerRig;
   private shieldDome: THREE.Group;
+  private shieldDomeMat: THREE.MeshBasicMaterial;
+  private guardRingMat: THREE.MeshBasicMaterial;
   private playerLight: THREE.PointLight;
+  private lastDashGhostMs = 0;
 
+  // Abyssal Core Monument + pulsing rune ground halo
   private coreMonument: THREE.Group;
   private coreCrystal: THREE.Mesh;
   private coreCrystalMat: THREE.MeshStandardMaterial;
   private coreRingA: THREE.Mesh;
   private coreRingB: THREE.Mesh;
+  private coreHalo: THREE.Mesh;
+  private coreHaloMat: THREE.MeshBasicMaterial;
+  private coreRuneRing: THREE.Mesh;
   private coreRelicOrbs: THREE.Mesh[] = [];
 
   // Hover tile selection cursor (3D wireframe box + top-face auto-aim lock rim)
@@ -142,31 +265,55 @@ export class SceneRenderer {
   private hoverMat: THREE.LineBasicMaterial;
   private hoverTopRim: THREE.Mesh;
   private hoverTopMat: THREE.MeshBasicMaterial;
+  private lastHoverKey = '';
+  private lastPlayerLightKey = '';
+  private lastAmbientFocusX = Number.NaN;
+  private lastAmbientFocusZ = Number.NaN;
 
-  // Pooled 3D particle InstancedMesh
+  // Pooled 3D debris/spark particle InstancedMesh
   private particleMesh: THREE.InstancedMesh;
   private particles: Particle[] = [];
   private particleCursor = 0;
   private particleColorDirty = false;
 
+  // Pooled ambient biome cave particles (dust motes, spores, rising embers)
+  private ambientMesh: THREE.InstancedMesh;
+  private ambientMat: THREE.MeshBasicMaterial;
+  private ambientParticles: AmbientParticle[] = [];
+  private ambientBiomeId = 'dirt_cavern';
+  private ambientColorPrimary = new THREE.Color('#93c5fd');
+  private ambientColorSecondary = new THREE.Color('#fde68a');
+  private ambientSpeedY = 0.09;
+  private ambientDriftSpeed = 0.24;
+  private ambientBaseScale = 0.052;
+
   // Dropped item pickups
-  private dropMeshes = new Map<number, THREE.Group>();
+  private dropMeshes = new Map<number, DropVisual>();
   private dropGeo: THREE.OctahedronGeometry;
-  private dropShadowGeo: THREE.CircleGeometry;
-  private dropShadowMat: THREE.MeshBasicMaterial;
+  private dropHaloGeo: THREE.PlaneGeometry;
+  private dropBeaconGeo: THREE.CylinderGeometry;
+
   private readonly onContextLost = (e: Event): void => {
     e.preventDefault();
   };
 
-  // Phase 2 Enemies, Projectiles & Slash Bursts
+  // Enemies, Remote Allies, Projectiles, Slash Arcs, Guard Rings & Dash Ghosts
   private enemyVisuals = new Map<number, EnemyVisual>();
   private remotePlayerVisuals = new Map<string, RemotePlayerVisual>();
-  private projectileMeshes = new Map<number, THREE.Mesh>();
+  private projectileMeshes = new Map<number, ProjectileVisual>();
+  private activeDropIds = new Set<number>();
+  private activeEnemyUids = new Set<number>();
+  private activeProjUids = new Set<number>();
+  private activeRemoteIds = new Set<string>();
   private projectileGeo: THREE.SphereGeometry;
-  private slashGeo: THREE.RingGeometry;
+  private slashGeoCache = new Map<HeldVisualKind, { outer: THREE.RingGeometry; core: THREE.RingGeometry }>();
   private slashBursts: SlashBurst[] = [];
+  private ringBurstGeo: THREE.RingGeometry;
+  private ringBursts: RingBurst[] = [];
+  private dashGhostGeo: THREE.BoxGeometry;
+  private dashGhosts: DashGhost[] = [];
 
-  // Shared unit geometry & static material pools for enemies (prevents per-spawn GPU allocation)
+  // Shared unit geometry & static material pools
   private unitSphereGeo: THREE.SphereGeometry;
   private unitBoxGeo: THREE.BoxGeometry;
   private unitOctaGeo: THREE.OctahedronGeometry;
@@ -175,15 +322,15 @@ export class SceneRenderer {
   private unitCircleGeo: THREE.CircleGeometry;
   private unitRingGeo: THREE.RingGeometry;
   private unitPlaneGeo: THREE.PlaneGeometry;
-  private enemyShadowMat: THREE.MeshBasicMaterial;
-  private enemyTelegraphInnerMat: THREE.MeshBasicMaterial;
   private enemyHpBgMat: THREE.MeshBasicMaterial;
   private enemyHpFillMat: THREE.MeshBasicMaterial;
   private enemyEyeBossMat: THREE.MeshBasicMaterial;
   private enemyEyeMobMat: THREE.MeshBasicMaterial;
   private enemyCrownMat: THREE.MeshStandardMaterial;
   private enemyMandibleMat: THREE.MeshStandardMaterial;
-  private sharedEnemySkip: Set<THREE.BufferGeometry | THREE.Material>;
+  private torchWoodMat: THREE.MeshStandardMaterial;
+  private torchFlameMat: THREE.MeshBasicMaterial;
+  private sharedSkip: Set<THREE.BufferGeometry | THREE.Material>;
 
   // Camera smoothing & shake trauma
   private camTargetX = 0.5;
@@ -202,9 +349,9 @@ export class SceneRenderer {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.14;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = false; // Wall occlusion handled by exact 2-pass lightmap!
+    this.renderer.shadowMap.enabled = false;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -212,13 +359,14 @@ export class SceneRenderer {
     this.floatingText = new FloatingTextOverlay(this.container);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x090b10);
-    this.scene.fog = new THREE.FogExp2(0x090b10, 0.016);
+    this.scene.background = new THREE.Color(0x06080f);
+    this.scene.fog = new THREE.FogExp2(0x06080f, 0.019);
 
-    // Studio environment map for PBR metallics (Explorer helmet, pickaxe, Core brass)
+    // Subtle studio environment reflections for metallic helmets & blades without washing out emissives
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envScene = new RoomEnvironment();
     this.scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+    this.scene.environmentIntensity = 0.36;
     envScene.dispose();
     pmrem.dispose();
 
@@ -227,44 +375,153 @@ export class SceneRenderer {
     this.camera.position.set(0.5, 16.5, 11.5);
     this.camera.lookAt(0.5, 0, 2.5);
 
-    // Balanced warm/cool subterranean lighting rig for 3D actors & props
-    const hemi = new THREE.HemisphereLight(0x88b4dc, 0x261f1b, 0.72);
+    // Restrained global ambient rig so characters sit inside torch pools & cave shadows
+    const hemi = new THREE.HemisphereLight(0x7ca7d6, 0x1a1518, 0.38);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xffe1b8, 1.15);
+    const keyLight = new THREE.DirectionalLight(0xffe0b2, 0.72);
     keyLight.position.set(8, 18, 10);
     this.scene.add(keyLight);
 
-    this.playerLight = new THREE.PointLight(0xffcb85, 2.6, 11, 1.6);
+    this.playerLight = new THREE.PointLight(0xffcb85, 2.0, 10.5, 1.75);
     this.playerLight.position.set(0.5, 1.4, 3.5);
     this.scene.add(this.playerLight);
 
-    // Core procedural subsystems
+    // Procedural texture & atlas bundles
     this.atlas = createProceduralAtlas(this.renderer.capabilities.getMaxAnisotropy());
+    this.textures = createProceduralTextures();
+
     const adaptiveLightSize =
       this.isSoftwareGl || (typeof window !== 'undefined' && window.innerWidth < 800) ? 36 : undefined;
     this.lighting = new LightingSystem(adaptiveLightSize);
-    this.chunkMeshes = new ChunkMeshManager(this.atlas, this.lighting);
+    this.chunkMeshes = new ChunkMeshManager(
+      this.atlas,
+      this.lighting,
+      this.textures.lightHaloTexture,
+      this.textures.glowSpriteTexture,
+    );
     this.scene.add(this.chunkMeshes.root);
     this.automationRenderer = new AutomationRenderer(this.scene);
-    this.cattleRenderer = new CattleRenderer(this.scene);
+    this.cattleRenderer = new CattleRenderer(this.scene, this.textures.contactShadowTexture);
 
-    // Build Composite 3D Explorer & Core Monument
-    const exp = this.buildCompositeExplorer();
-    this.explorerGroup = exp.root;
-    this.explorerBody = exp.body;
-    this.explorerRightArm = exp.rightArm;
-    this.explorerLeftLeg = exp.leftLeg;
-    this.explorerRightLeg = exp.rightLeg;
-    this.shieldDome = exp.shieldDome;
-    this.scene.add(this.explorerGroup);
+    // Shared unit geometries & outline/shadow materials
+    this.unitSphereGeo = new THREE.SphereGeometry(1, 12, 10);
+    this.unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+    this.unitOctaGeo = new THREE.OctahedronGeometry(1, 0);
+    this.unitConeGeo = new THREE.ConeGeometry(1, 1, 7);
+    this.unitCylGeo = new THREE.CylinderGeometry(1, 0.78, 1, 8);
+    this.unitCircleGeo = new THREE.CircleGeometry(1, 16);
+    this.unitRingGeo = new THREE.RingGeometry(0.84, 1.0, 28);
+    this.unitPlaneGeo = new THREE.PlaneGeometry(1, 1);
 
+    this.outlineMat = new THREE.MeshBasicMaterial({
+      color: 0x0b0e17,
+      side: THREE.BackSide,
+    });
+    this.actorShadowGeo = new THREE.PlaneGeometry(1, 1);
+    this.actorShadowGeo.rotateX(-Math.PI / 2);
+    this.actorShadowMat = new THREE.MeshBasicMaterial({
+      map: this.textures.contactShadowTexture,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+
+    this.enemyHpBgMat = new THREE.MeshBasicMaterial({ color: 0x0b0e17, side: THREE.DoubleSide });
+    this.enemyHpFillMat = new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide });
+    this.enemyEyeBossMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    this.enemyEyeMobMat = new THREE.MeshBasicMaterial({ color: 0xf8fafc });
+    this.enemyCrownMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.22,
+      metalness: 0.85,
+    });
+    this.enemyMandibleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.4 });
+    this.torchWoodMat = new THREE.MeshStandardMaterial({ color: 0x7c4f2b, roughness: 0.85 });
+    this.torchFlameMat = new THREE.MeshBasicMaterial({ color: 0xfcd34d });
+
+    this.dropGeo = new THREE.OctahedronGeometry(0.17, 0);
+    this.dropHaloGeo = new THREE.PlaneGeometry(1, 1);
+    this.dropHaloGeo.rotateX(-Math.PI / 2);
+    this.dropBeaconGeo = new THREE.CylinderGeometry(0.03, 0.22, 1.35, 8, 1, true);
+    this.projectileGeo = new THREE.SphereGeometry(0.18, 10, 8);
+    this.ringBurstGeo = new THREE.RingGeometry(0.72, 1.0, 24);
+    this.ringBurstGeo.rotateX(-Math.PI / 2);
+    this.dashGhostGeo = new THREE.BoxGeometry(0.42, 0.86, 0.26);
+
+    this.sharedSkip = new Set<THREE.BufferGeometry | THREE.Material>([
+      this.unitSphereGeo,
+      this.unitBoxGeo,
+      this.unitOctaGeo,
+      this.unitConeGeo,
+      this.unitCylGeo,
+      this.unitCircleGeo,
+      this.unitRingGeo,
+      this.unitPlaneGeo,
+      this.actorShadowGeo,
+      this.actorShadowMat,
+      this.outlineMat,
+      this.enemyHpBgMat,
+      this.enemyHpFillMat,
+      this.enemyEyeBossMat,
+      this.enemyEyeMobMat,
+      this.enemyCrownMat,
+      this.enemyMandibleMat,
+      this.torchWoodMat,
+      this.torchFlameMat,
+      this.dropGeo,
+      this.dropHaloGeo,
+      this.dropBeaconGeo,
+      this.projectileGeo,
+      this.ringBurstGeo,
+      this.dashGhostGeo,
+    ]);
+
+    // Build local 2.5D pixel-textured Explorer
+    this.explorerRig = this.buildExplorerRig('#c24136', '#2f5e7d');
+    this.shieldDome = new THREE.Group();
+    this.shieldDome.visible = false;
+    this.shieldDomeMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const domeMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.78, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      this.shieldDomeMat,
+    );
+    domeMesh.position.y = 0.05;
+    this.shieldDome.add(domeMesh);
+
+    this.guardRingMat = new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const guardRing = new THREE.Mesh(new THREE.RingGeometry(0.66, 0.84, 24), this.guardRingMat);
+    guardRing.rotation.x = -Math.PI / 2;
+    guardRing.position.y = 0.05;
+    this.shieldDome.add(guardRing);
+    this.explorerRig.root.add(this.shieldDome);
+    this.scene.add(this.explorerRig.root);
+
+    // Build Abyssal Core Monument with additive rune ground halo
     const core = this.buildCoreMonument();
     this.coreMonument = core.root;
     this.coreCrystal = core.crystal;
     this.coreCrystalMat = core.crystalMat;
     this.coreRingA = core.ringA;
     this.coreRingB = core.ringB;
+    this.coreHalo = core.halo;
+    this.coreHaloMat = core.haloMat;
+    this.coreRuneRing = core.runeRing;
     this.coreRelicOrbs = core.relicOrbs;
     this.scene.add(this.coreMonument);
 
@@ -290,11 +547,10 @@ export class SceneRenderer {
     this.hoverTopRim = new THREE.Mesh(rimGeo, this.hoverTopMat);
     this.hoverTopRim.position.y = 0.455;
     this.hoverCursor.add(this.hoverTopRim);
-
     this.hoverCursor.visible = false;
     this.scene.add(this.hoverCursor);
 
-    // Zero-GC Pooled Particle InstancedMesh
+    // Zero-GC pooled debris/spark particles
     const pGeo = new THREE.BoxGeometry(0.14, 0.14, 0.14);
     const pMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     this.particleMesh = new THREE.InstancedMesh(pGeo, pMat, MAX_PARTICLES);
@@ -322,69 +578,30 @@ export class SceneRenderer {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
 
-    this.dropGeo = new THREE.OctahedronGeometry(0.17, 0);
-    this.dropShadowGeo = new THREE.CircleGeometry(0.18, 10);
-    this.dropShadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
+    // Pooled ambient cave dust motes / glowing spores / rising embers
+    const ambGeo = new THREE.OctahedronGeometry(1, 0);
+    this.ambientMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
       transparent: true,
-      opacity: 0.4,
+      opacity: 0.52,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    this.projectileGeo = new THREE.SphereGeometry(0.2, 8, 8);
-    this.slashGeo = new THREE.RingGeometry(0.45, 1.18, 12, 1, -Math.PI * 0.42, Math.PI * 0.84);
-    this.slashGeo.rotateX(-Math.PI / 2);
-
-    // Initialize shared enemy unit geometry & material pools
-    this.unitSphereGeo = new THREE.SphereGeometry(1, 12, 10);
-    this.unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
-    this.unitOctaGeo = new THREE.OctahedronGeometry(1, 0);
-    this.unitConeGeo = new THREE.ConeGeometry(1, 1, 7);
-    this.unitCylGeo = new THREE.CylinderGeometry(1, 0.75, 1, 6);
-    this.unitCircleGeo = new THREE.CircleGeometry(1, 16);
-    this.unitRingGeo = new THREE.RingGeometry(0.84, 1.0, 24);
-    this.unitPlaneGeo = new THREE.PlaneGeometry(1, 1);
-
-    this.enemyShadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.44,
-      depthWrite: false,
-    });
-    this.enemyTelegraphInnerMat = new THREE.MeshBasicMaterial({
-      color: 0xef4444,
-      transparent: true,
-      opacity: 0.16,
-      depthWrite: false,
-    });
-    this.enemyHpBgMat = new THREE.MeshBasicMaterial({ color: 0x0f172a, side: THREE.DoubleSide });
-    this.enemyHpFillMat = new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide });
-    this.enemyEyeBossMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
-    this.enemyEyeMobMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    this.enemyCrownMat = new THREE.MeshStandardMaterial({
-      color: 0xfacc15,
-      roughness: 0.22,
-      metalness: 0.85,
-    });
-    this.enemyMandibleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.4 });
-
-    this.sharedEnemySkip = new Set<THREE.BufferGeometry | THREE.Material>([
-      this.unitSphereGeo,
-      this.unitBoxGeo,
-      this.unitOctaGeo,
-      this.unitConeGeo,
-      this.unitCylGeo,
-      this.unitCircleGeo,
-      this.unitRingGeo,
-      this.unitPlaneGeo,
-      this.enemyShadowMat,
-      this.enemyTelegraphInnerMat,
-      this.enemyHpBgMat,
-      this.enemyHpFillMat,
-      this.enemyEyeBossMat,
-      this.enemyEyeMobMat,
-      this.enemyCrownMat,
-      this.enemyMandibleMat,
-    ]);
+    this.ambientMesh = new THREE.InstancedMesh(ambGeo, this.ambientMat, MAX_AMBIENT_PARTICLES);
+    this.ambientMesh.frustumCulled = false;
+    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
+      this.ambientParticles.push({
+        ox: (Math.random() - 0.5) * AMBIENT_SPREAD_XZ,
+        oy: 0.25 + Math.random() * AMBIENT_HEIGHT_MAX,
+        oz: (Math.random() - 0.5) * AMBIENT_SPREAD_XZ,
+        phase: Math.random() * Math.PI * 2,
+        speedMul: 0.65 + Math.random() * 0.75,
+        sizeMul: 0.65 + Math.random() * 0.9,
+        useSecondary: i % 3 === 0,
+      });
+    }
+    this.scene.add(this.ambientMesh);
+    this.setAmbientBiome('dirt_cavern');
 
     // WebGL context loss safety
     this.renderer.domElement.addEventListener('webglcontextlost', this.onContextLost);
@@ -399,131 +616,426 @@ export class SceneRenderer {
     }
   }
 
-  private buildCompositeExplorer() {
+  private addOutlinedBox(
+    parent: THREE.Object3D,
+    sx: number,
+    sy: number,
+    sz: number,
+    px: number,
+    py: number,
+    pz: number,
+    mat: THREE.Material | THREE.Material[],
+    outlineThickness = 1.1,
+  ): THREE.Mesh {
+    const mesh = new THREE.Mesh(this.unitBoxGeo, mat);
+    mesh.scale.set(sx, sy, sz);
+    mesh.position.set(px, py, pz);
+    parent.add(mesh);
+
+    const outline = new THREE.Mesh(this.unitBoxGeo, this.outlineMat);
+    outline.scale.set(sx * outlineThickness, sy * outlineThickness, sz * outlineThickness);
+    outline.position.set(px, py, pz);
+    parent.add(outline);
+    return mesh;
+  }
+
+  private buildExplorerRig(cloakHex: string, tunicHex: string): ExplorerRig {
     const root = new THREE.Group();
 
-    // Soft grounded contact shadow disc
-    const shadowMat = new THREE.MeshBasicMaterial({
-      color: 0x000000,
-      transparent: true,
-      opacity: 0.45,
-      depthWrite: false,
-    });
-    const shadow = new THREE.Mesh(new THREE.CircleGeometry(0.38, 16), shadowMat);
-    shadow.rotation.x = -Math.PI / 2;
+    // Soft grounded radial contact shadow disc
+    const shadow = new THREE.Mesh(this.actorShadowGeo, this.actorShadowMat);
+    shadow.scale.set(1.02, 1, 1.02);
     shadow.position.y = 0.018;
     root.add(shadow);
 
     const body = new THREE.Group();
     root.add(body);
 
-    const bootMat = new THREE.MeshStandardMaterial({ color: 0x3b2618, roughness: 0.85 });
-    const tunicMat = new THREE.MeshStandardMaterial({ color: 0x2c4b66, roughness: 0.72 });
-    const cloakMat = new THREE.MeshStandardMaterial({ color: 0x8f342c, roughness: 0.8 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.65 });
-    const helmetMat = new THREE.MeshStandardMaterial({
-      color: 0xc29346,
-      roughness: 0.28,
-      metalness: 0.75,
+    const baseBootColor = new THREE.Color(0x4a2f1d);
+    const baseTunicColor = new THREE.Color(tunicHex);
+    const baseCloakColor = new THREE.Color(cloakHex);
+    const baseSkinColor = new THREE.Color(0xf2c7a2);
+    const baseHelmetColor = new THREE.Color(0xc99a4c);
+    const baseHairColor = new THREE.Color(0x5b3720);
+    const baseLeatherColor = new THREE.Color(0x3f2718);
+
+    const bootMat = new THREE.MeshStandardMaterial({ color: baseBootColor.clone(), roughness: 0.82 });
+    const tunicMat = new THREE.MeshStandardMaterial({
+      color: baseTunicColor.clone(),
+      map: this.textures.armorTexture,
+      roughness: 0.62,
+      metalness: 0.16,
     });
-    const lampMat = new THREE.MeshBasicMaterial({ color: 0xfff3c4 });
-    const packMat = new THREE.MeshStandardMaterial({ color: 0x6b4a2b, roughness: 0.82 });
+    const cloakMat = new THREE.MeshStandardMaterial({
+      color: baseCloakColor.clone(),
+      map: this.textures.cloakTexture,
+      roughness: 0.78,
+    });
+    const skinMat = new THREE.MeshStandardMaterial({ color: baseSkinColor.clone(), roughness: 0.65 });
+    const hairMat = new THREE.MeshStandardMaterial({ color: baseHairColor.clone(), roughness: 0.86 });
+    const leatherMat = new THREE.MeshStandardMaterial({ color: baseLeatherColor.clone(), roughness: 0.85 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd9a74a, roughness: 0.28, metalness: 0.82 });
+    const faceMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.textures.faceTexture,
+      roughness: 0.58,
+      emissive: new THREE.Color(0x3a2c24),
+      emissiveIntensity: 0.25,
+    });
+    const helmetMat = new THREE.MeshStandardMaterial({
+      color: baseHelmetColor.clone(),
+      roughness: 0.32,
+      metalness: 0.68,
+    });
+    const headlampMat = new THREE.MeshBasicMaterial({ color: 0xfff3c4 });
+    const packMat = new THREE.MeshStandardMaterial({ color: 0x6e4b2c, roughness: 0.84 });
+    const shieldMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      roughness: 0.35,
+      metalness: 0.65,
+    });
 
-    // Legs / boots
-    const legGeo = new THREE.BoxGeometry(0.14, 0.26, 0.16);
-    const leftLeg = new THREE.Mesh(legGeo, bootMat);
-    leftLeg.position.set(-0.1, 0.13, 0);
-    body.add(leftLeg);
+    // Legs / chunky cuffed boots
+    const leftLeg = this.addOutlinedBox(body, 0.145, 0.24, 0.175, -0.095, 0.12, 0.01, bootMat, 1.15);
+    const rightLeg = this.addOutlinedBox(body, 0.145, 0.24, 0.175, 0.095, 0.12, 0.01, bootMat, 1.15);
 
-    const rightLeg = new THREE.Mesh(legGeo, bootMat);
-    rightLeg.position.set(0.1, 0.13, 0);
-    body.add(rightLeg);
+    // Chunky pixel-textured torso tunic/armor + waist belt & brass buckle
+    this.addOutlinedBox(body, 0.36, 0.34, 0.24, 0, 0.43, 0, tunicMat, 1.1);
+    this.addOutlinedBox(body, 0.385, 0.075, 0.265, 0, 0.30, 0, leatherMat, 1.08);
+    const buckle = new THREE.Mesh(this.unitBoxGeo, brassMat);
+    buckle.scale.set(0.085, 0.075, 0.04);
+    buckle.position.set(0, 0.30, 0.138);
+    body.add(buckle);
 
-    // Torso tunic
-    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.36, 0.24), tunicMat);
-    torso.position.y = 0.44;
-    body.add(torso);
+    // Adventurer leather backpack + rolled bedroll (back face at z = -0.235)
+    this.addOutlinedBox(body, 0.26, 0.24, 0.12, 0, 0.44, -0.175, packMat, 1.11);
+    this.addOutlinedBox(body, 0.28, 0.075, 0.085, 0, 0.58, -0.195, cloakMat, 1.1);
 
-    // Adventurer backpack
-    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.3, 0.14), packMat);
-    pack.position.set(0, 0.46, -0.17);
-    body.add(pack);
-
-    // Cloak shoulder mantle
-    const cloak = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.14, 0.28), cloakMat);
-    cloak.position.set(0, 0.57, -0.02);
+    // Scarf collar + cleanly spaced hanging cape tail (front face at z = -0.255 -> zero clipping!)
+    this.addOutlinedBox(body, 0.42, 0.11, 0.30, 0, 0.585, 0, cloakMat, 1.09);
+    const cloak = new THREE.Mesh(this.unitBoxGeo, cloakMat);
+    cloak.scale.set(0.32, 0.30, 0.04);
+    cloak.position.set(0, 0.36, -0.275);
+    cloak.rotation.x = 0.14;
     body.add(cloak);
 
-    // Head
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.26, 0.26), skinMat);
-    head.position.y = 0.74;
-    body.add(head);
+    // Expressive pixel-art head (face on +Z front face)
+    const headMats = [skinMat, skinMat, skinMat, skinMat, faceMat, skinMat];
+    this.addOutlinedBox(body, 0.31, 0.28, 0.29, 0, 0.77, 0, headMats, 1.11);
 
-    // Brass miner's helmet + glowing headlamp
-    const helmet = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.21, 0.15, 8), helmetMat);
-    helmet.position.y = 0.88;
-    body.add(helmet);
+    // Default adventurer hair + subtle leather headband & compact lamp clip (shown when unarmored)
+    const hairGroup = new THREE.Group();
+    this.addOutlinedBox(hairGroup, 0.33, 0.085, 0.32, 0, 0.92, -0.01, hairMat, 1.1);
+    this.addOutlinedBox(hairGroup, 0.32, 0.21, 0.075, 0, 0.79, -0.142, hairMat, 1.09);
+    this.addOutlinedBox(hairGroup, 0.055, 0.16, 0.19, -0.155, 0.80, -0.03, hairMat, 1.12);
+    this.addOutlinedBox(hairGroup, 0.055, 0.16, 0.19, 0.155, 0.80, -0.03, hairMat, 1.12);
+    this.addOutlinedBox(hairGroup, 0.31, 0.068, 0.05, 0, 0.875, 0.138, hairMat, 1.08);
+    // Leather headband + small brass lamp clip
+    const hairBand = new THREE.Mesh(this.unitBoxGeo, leatherMat);
+    hairBand.scale.set(0.34, 0.042, 0.315);
+    hairBand.position.set(0, 0.885, 0.005);
+    hairGroup.add(hairBand);
+    const clipLamp = new THREE.Mesh(this.unitBoxGeo, headlampMat);
+    clipLamp.scale.set(0.085, 0.055, 0.055);
+    clipLamp.position.set(0, 0.885, 0.165);
+    hairGroup.add(clipLamp);
+    body.add(hairGroup);
 
-    const headlamp = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.08, 0.08), lampMat);
-    headlamp.position.set(0, 0.87, 0.17);
-    body.add(headlamp);
+    // Equipped armored helmet (stepped Core Keeper-style domed helm with visor brim & crest)
+    const armorHelmGroup = new THREE.Group();
+    armorHelmGroup.visible = false;
+    this.addOutlinedBox(armorHelmGroup, 0.35, 0.085, 0.33, 0, 0.90, 0, helmetMat, 1.1);
+    this.addOutlinedBox(armorHelmGroup, 0.29, 0.10, 0.27, 0, 0.975, -0.01, helmetMat, 1.1);
+    this.addOutlinedBox(armorHelmGroup, 0.075, 0.05, 0.29, 0, 1.03, -0.01, brassMat, 1.12);
+    this.addOutlinedBox(armorHelmGroup, 0.06, 0.13, 0.14, -0.165, 0.79, -0.02, helmetMat, 1.12);
+    this.addOutlinedBox(armorHelmGroup, 0.06, 0.13, 0.14, 0.165, 0.79, -0.02, helmetMat, 1.12);
+    this.addOutlinedBox(armorHelmGroup, 0.31, 0.04, 0.11, 0, 0.895, 0.17, leatherMat, 1.1);
+    const headlampBezel = new THREE.Mesh(this.unitBoxGeo, brassMat);
+    headlampBezel.scale.set(0.115, 0.085, 0.06);
+    headlampBezel.position.set(0, 0.935, 0.155);
+    armorHelmGroup.add(headlampBezel);
+    const headlamp = new THREE.Mesh(this.unitBoxGeo, headlampMat);
+    headlamp.scale.set(0.085, 0.06, 0.05);
+    headlamp.position.set(0, 0.935, 0.178);
+    armorHelmGroup.add(headlamp);
+    body.add(armorHelmGroup);
 
-    // Right arm + composite Pickaxe pivot
+    // Subtle soft headlamp glow shared across both default hair clip and equipped helmet
+    const headlampGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.textures.glowSpriteTexture,
+        color: 0xffe8a3,
+        transparent: true,
+        opacity: 0.48,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    headlampGlow.scale.setScalar(0.3);
+    headlampGlow.position.set(0, 0.91, 0.235);
+    body.add(headlampGlow);
+
+    // Left arm + hand + swappable offhand Shield
+    const leftArm = new THREE.Group();
+    leftArm.position.set(-0.245, 0.52, 0.02);
+    body.add(leftArm);
+    this.addOutlinedBox(leftArm, 0.13, 0.19, 0.13, 0, -0.065, 0, tunicMat, 1.14);
+    this.addOutlinedBox(leftArm, 0.095, 0.085, 0.095, 0, -0.185, 0.015, skinMat, 1.14);
+
+    const shieldMesh = new THREE.Group();
+    shieldMesh.visible = false;
+    shieldMesh.position.set(-0.075, -0.11, 0.12);
+    const shieldPlate = this.addOutlinedBox(shieldMesh, 0.28, 0.34, 0.06, 0, 0, 0, shieldMat, 1.14);
+    shieldPlate.castShadow = false;
+    const shieldBoss = new THREE.Mesh(this.unitBoxGeo, brassMat);
+    shieldBoss.scale.set(0.1, 0.1, 0.08);
+    shieldBoss.position.set(0, 0, 0.03);
+    shieldMesh.add(shieldBoss);
+    leftArm.add(shieldMesh);
+
+    // Right arm + hand + dynamic held item anchor
     const rightArm = new THREE.Group();
-    rightArm.position.set(0.24, 0.52, 0.04);
+    rightArm.position.set(0.245, 0.52, 0.03);
     body.add(rightArm);
+    this.addOutlinedBox(rightArm, 0.13, 0.19, 0.13, 0, -0.065, 0, tunicMat, 1.14);
+    this.addOutlinedBox(rightArm, 0.095, 0.085, 0.095, 0, -0.185, 0.015, skinMat, 1.14);
 
-    const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.24, 0.12), tunicMat);
-    sleeve.position.y = -0.08;
-    rightArm.add(sleeve);
+    const heldAnchor = new THREE.Group();
+    heldAnchor.position.set(0.02, -0.17, 0.11);
+    heldAnchor.rotation.y = 0.24;
+    rightArm.add(heldAnchor);
 
-    const handle = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.028, 0.032, 0.58, 6),
-      new THREE.MeshStandardMaterial({ color: 0x7c4f2b, roughness: 0.85 }),
+    const rig: ExplorerRig = {
+      root,
+      body,
+      cloak,
+      leftLeg,
+      rightLeg,
+      leftArm,
+      rightArm,
+      heldAnchor,
+      heldFlame: null,
+      shieldMesh,
+      hairGroup,
+      armorHelmGroup,
+      headlampMat,
+      tunicMat,
+      cloakMat,
+      helmetMat,
+      bootMat,
+      skinMat,
+      faceMat,
+      packMat,
+      hairMat,
+      leatherMat,
+      shieldMat,
+      baseTunicColor,
+      baseCloakColor,
+      baseHelmetColor,
+      baseBootColor,
+      baseSkinColor,
+      baseHairColor,
+      baseLeatherColor,
+      appearanceHash: '',
+    };
+
+    // Start with default copper pickaxe silhouette
+    this.applyAppearanceToRig(rig, { heldItemId: 'copper_pickaxe' });
+    return rig;
+  }
+
+  private clearGroupChildren(group: THREE.Group): void {
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      this.disposeObjectTree(child, this.sharedSkip);
+    }
+  }
+
+  private buildHeldItemMesh(itemId: string | null | undefined): {
+    group: THREE.Group;
+    flame: THREE.Object3D | null;
+  } {
+    const group = new THREE.Group();
+    const kind = resolveHeldVisualKind(itemId);
+    if (kind === 'none' || !itemId) {
+      return { group, flame: null };
+    }
+
+    const def = getItemDef(itemId);
+    const accentHex = def?.accentHex ?? '#e07a3c';
+    const makeAccentMat = () =>
+      new THREE.MeshStandardMaterial({
+        color: accentHex,
+        roughness: 0.28,
+        metalness: kind === 'consumable' || kind === 'block' ? 0.2 : 0.78,
+        emissive: kind === 'staff' ? new THREE.Color(accentHex) : new THREE.Color(0x000000),
+        emissiveIntensity: kind === 'staff' ? 0.85 : 0,
+      });
+
+    let flame: THREE.Object3D | null = null;
+
+    if (kind === 'pickaxe') {
+      const handle = new THREE.Mesh(this.unitBoxGeo, this.torchWoodMat);
+      handle.scale.set(0.055, 0.055, 0.56);
+      handle.position.set(0, 0, 0.2);
+      group.add(handle);
+      this.addOutlinedBox(group, 0.44, 0.075, 0.1, 0, 0, 0.44, makeAccentMat(), 1.14);
+    } else if (kind === 'sword') {
+      const grip = new THREE.Mesh(this.unitBoxGeo, this.torchWoodMat);
+      grip.scale.set(0.055, 0.055, 0.2);
+      grip.position.set(0, 0, 0.04);
+      group.add(grip);
+      this.addOutlinedBox(group, 0.24, 0.07, 0.06, 0, 0, 0.14, this.enemyCrownMat, 1.16);
+      this.addOutlinedBox(group, 0.1, 0.04, 0.62, 0, 0, 0.46, makeAccentMat(), 1.18);
+    } else if (kind === 'axe') {
+      const handle = new THREE.Mesh(this.unitBoxGeo, this.torchWoodMat);
+      handle.scale.set(0.06, 0.06, 0.62);
+      handle.position.set(0, 0, 0.22);
+      group.add(handle);
+      this.addOutlinedBox(group, 0.28, 0.22, 0.12, 0.06, 0, 0.46, makeAccentMat(), 1.14);
+    } else if (kind === 'staff') {
+      const shaft = new THREE.Mesh(this.unitBoxGeo, this.torchWoodMat);
+      shaft.scale.set(0.055, 0.055, 0.72);
+      shaft.position.set(0, 0, 0.26);
+      group.add(shaft);
+      const orb = new THREE.Mesh(this.unitOctaGeo, makeAccentMat());
+      orb.scale.setScalar(0.115);
+      orb.position.set(0, 0.02, 0.64);
+      group.add(orb);
+      flame = orb;
+    } else if (kind === 'torch') {
+      const stick = new THREE.Mesh(this.unitBoxGeo, this.torchWoodMat);
+      stick.scale.set(0.065, 0.34, 0.065);
+      stick.position.set(0, 0.1, 0.12);
+      stick.rotation.x = 0.22;
+      group.add(stick);
+      const f = new THREE.Mesh(this.unitOctaGeo, this.torchFlameMat);
+      f.scale.setScalar(0.11);
+      f.position.set(0, 0.3, 0.16);
+      group.add(f);
+      const glow = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: this.textures.glowSpriteTexture,
+          color: 0xffb347,
+          transparent: true,
+          opacity: 0.72,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      glow.scale.setScalar(0.62);
+      glow.position.set(0, 0.32, 0.16);
+      group.add(glow);
+      flame = f;
+    } else if (kind === 'bomb') {
+      const bomb = new THREE.Mesh(this.unitSphereGeo, makeAccentMat());
+      bomb.scale.setScalar(0.15);
+      bomb.position.set(0, 0.02, 0.18);
+      group.add(bomb);
+      const spark = new THREE.Mesh(this.unitOctaGeo, this.torchFlameMat);
+      spark.scale.setScalar(0.055);
+      spark.position.set(0, 0.2, 0.18);
+      group.add(spark);
+      flame = spark;
+    } else if (kind === 'consumable') {
+      const vial = new THREE.Mesh(this.unitCylGeo, makeAccentMat());
+      vial.scale.set(0.09, 0.18, 0.09);
+      vial.position.set(0, 0.03, 0.16);
+      group.add(vial);
+    } else {
+      // block / station / chest / bridge
+      this.addOutlinedBox(group, 0.22, 0.22, 0.22, 0, 0.02, 0.18, makeAccentMat(), 1.14);
+    }
+
+    return { group, flame };
+  }
+
+  private applyAppearanceToRig(
+    rig: ExplorerRig,
+    appearance: PlayerAppearance | undefined,
+    fallbackTunicHex?: string,
+  ): void {
+    const hash = appearanceKey(appearance);
+    if (rig.appearanceHash === hash) return;
+    rig.appearanceHash = hash;
+
+    // Held item mesh swap
+    this.clearGroupChildren(rig.heldAnchor);
+    const held = this.buildHeldItemMesh(appearance?.heldItemId);
+    rig.heldAnchor.add(held.group);
+    rig.heldFlame = held.flame;
+
+    // Offhand shield reflection
+    const shieldDef = appearance?.shieldItemId ? getItemDef(appearance.shieldItemId) : undefined;
+    rig.shieldMesh.visible = Boolean(appearance?.shieldItemId);
+    if (shieldDef) {
+      rig.shieldMat.color.set(shieldDef.accentHex);
+    }
+
+    // Armor tint & helmet visibility reflection (hair when unarmored, stepped helm when equipped)
+    const helmDef = appearance?.helmetItemId ? getItemDef(appearance.helmetItemId) : undefined;
+    const chestDef = appearance?.chestItemId ? getItemDef(appearance.chestItemId) : undefined;
+    const legsDef = appearance?.legsItemId ? getItemDef(appearance.legsItemId) : undefined;
+
+    const hasHelm = Boolean(helmDef);
+    rig.hairGroup.visible = !hasHelm;
+    rig.armorHelmGroup.visible = hasHelm;
+
+    rig.baseHelmetColor.set(helmDef?.accentHex ?? '#c99a4c');
+    rig.baseTunicColor.set(chestDef?.accentHex ?? fallbackTunicHex ?? '#2f5e7d');
+    rig.baseBootColor.set(legsDef?.accentHex ?? '#4a2f1d');
+
+    rig.helmetMat.color.copy(rig.baseHelmetColor);
+    rig.tunicMat.color.copy(rig.baseTunicColor);
+    rig.bootMat.color.copy(rig.baseBootColor);
+  }
+
+  public updatePlayerAppearance(appearance: PlayerAppearance): void {
+    this.applyAppearanceToRig(this.explorerRig, appearance, '#2f5e7d');
+
+    const heldId = appearance.heldItemId ?? '';
+    if (this.lastPlayerLightKey === heldId) return;
+    this.lastPlayerLightKey = heldId;
+
+    // Sync held light tint & warmth for crisp Core Keeper exploration feel
+    const kind = resolveHeldVisualKind(appearance.heldItemId);
+    if (kind === 'torch') {
+      this.playerLight.color.setHex(0xffb454);
+      this.playerLight.intensity = 2.65;
+      this.playerLight.distance = 12.2;
+      this.explorerRig.headlampMat.color.setHex(0xffe4a8);
+    } else if (kind === 'staff') {
+      const def = appearance.heldItemId ? getItemDef(appearance.heldItemId) : undefined;
+      this.playerLight.color.set(def?.accentHex ?? '#38bdf8');
+      this.playerLight.intensity = 1.95;
+      this.playerLight.distance = 9.2;
+      this.explorerRig.headlampMat.color.set(def?.accentHex ?? '#e0f2fe');
+    } else {
+      this.playerLight.color.setHex(0xcfe2ff);
+      this.playerLight.intensity = 1.45;
+      this.playerLight.distance = 8.4;
+      this.explorerRig.headlampMat.color.setHex(0xfff3c4);
+    }
+  }
+
+  private tintRigByLight(rig: ExplorerRig, wx: number, wz: number, minLum: number): void {
+    const lum = this.lighting.sampleLight(wx, wz, _sampleLight);
+    const scale = Math.min(1.18, Math.max(minLum, lum * 0.72 + minLum * 0.45));
+    // Warm/cool color pull without erasing character readability
+    const maxC = Math.max(0.01, _sampleLight.r, _sampleLight.g, _sampleLight.b);
+    _tintLight.setRGB(
+      (0.45 + 0.55 * (_sampleLight.r / maxC)) * scale,
+      (0.45 + 0.55 * (_sampleLight.g / maxC)) * scale,
+      (0.45 + 0.55 * (_sampleLight.b / maxC)) * scale,
     );
-    handle.rotation.x = Math.PI / 2;
-    handle.position.set(0, -0.12, 0.24);
-    rightArm.add(handle);
-
-    const pickHead = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 0.06, 0.09),
-      new THREE.MeshStandardMaterial({ color: 0xe07a3c, roughness: 0.3, metalness: 0.78 }),
-    );
-    pickHead.position.set(0, -0.12, 0.48);
-    rightArm.add(pickHead);
-
-    // 360-degree Shield Block dome + ground guard ring
-    const shieldDome = new THREE.Group();
-    shieldDome.visible = false;
-    const domeMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.76, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.55),
-      new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.24,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    domeMesh.position.y = 0.05;
-    shieldDome.add(domeMesh);
-
-    const guardRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.68, 0.84, 24),
-      new THREE.MeshBasicMaterial({
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.65,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      }),
-    );
-    guardRing.rotation.x = -Math.PI / 2;
-    guardRing.position.y = 0.05;
-    shieldDome.add(guardRing);
-    root.add(shieldDome);
-
-    return { root, body, rightArm, leftLeg, rightLeg, shieldDome };
+    rig.tunicMat.color.copy(rig.baseTunicColor).multiply(_tintLight);
+    rig.cloakMat.color.copy(rig.baseCloakColor).multiply(_tintLight);
+    rig.helmetMat.color.copy(rig.baseHelmetColor).multiply(_tintLight);
+    rig.bootMat.color.copy(rig.baseBootColor).multiply(_tintLight);
+    rig.skinMat.color.copy(rig.baseSkinColor).multiply(_tintLight);
+    rig.hairMat.color.copy(rig.baseHairColor).multiply(_tintLight);
+    rig.leatherMat.color.copy(rig.baseLeatherColor).multiply(_tintLight);
   }
 
   private buildCoreMonument() {
@@ -531,14 +1043,49 @@ export class SceneRenderer {
     root.position.set(0.5, 0, 0.5);
 
     const stoneMat = new THREE.MeshStandardMaterial({ color: 0x333c4a, roughness: 0.78, metalness: 0.15 });
-    const brassMat = new THREE.MeshStandardMaterial({ color: 0xc29346, roughness: 0.26, metalness: 0.82 });
+    const brassMat = new THREE.MeshStandardMaterial({ color: 0xd4a24d, roughness: 0.24, metalness: 0.85 });
     const crystalMat = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 1.25,
-      roughness: 0.16,
-      metalness: 0.2,
+      color: 0x0ea5e9,
+      emissive: 0x00c8ff,
+      emissiveIntensity: 1.95,
+      roughness: 0.12,
+      metalness: 0.08,
     });
+
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: this.textures.lightHaloTexture,
+      color: 0x00c8ff,
+      transparent: true,
+      opacity: 0.68,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const halo = new THREE.Mesh(this.dropHaloGeo, haloMat);
+    halo.position.y = 0.045;
+    halo.scale.setScalar(6.2);
+    halo.renderOrder = 2;
+    root.add(halo);
+
+    // Crisp rotating arcane rune ring beneath the pedestal
+    const runeRing = new THREE.Mesh(
+      this.unitRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.62,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    runeRing.rotation.x = -Math.PI / 2;
+    runeRing.position.y = 0.055;
+    runeRing.scale.setScalar(1.38);
+    runeRing.renderOrder = 3;
+    root.add(runeRing);
 
     // Stepped octagonal base
     const base1 = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.84, 0.22, 8), stoneMat);
@@ -562,10 +1109,25 @@ export class SceneRenderer {
       root.add(pillar);
     }
 
-    // Levitating Abyssal Core crystal
+    // Levitating Abyssal Core crystal + vivid additive cyan glow aura
     const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.36, 0), crystalMat);
     crystal.position.y = 1.15;
     root.add(crystal);
+
+    const coreGlow = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.textures.glowSpriteTexture,
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.72,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    coreGlow.position.y = 1.15;
+    coreGlow.scale.setScalar(2.15);
+    coreGlow.renderOrder = 6;
+    root.add(coreGlow);
 
     // Counter-rotating arcane brass rings
     const ringA = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.028, 6, 24), brassMat);
@@ -585,7 +1147,7 @@ export class SceneRenderer {
         new THREE.MeshStandardMaterial({
           color: relicColors[i],
           emissive: relicColors[i],
-          emissiveIntensity: 1.4,
+          emissiveIntensity: 1.8,
           roughness: 0.15,
         }),
       );
@@ -594,7 +1156,30 @@ export class SceneRenderer {
       relicOrbs.push(orb);
     }
 
-    return { root, crystal, crystalMat, ringA, ringB, relicOrbs };
+    return { root, crystal, crystalMat, ringA, ringB, halo, haloMat, runeRing, relicOrbs };
+  }
+
+  public setAmbientBiome(biomeId: string): void {
+    if (this.ambientBiomeId === biomeId && this.ambientMesh.count > 0) return;
+    this.ambientBiomeId = biomeId;
+    const profile = getAmbientParticleProfile(biomeId);
+    this.ambientColorPrimary.set(profile.colorHex);
+    this.ambientColorSecondary.set(profile.secondaryHex);
+    this.ambientSpeedY = profile.speedY;
+    this.ambientDriftSpeed = profile.driftSpeed;
+    this.ambientBaseScale = profile.scale;
+    this.ambientMat.opacity = this.reducedMotion ? profile.opacity * 0.45 : profile.opacity;
+
+    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
+      const ap = this.ambientParticles[i];
+      this.ambientMesh.setColorAt(
+        i,
+        ap.useSecondary ? this.ambientColorSecondary : this.ambientColorPrimary,
+      );
+    }
+    if (this.ambientMesh.instanceColor) {
+      this.ambientMesh.instanceColor.needsUpdate = true;
+    }
   }
 
   public handleResize(): void {
@@ -668,6 +1253,137 @@ export class SceneRenderer {
     }
   }
 
+  private getSlashGeos(kind: HeldVisualKind): { outer: THREE.RingGeometry; core: THREE.RingGeometry } {
+    let entry = this.slashGeoCache.get(kind);
+    if (!entry) {
+      const style = getSlashArcStyle(kind);
+      const outer = new THREE.RingGeometry(
+        style.innerRadius,
+        style.outerRadius,
+        16,
+        1,
+        -style.arcSpan * 0.5,
+        style.arcSpan,
+      );
+      outer.rotateX(-Math.PI / 2);
+      const core = new THREE.RingGeometry(
+        style.outerRadius - 0.16,
+        style.outerRadius + 0.04,
+        16,
+        1,
+        -style.arcSpan * 0.42,
+        style.arcSpan * 0.84,
+      );
+      core.rotateX(-Math.PI / 2);
+      entry = { outer, core };
+      this.slashGeoCache.set(kind, entry);
+    }
+    return entry;
+  }
+
+  public spawnSlashArc(
+    wx: number,
+    wz: number,
+    yawAngle: number,
+    colorHex: string,
+    kind: HeldVisualKind = 'sword',
+  ): void {
+    if (this.slashBursts.length >= 16) {
+      const oldest = this.slashBursts.shift();
+      if (oldest) {
+        this.scene.remove(oldest.group);
+        oldest.outerMat.dispose();
+        oldest.coreMat.dispose();
+      }
+    }
+    const style = getSlashArcStyle(kind);
+    const geos = this.getSlashGeos(kind);
+    const group = new THREE.Group();
+    group.position.set(wx, 0.46, wz);
+    group.rotation.y = yawAngle;
+
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.62,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const outerMesh = new THREE.Mesh(geos.outer, outerMat);
+    outerMesh.scale.setScalar(style.glowScale * 0.88);
+    group.add(outerMesh);
+
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: style.coreHex,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const coreMesh = new THREE.Mesh(geos.core, coreMat);
+    coreMesh.position.y = 0.02;
+    group.add(coreMesh);
+
+    this.scene.add(group);
+    this.slashBursts.push({
+      group,
+      outerMat,
+      coreMat,
+      life: 0,
+      maxLife: style.durationSec,
+      baseYaw: yawAngle,
+    });
+  }
+
+  public spawnGuardBurst(wx: number, wz: number, colorHex = '#7dd3fc'): void {
+    if (this.ringBursts.length >= 16) {
+      const oldest = this.ringBursts.shift();
+      if (oldest) {
+        this.scene.remove(oldest.mesh);
+        oldest.mat.dispose();
+      }
+    }
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.ringBurstGeo, mat);
+    mesh.position.set(wx, 0.08, wz);
+    mesh.scale.setScalar(0.5);
+    this.scene.add(mesh);
+    this.ringBursts.push({ mesh, mat, life: 0, maxLife: 0.34, maxScale: 1.85 });
+    this.spawnParticles(wx, 0.6, wz, colorHex, 10, 3.4);
+  }
+
+  public spawnDashGhost(wx: number, wz: number, yaw: number, colorHex = '#38bdf8'): void {
+    if (this.reducedMotion) return;
+    if (this.dashGhosts.length >= 6) {
+      const oldest = this.dashGhosts.shift();
+      if (oldest) {
+        this.scene.remove(oldest.mesh);
+        oldest.mat.dispose();
+      }
+    }
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.dashGhostGeo, mat);
+    mesh.position.set(wx, 0.48, wz);
+    mesh.rotation.y = yaw;
+    this.scene.add(mesh);
+    this.dashGhosts.push({ mesh, mat, life: 0, maxLife: 0.24 });
+  }
+
   public syncChunk(chunk: ChunkData): void {
     this.chunkMeshes.syncChunk(chunk);
   }
@@ -682,9 +1398,15 @@ export class SceneRenderer {
 
   public updateHoverCursor(tx: number | null, ty: number | null, inReach: boolean, hasWall: boolean): void {
     if (tx === null || ty === null) {
-      this.hoverCursor.visible = false;
+      if (this.hoverCursor.visible) {
+        this.hoverCursor.visible = false;
+        this.lastHoverKey = '';
+      }
       return;
     }
+    const key = `${tx},${ty},${inReach ? 1 : 0},${hasWall ? 1 : 0}`;
+    if (this.lastHoverKey === key && this.hoverCursor.visible) return;
+    this.lastHoverKey = key;
     this.hoverCursor.visible = true;
     this.hoverCursor.position.set(tx + 0.5, hasWall ? 0.45 : 0.08, ty + 0.5);
     this.hoverCursor.scale.set(1, hasWall ? 1 : 0.16, 1);
@@ -696,64 +1418,100 @@ export class SceneRenderer {
   }
 
   public updateDroppedItems(items: DroppedItem[], elapsedSec: number, alpha = 1): void {
-    const activeIds = new Set<number>();
+    if (items.length === 0 && this.dropMeshes.size === 0) return;
+    const activeIds = this.activeDropIds;
+    activeIds.clear();
     for (const item of items) {
       activeIds.add(item.id);
-      let mesh = this.dropMeshes.get(item.id);
-      if (!mesh) {
+      let vis = this.dropMeshes.get(item.id);
+      if (!vis) {
         const def = getItemDef(item.itemId);
         const color = def?.accentHex ?? '#f59e0b';
-        mesh = new THREE.Group();
-        const gem = new THREE.Mesh(
-          this.dropGeo,
-          new THREE.MeshStandardMaterial({
-            color,
-            emissive: color,
-            emissiveIntensity: 0.35,
-            roughness: 0.28,
-            metalness: 0.55,
-          }),
-        );
-        mesh.add(gem);
-        const shadow = new THREE.Mesh(this.dropShadowGeo, this.dropShadowMat);
-        shadow.rotation.x = -Math.PI / 2;
-        shadow.position.y = -0.18;
-        mesh.add(shadow);
-        this.scene.add(mesh);
-        this.dropMeshes.set(item.id, mesh);
+        const isRare = isRareDropItem(item.itemId);
+        const baseColor = new THREE.Color(color);
+        const group = new THREE.Group();
+
+        const gemMat = new THREE.MeshStandardMaterial({
+          color: baseColor.clone(),
+          emissive: baseColor.clone(),
+          emissiveIntensity: isRare ? 0.72 : 0.36,
+          roughness: 0.24,
+          metalness: 0.58,
+        });
+        const gem = new THREE.Mesh(this.dropGeo, gemMat);
+        gem.scale.setScalar(isRare ? 1.24 : 1.0);
+        group.add(gem);
+
+        const shadow = new THREE.Mesh(this.actorShadowGeo, this.actorShadowMat);
+        shadow.scale.set(0.42, 1, 0.42);
+        shadow.position.y = -0.2;
+        group.add(shadow);
+
+        const haloMat = new THREE.MeshBasicMaterial({
+          map: this.textures.lightHaloTexture,
+          color: baseColor,
+          transparent: true,
+          opacity: isRare ? 0.58 : 0.26,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const halo = new THREE.Mesh(this.dropHaloGeo, haloMat);
+        halo.position.y = -0.19;
+        halo.scale.setScalar(isRare ? 1.4 : 0.72);
+        group.add(halo);
+
+        let beacon: THREE.Mesh | null = null;
+        let beaconMat: THREE.MeshBasicMaterial | null = null;
+        if (isRare) {
+          beaconMat = new THREE.MeshBasicMaterial({
+            color: baseColor,
+            transparent: true,
+            opacity: 0.24,
+            side: THREE.DoubleSide,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          });
+          beacon = new THREE.Mesh(this.dropBeaconGeo, beaconMat);
+          beacon.position.y = 0.5;
+          group.add(beacon);
+        }
+
+        this.scene.add(group);
+        vis = { group, gem, gemMat, baseColor, halo, haloMat, beacon, beaconMat, isRare };
+        this.dropMeshes.set(item.id, vis);
       }
-      const bob = Math.sin(elapsedSec * 4.5 + item.id) * 0.06;
+
+      const bob = Math.sin(elapsedSec * 4.5 + item.id) * 0.065;
       const rx = item.x - item.vx * 0.05 * (1 - alpha);
       const ry = item.y - item.vy * 0.05 * (1 - alpha);
-      mesh.position.set(rx, 0.24 + bob, ry);
-      mesh.children[0].rotation.y = elapsedSec * 2.2 + item.id;
+      vis.group.position.set(rx, 0.25 + bob, ry);
+      vis.gem.rotation.y = elapsedSec * 2.4 + item.id;
+      vis.halo.position.y = -0.21 - bob;
+
+      const lum = this.lighting.sampleLight(rx, ry, _sampleLight);
+      const visScale = Math.min(1.2, Math.max(vis.isRare ? 0.65 : 0.35, lum * 0.75 + 0.25));
+      vis.gemMat.color.copy(vis.baseColor).multiplyScalar(visScale);
+
+      if (vis.isRare) {
+        const pulse = 0.85 + Math.sin(elapsedSec * 6.5 + item.id) * 0.2;
+        vis.halo.scale.setScalar(1.38 * pulse);
+        vis.haloMat.opacity = 0.45 + pulse * 0.2;
+        if (vis.beacon && vis.beaconMat) {
+          vis.beacon.position.y = 0.5 - bob;
+          vis.beaconMat.opacity = 0.16 + Math.sin(elapsedSec * 4.8 + item.id) * 0.08;
+        }
+      }
     }
 
-    for (const [id, mesh] of this.dropMeshes.entries()) {
+    for (const [id, vis] of this.dropMeshes.entries()) {
       if (!activeIds.has(id)) {
-        this.scene.remove(mesh);
-        const gem = mesh.children[0] as THREE.Mesh | undefined;
-        if (gem && gem.material && !Array.isArray(gem.material)) {
-          gem.material.dispose();
-        }
+        this.scene.remove(vis.group);
+        vis.gemMat.dispose();
+        vis.haloMat.dispose();
+        vis.beaconMat?.dispose();
         this.dropMeshes.delete(id);
       }
     }
-  }
-
-  public spawnSlashArc(wx: number, wz: number, yawAngle: number, colorHex: string): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.78,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.slashGeo, mat);
-    mesh.position.set(wx, 0.45, wz);
-    mesh.rotation.y = yawAngle;
-    this.scene.add(mesh);
-    this.slashBursts.push({ mesh, mat, life: 0, maxLife: 0.18 });
   }
 
   private buildEnemyVisual(enemy: EnemyInstance): EnemyVisual {
@@ -766,26 +1524,28 @@ export class SceneRenderer {
     const bodyGroup = new THREE.Group();
     root.add(bodyGroup);
 
-    // Contact shadow disc (shared unit circle & material)
-    const shadow = new THREE.Mesh(this.unitCircleGeo, this.enemyShadowMat);
-    shadow.scale.setScalar(r * 0.95);
-    shadow.rotation.x = -Math.PI / 2;
+    // Soft radial contact shadow disc
+    const shadow = new THREE.Mesh(this.actorShadowGeo, this.actorShadowMat);
+    shadow.scale.set(r * 2.35, 1, r * 2.35);
     shadow.position.y = 0.02;
     root.add(shadow);
 
-    const baseEmissive = new THREE.Color(primaryHex);
-    const baseEmissiveIntensity = enemy.isBoss ? 0.35 : 0.16;
+    const baseBodyColor = new THREE.Color(primaryHex);
+    const baseAccentColor = new THREE.Color(accentHex);
+    const baseEmissive = baseBodyColor.clone();
+    const baseEmissiveIntensity = enemy.isBoss ? 0.42 : 0.22;
+
     const bodyMat = new THREE.MeshStandardMaterial({
-      color: primaryHex,
+      color: baseBodyColor.clone(),
       emissive: baseEmissive.clone(),
       emissiveIntensity: baseEmissiveIntensity,
-      roughness: 0.38,
+      roughness: 0.36,
       metalness: enemy.policy === 'kiter' || enemy.policy === 'boss_mage' ? 0.45 : 0.12,
     });
     const accentMat = new THREE.MeshStandardMaterial({
-      color: accentHex,
+      color: baseAccentColor.clone(),
       roughness: 0.55,
-      metalness: 0.25,
+      metalness: 0.22,
     });
     const eyeMat = enemy.isBoss ? this.enemyEyeBossMat : this.enemyEyeMobMat;
 
@@ -794,23 +1554,27 @@ export class SceneRenderer {
 
     if (enemy.policy === 'leaper' || enemy.policy === 'boss_slime') {
       const dome = new THREE.Mesh(this.unitSphereGeo, bodyMat);
-      dome.scale.set(r * 0.95 * 1.05, r * 0.95 * 0.78, r * 0.95 * 1.05);
+      dome.scale.set(r * 0.98, r * 0.74, r * 0.98);
       dome.position.y = r * 0.65;
       bodyGroup.add(dome);
+      const domeOut = new THREE.Mesh(this.unitSphereGeo, this.outlineMat);
+      domeOut.scale.set(r * 1.07, r * 0.82, r * 1.07);
+      domeOut.position.y = r * 0.65;
+      bodyGroup.add(domeOut);
 
       const core = new THREE.Mesh(this.unitOctaGeo, accentMat);
-      core.scale.setScalar(r * 0.4);
+      core.scale.setScalar(r * 0.42);
       core.position.y = r * 0.58;
       bodyGroup.add(core);
 
       const eyeL = new THREE.Mesh(this.unitBoxGeo, eyeMat);
-      eyeL.scale.set(r * 0.22, r * 0.22, r * 0.14);
-      eyeL.position.set(-r * 0.32, r * 0.78, r * 0.76);
+      eyeL.scale.set(r * 0.24, r * 0.24, r * 0.14);
+      eyeL.position.set(-r * 0.32, r * 0.78, r * 0.78);
       bodyGroup.add(eyeL);
 
       const eyeR = new THREE.Mesh(this.unitBoxGeo, eyeMat);
-      eyeR.scale.set(r * 0.22, r * 0.22, r * 0.14);
-      eyeR.position.set(r * 0.32, r * 0.78, r * 0.76);
+      eyeR.scale.set(r * 0.24, r * 0.24, r * 0.14);
+      eyeR.position.set(r * 0.32, r * 0.78, r * 0.78);
       bodyGroup.add(eyeR);
 
       if (enemy.isBoss) {
@@ -828,6 +1592,19 @@ export class SceneRenderer {
       head.scale.setScalar(r * 0.9);
       head.position.y = r * 0.75;
       bodyGroup.add(head);
+      const headOut = new THREE.Mesh(this.unitSphereGeo, this.outlineMat);
+      headOut.scale.setScalar(r * 0.99);
+      headOut.position.y = r * 0.75;
+      bodyGroup.add(headOut);
+
+      const eyeL = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeL.scale.set(r * 0.18, r * 0.16, r * 0.12);
+      eyeL.position.set(-r * 0.34, r * 0.92, r * 0.72);
+      bodyGroup.add(eyeL);
+      const eyeR = new THREE.Mesh(this.unitBoxGeo, eyeMat);
+      eyeR.scale.set(r * 0.18, r * 0.16, r * 0.12);
+      eyeR.position.set(r * 0.34, r * 0.92, r * 0.72);
+      bodyGroup.add(eyeR);
 
       const mandL = new THREE.Mesh(this.unitConeGeo, this.enemyMandibleMat);
       mandL.scale.set(r * 0.24, r * 0.72, r * 0.24);
@@ -866,11 +1643,19 @@ export class SceneRenderer {
       cloak.scale.set(r * 0.78, r * 1.7, r * 0.78);
       cloak.position.y = r * 0.95;
       bodyGroup.add(cloak);
+      const cloakOut = new THREE.Mesh(this.unitConeGeo, this.outlineMat);
+      cloakOut.scale.set(r * 0.86, r * 1.78, r * 0.86);
+      cloakOut.position.y = r * 0.95;
+      bodyGroup.add(cloakOut);
 
       const hood = new THREE.Mesh(this.unitOctaGeo, bodyMat);
       hood.scale.setScalar(r * 0.52);
       hood.position.y = r * 1.75;
       bodyGroup.add(hood);
+      const hoodOut = new THREE.Mesh(this.unitOctaGeo, this.outlineMat);
+      hoodOut.scale.setScalar(r * 0.59);
+      hoodOut.position.y = r * 1.75;
+      bodyGroup.add(hoodOut);
 
       const eyeL = new THREE.Mesh(this.unitBoxGeo, eyeMat);
       eyeL.scale.set(r * 0.16, r * 0.14, r * 0.12);
@@ -892,7 +1677,7 @@ export class SceneRenderer {
       }
     }
 
-    // High-tier regular enemy silhouette marker: small horns/crest spikes reusing shared unitConeGeo
+    // High-tier regular enemy horns/crest
     if (!enemy.isBoss && (r >= 0.52 || enemy.maxHp >= 250)) {
       const crownY =
         enemy.policy === 'kiter'
@@ -913,14 +1698,15 @@ export class SceneRenderer {
       bodyGroup.add(hornR);
     }
 
-    // Windup ground attack telegraph ring (shared ring & circle geometries)
+    // Progress-driven ground attack telegraph ring during windup
     const telegraphGroup = new THREE.Group();
     telegraphGroup.visible = false;
     const telegraphMat = new THREE.MeshBasicMaterial({
-      color: 0xef4444,
+      color: 0xf87171,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.68,
       side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const outerRing = new THREE.Mesh(this.unitRingGeo, telegraphMat);
@@ -928,14 +1714,20 @@ export class SceneRenderer {
     outerRing.position.y = 0.04;
     telegraphGroup.add(outerRing);
 
-    const innerFill = new THREE.Mesh(this.unitCircleGeo, this.enemyTelegraphInnerMat);
-    innerFill.scale.setScalar(0.84);
-    innerFill.rotation.x = -Math.PI / 2;
-    innerFill.position.y = 0.035;
-    telegraphGroup.add(innerFill);
+    const telegraphInnerMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false,
+    });
+    const telegraphInner = new THREE.Mesh(this.unitCircleGeo, telegraphInnerMat);
+    telegraphInner.scale.setScalar(0.15);
+    telegraphInner.rotation.x = -Math.PI / 2;
+    telegraphInner.position.y = 0.036;
+    telegraphGroup.add(telegraphInner);
     this.scene.add(telegraphGroup);
 
-    // Overhead mini HP bar for regular enemies (shared unit plane & materials)
+    // Overhead mini HP bar for damaged regular mobs
     let hpBarBg: THREE.Mesh | null = null;
     let hpBarFill: THREE.Mesh | null = null;
     if (!enemy.isBoss) {
@@ -959,10 +1751,16 @@ export class SceneRenderer {
       root,
       bodyGroup,
       bodyMat,
+      accentMat,
+      baseBodyColor,
+      baseAccentColor,
       baseEmissive,
       baseEmissiveIntensity,
       telegraphGroup,
+      telegraphInner,
       telegraphMat,
+      telegraphInnerMat,
+      windupMaxSec: def?.windupSec ?? 0.65,
       hpBarBg,
       hpBarFill,
       segmentMeshes,
@@ -977,7 +1775,9 @@ export class SceneRenderer {
     prevPositions: Map<number, { x: number; y: number }>,
     alpha: number,
   ): void {
-    const activeUids = new Set<number>();
+    if (enemies.length === 0 && this.enemyVisuals.size === 0) return;
+    const activeUids = this.activeEnemyUids;
+    activeUids.clear();
     const rotAlpha = 1 - Math.exp(-14 * dt);
 
     for (const enemy of enemies) {
@@ -1002,7 +1802,6 @@ export class SceneRenderer {
         vis.bodyGroup.rotation.y += diff * rotAlpha;
       }
 
-      // Archetype idle / movement bounce
       if (enemy.state === 'dying') {
         const t = Math.max(0, 1 - enemy.dyingTimer / 0.35);
         vis.bodyGroup.scale.setScalar(Math.max(0.05, 1 - t));
@@ -1020,16 +1819,21 @@ export class SceneRenderer {
         vis.bodyGroup.scale.set(squash, 1 / squash, squash);
       }
 
-      // Hit flash white emissive pulse
+      // Lightmap sampling so cave shadows naturally cloak distant monsters
+      const lum = this.lighting.sampleLight(rx, ry, _sampleLight);
+      const shade = Math.min(1.18, Math.max(enemy.isBoss ? 0.42 : 0.24, lum * 0.72 + 0.18));
+      vis.bodyMat.color.copy(vis.baseBodyColor).multiplyScalar(shade);
+      vis.accentMat.color.copy(vis.baseAccentColor).multiplyScalar(shade);
+
       if (enemy.hitFlashTimer > 0) {
         vis.bodyMat.emissive.setHex(0xffffff);
-        vis.bodyMat.emissiveIntensity = 1.4;
+        vis.bodyMat.emissiveIntensity = 1.5;
       } else {
         vis.bodyMat.emissive.copy(vis.baseEmissive);
-        vis.bodyMat.emissiveIntensity = vis.baseEmissiveIntensity;
+        vis.bodyMat.emissiveIntensity =
+          enemy.state === 'windup' ? vis.baseEmissiveIntensity + 0.28 : vis.baseEmissiveIntensity;
       }
 
-      // Orbiting arcane crystals
       if (vis.orbitOrbs) {
         for (let i = 0; i < vis.orbitOrbs.length; i++) {
           const a = elapsedSec * 2.4 + (i * Math.PI * 2) / vis.orbitOrbs.length;
@@ -1042,24 +1846,28 @@ export class SceneRenderer {
         }
       }
 
-      // Worm body segments slither wave
       if (vis.segmentMeshes) {
         for (let i = 0; i < vis.segmentMeshes.length; i++) {
           vis.segmentMeshes[i].position.x = Math.sin(elapsedSec * 6.5 - i * 0.9) * 0.35;
         }
       }
 
-      // Ground attack telegraph ring during windup
+      // Expanding inner warning fill inside attack telegraph ring
       if (enemy.state === 'windup' && enemy.telegraphRadius > 0.2) {
         vis.telegraphGroup.visible = true;
         vis.telegraphGroup.position.set(enemy.telegraphX, 0, enemy.telegraphY);
         vis.telegraphGroup.scale.setScalar(enemy.telegraphRadius);
-        vis.telegraphMat.opacity = 0.45 + Math.sin(elapsedSec * 24) * 0.25;
+        const progress =
+          enemy.stateTimer > 0
+            ? Math.max(0.15, Math.min(0.95, 1 - enemy.stateTimer / Math.max(0.15, vis.windupMaxSec)))
+            : 0.45 + 0.4 * (0.5 + 0.5 * Math.sin(elapsedSec * 9));
+        vis.telegraphInner.scale.setScalar(progress);
+        vis.telegraphInnerMat.opacity = 0.16 + progress * 0.26;
+        vis.telegraphMat.opacity = 0.55 + Math.sin(elapsedSec * 24) * 0.28;
       } else {
         vis.telegraphGroup.visible = false;
       }
 
-      // Overhead mini HP bar on damaged regular mobs
       if (vis.hpBarBg && vis.hpBarFill) {
         const showBar = enemy.state !== 'dying' && enemy.hp < enemy.maxHp;
         vis.hpBarBg.visible = showBar;
@@ -1076,57 +1884,99 @@ export class SceneRenderer {
       if (!activeUids.has(uid)) {
         this.scene.remove(vis.root);
         this.scene.remove(vis.telegraphGroup);
-        this.disposeObjectTree(vis.root, this.sharedEnemySkip);
-        this.disposeObjectTree(vis.telegraphGroup, this.sharedEnemySkip);
+        this.disposeObjectTree(vis.root, this.sharedSkip);
+        this.disposeObjectTree(vis.telegraphGroup, this.sharedSkip);
         this.enemyVisuals.delete(uid);
       }
     }
   }
 
   public updateProjectiles(projectiles: ProjectileInstance[], alpha = 1): void {
-    const active = new Set<number>();
+    if (projectiles.length === 0 && this.projectileMeshes.size === 0) return;
+    const active = this.activeProjUids;
+    active.clear();
     for (const proj of projectiles) {
       active.add(proj.uid);
-      let mesh = this.projectileMeshes.get(proj.uid);
-      if (!mesh) {
-        mesh = new THREE.Mesh(
-          this.projectileGeo,
-          new THREE.MeshBasicMaterial({ color: proj.colorHex }),
-        );
-        mesh.scale.setScalar(Math.max(0.65, proj.radius * 2.2));
-        this.scene.add(mesh);
-        this.projectileMeshes.set(proj.uid, mesh);
+      let vis = this.projectileMeshes.get(proj.uid);
+      if (!vis) {
+        const group = new THREE.Group();
+        const coreMat = new THREE.MeshBasicMaterial({ color: proj.colorHex });
+        const core = new THREE.Mesh(this.projectileGeo, coreMat);
+        core.scale.setScalar(Math.max(0.65, proj.radius * 2.1));
+        group.add(core);
+
+        const glowMat = new THREE.SpriteMaterial({
+          map: this.textures.glowSpriteTexture,
+          color: proj.colorHex,
+          transparent: true,
+          opacity: 0.78,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const glow = new THREE.Sprite(glowMat);
+        glow.scale.setScalar(Math.max(0.95, proj.radius * 3.4));
+        group.add(glow);
+
+        this.scene.add(group);
+        vis = { group, core, coreMat, glow, glowMat, colorHex: proj.colorHex };
+        this.projectileMeshes.set(proj.uid, vis);
       }
       const rx = proj.x - proj.vx * 0.05 * (1 - alpha);
       const ry = proj.y - proj.vy * 0.05 * (1 - alpha);
-      mesh.position.set(rx, 0.55, ry);
+      vis.group.position.set(rx, 0.56, ry);
+
+      // Lightweight trailing sparks
+      if (!this.reducedMotion && Math.random() < 0.28) {
+        this.spawnParticles(rx, 0.54, ry, vis.colorHex, 1, 0.7);
+      }
     }
 
-    for (const [uid, mesh] of this.projectileMeshes.entries()) {
+    for (const [uid, vis] of this.projectileMeshes.entries()) {
       if (!active.has(uid)) {
-        this.scene.remove(mesh);
-        (mesh.material as THREE.Material).dispose();
+        this.scene.remove(vis.group);
+        vis.coreMat.dispose();
+        vis.glowMat.dispose();
         this.projectileMeshes.delete(uid);
       }
     }
   }
 
-  public updateCoreRelics(socketedCoreIds: string[], greatBarrierUnlocked: boolean, elapsedSec: number): void {
+  public updateCoreRelics(
+    socketedCoreIds: ReadonlySet<string> | ReadonlyArray<string>,
+    greatBarrierUnlocked: boolean,
+    elapsedSec: number,
+  ): void {
     const coreKeys = ['core_slime', 'core_worm', 'core_mage'];
+    const isSet = socketedCoreIds instanceof Set;
+    const count = isSet
+      ? (socketedCoreIds as ReadonlySet<string>).size
+      : (socketedCoreIds as ReadonlyArray<string>).length;
     for (let i = 0; i < 3; i++) {
       const orb = this.coreRelicOrbs[i];
       if (!orb) continue;
-      const active = socketedCoreIds.includes(coreKeys[i]);
+      const active = isSet
+        ? (socketedCoreIds as ReadonlySet<string>).has(coreKeys[i])
+        : (socketedCoreIds as ReadonlyArray<string>).includes(coreKeys[i]);
       orb.visible = active;
       if (active) {
         const angle = elapsedSec * 1.6 + (i * Math.PI * 2) / 3;
-        orb.position.set(Math.cos(angle) * 0.92, 1.15 + Math.sin(elapsedSec * 3 + i) * 0.14, Math.sin(angle) * 0.92);
+        orb.position.set(
+          Math.cos(angle) * 0.92,
+          1.15 + Math.sin(elapsedSec * 3 + i) * 0.14,
+          Math.sin(angle) * 0.92,
+        );
         orb.rotation.y = elapsedSec * 2.5;
       }
     }
     this.coreCrystalMat.emissiveIntensity = greatBarrierUnlocked
-      ? 2.2 + Math.sin(elapsedSec * 4) * 0.35
-      : 1.25 + socketedCoreIds.length * 0.25;
+      ? 2.4 + Math.sin(elapsedSec * 4) * 0.35
+      : 1.85 + count * 0.28;
+    const haloScale = 6.0 + count * 0.75 + (greatBarrierUnlocked ? 1.1 : 0);
+    const haloPulse = 0.95 + Math.sin(elapsedSec * 2.6) * 0.06;
+    this.coreHalo.scale.setScalar(haloScale * haloPulse);
+    this.coreHaloMat.opacity = 0.56 + count * 0.08 + (greatBarrierUnlocked ? 0.14 : 0);
+    this.coreRuneRing.rotation.z = elapsedSec * 0.35;
+    this.coreRuneRing.scale.setScalar(1.38 + Math.sin(elapsedSec * 2.1) * 0.05);
   }
 
   public updateVisuals(
@@ -1146,18 +1996,24 @@ export class SceneRenderer {
     this.coreRingB.rotation.z = -elapsedSec * 0.7;
     this.coreRingB.rotation.x = Math.PI / 3 + Math.sin(elapsedSec * 0.6) * 0.3;
 
-    // 2. Update Explorer transform, silky shortest-angle yaw, stride gait, and shield dome
-    this.explorerGroup.position.set(player.x, 0, player.y);
+    // 2. Update Explorer transform, yaw, gait, cape sway, shield pose, and held flame flicker
+    const rig = this.explorerRig;
+    rig.root.position.set(player.x, 0, player.y);
     const targetYaw = Math.atan2(player.facingX, player.facingY);
     let yawDiff = targetYaw - this.explorerYaw;
     while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
     while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
     this.explorerYaw += yawDiff * (1 - Math.exp(-18 * dt));
-    this.explorerBody.rotation.y = this.explorerYaw;
+    rig.body.rotation.y = this.explorerYaw;
 
     this.shieldDome.visible = player.blocking;
     if (player.blocking) {
-      this.shieldDome.rotation.y = elapsedSec * 2.2;
+      this.shieldDome.rotation.y = elapsedSec * 2.4;
+      rig.leftArm.rotation.x = -0.95;
+      rig.leftArm.rotation.z = 0.25;
+    } else {
+      rig.leftArm.rotation.x *= Math.exp(-14 * dt);
+      rig.leftArm.rotation.z *= Math.exp(-14 * dt);
     }
 
     const speed = Math.hypot(player.vx, player.vy);
@@ -1166,43 +2022,93 @@ export class SceneRenderer {
       this.walkPhase += speed * dt * 2.55;
       const strideBlend = Math.min(1, speed / 3.2);
       const swing = Math.sin(this.walkPhase) * 0.58 * strideBlend;
-      this.explorerLeftLeg.rotation.x = swing;
-      this.explorerRightLeg.rotation.x = -swing;
-      const targetBob = Math.abs(Math.sin(this.walkPhase)) * 0.065 * strideBlend;
-      this.explorerBody.position.y += (targetBob - this.explorerBody.position.y) * (1 - Math.exp(-18 * dt));
+      rig.leftLeg.rotation.x = swing;
+      rig.rightLeg.rotation.x = -swing;
+      if (!player.blocking) {
+        rig.leftArm.rotation.x = -swing * 0.55;
+      }
+      const targetBob = Math.abs(Math.sin(this.walkPhase)) * 0.068 * strideBlend;
+      rig.body.position.y += (targetBob - rig.body.position.y) * (1 - Math.exp(-18 * dt));
+      rig.cloak.rotation.x = 0.22 + strideBlend * 0.34 + Math.sin(this.walkPhase * 2) * 0.08;
     } else {
-      this.explorerLeftLeg.rotation.x *= decay;
-      this.explorerRightLeg.rotation.x *= decay;
+      rig.leftLeg.rotation.x *= decay;
+      rig.rightLeg.rotation.x *= decay;
       const idleBob = Math.sin(elapsedSec * 2.6) * 0.015;
-      this.explorerBody.position.y += (idleBob - this.explorerBody.position.y) * (1 - Math.exp(-12 * dt));
+      rig.body.position.y += (idleBob - rig.body.position.y) * (1 - Math.exp(-12 * dt));
+      rig.cloak.rotation.x = 0.14 + Math.sin(elapsedSec * 2.1) * 0.04;
+    }
+
+    // Subtle dash afterimage trail during high-speed bursts
+    if (speed > 8.2 && elapsedSec - this.lastDashGhostMs > 0.055) {
+      this.lastDashGhostMs = elapsedSec;
+      this.spawnDashGhost(player.x, player.y, this.explorerYaw, '#38bdf8');
     }
 
     if (player.swingTimer > 0) {
       const p = 1 - player.swingTimer / Math.max(0.05, player.swingDuration);
-      const arc = p < 0.25 ? -0.7 * (p / 0.25) : Math.sin(((p - 0.25) / 0.75) * Math.PI) * 1.45 - 0.4;
-      this.explorerRightArm.rotation.x = -arc;
+      const arc = p < 0.25 ? -0.78 * (p / 0.25) : Math.sin(((p - 0.25) / 0.75) * Math.PI) * 1.55 - 0.42;
+      rig.rightArm.rotation.x = -arc;
     } else {
-      this.explorerRightArm.rotation.x *= Math.exp(-16 * dt);
+      rig.rightArm.rotation.x *= Math.exp(-16 * dt);
     }
 
-    // Update melee slash burst fades
+    if (rig.heldFlame) {
+      const flicker = 0.9 + Math.sin(elapsedSec * 16) * 0.16;
+      rig.heldFlame.scale.setScalar(0.11 * flicker);
+      rig.heldFlame.rotation.y = elapsedSec * 3.2;
+    }
+
+    // Sample dynamic lightmap so explorer sits naturally inside warm torchlight vs cool shadows
+    this.tintRigByLight(rig, player.x, player.y, 0.46);
+    this.playerLight.position.set(player.x, 1.4, player.y);
+
+    // Update layered slash arcs
     for (let i = this.slashBursts.length - 1; i >= 0; i--) {
       const sb = this.slashBursts[i];
       sb.life += dt;
       if (sb.life >= sb.maxLife) {
-        this.scene.remove(sb.mesh);
-        sb.mat.dispose();
+        this.scene.remove(sb.group);
+        sb.outerMat.dispose();
+        sb.coreMat.dispose();
         this.slashBursts.splice(i, 1);
       } else {
         const p = sb.life / sb.maxLife;
-        sb.mat.opacity = 0.78 * (1 - p);
-        sb.mesh.scale.setScalar(1 + p * 0.45);
+        sb.outerMat.opacity = 0.62 * (1 - p);
+        sb.coreMat.opacity = 0.92 * (1 - p * p);
+        sb.group.scale.setScalar(0.95 + p * 0.42);
+        sb.group.rotation.y = sb.baseYaw + (p - 0.5) * 0.45;
       }
     }
 
-    this.playerLight.position.set(player.x, 1.4, player.y);
+    // Update expanding guard/impact rings
+    for (let i = this.ringBursts.length - 1; i >= 0; i--) {
+      const rb = this.ringBursts[i];
+      rb.life += dt;
+      if (rb.life >= rb.maxLife) {
+        this.scene.remove(rb.mesh);
+        rb.mat.dispose();
+        this.ringBursts.splice(i, 1);
+      } else {
+        const p = rb.life / rb.maxLife;
+        rb.mat.opacity = 0.88 * (1 - p);
+        rb.mesh.scale.setScalar(0.5 + p * (rb.maxScale - 0.5));
+      }
+    }
 
-    // 3. Camera choreography: Live Tour on Title Screen vs silky damped follow in Playing
+    // Update dash afterimage ghosts
+    for (let i = this.dashGhosts.length - 1; i >= 0; i--) {
+      const dg = this.dashGhosts[i];
+      dg.life += dt;
+      if (dg.life >= dg.maxLife) {
+        this.scene.remove(dg.mesh);
+        dg.mat.dispose();
+        this.dashGhosts.splice(i, 1);
+      } else {
+        dg.mat.opacity = 0.42 * (1 - dg.life / dg.maxLife);
+      }
+    }
+
+    // 3. Camera choreography
     if (phase === 'title') {
       const dampAlpha = 1 - Math.exp(-6.5 * dt);
       const orbitAngle = elapsedSec * 0.18;
@@ -1217,7 +2123,6 @@ export class SceneRenderer {
       );
       this.camera.lookAt(this.camTargetX - 1.8, 0.4, this.camTargetZ);
     } else {
-      // Snap cleanly on large teleports (> 8 tiles), otherwise buttery exponential follow
       const distSq =
         (player.x - this.camTargetX) * (player.x - this.camTargetX) +
         (player.y - this.camTargetZ) * (player.y - this.camTargetZ);
@@ -1254,7 +2159,7 @@ export class SceneRenderer {
       );
     }
 
-    // 4. Update dynamic 2-pass wall-occluded lightmap
+    // 4. Update dynamic wall-occluded lightmap
     this.lighting.update(
       phase === 'title' ? 0.5 : player.x,
       phase === 'title' ? 0.5 : player.y,
@@ -1264,13 +2169,53 @@ export class SceneRenderer {
       elapsedSec,
     );
 
-    // 5. Animate torches & pooled particles
+    // 5. Animate torches, ground halos, debris particles & ambient cave motes
     this.chunkMeshes.animateProps(elapsedSec);
     this.updateParticles(dt);
+    this.updateAmbientParticles(
+      phase === 'title' ? 0.5 : player.x,
+      phase === 'title' ? 0.5 : player.y,
+      elapsedSec,
+    );
 
     // 6. Render frame & 2D projected floating combat/heal text overlay
     this.renderer.render(this.scene, this.camera);
     this.floatingText.updateAndRender(dt, this.camera);
+  }
+
+  private updateAmbientParticles(focusX: number, focusZ: number, elapsedSec: number): void {
+    if (
+      this.reducedMotion &&
+      Math.abs(focusX - this.lastAmbientFocusX) < 0.05 &&
+      Math.abs(focusZ - this.lastAmbientFocusZ) < 0.05
+    ) {
+      return;
+    }
+    this.lastAmbientFocusX = focusX;
+    this.lastAmbientFocusZ = focusZ;
+
+    const t = this.reducedMotion ? 0 : elapsedSec;
+    const half = AMBIENT_SPREAD_XZ * 0.5;
+    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
+      const ap = this.ambientParticles[i];
+      const wx = focusX + ap.ox + Math.sin(t * this.ambientDriftSpeed + ap.phase) * 0.85;
+      const wz = focusZ + ap.oz + Math.cos(t * this.ambientDriftSpeed * 0.8 + ap.phase * 1.3) * 0.85;
+      const rawY = ap.oy + t * this.ambientSpeedY * ap.speedMul;
+      const wrappedY = ((rawY % AMBIENT_HEIGHT_MAX) + AMBIENT_HEIGHT_MAX) % AMBIENT_HEIGHT_MAX;
+      const wy = 0.22 + wrappedY;
+      // Wrap smoothly in camera-relative box
+      if (wx < focusX - half || wx > focusX + half || wz < focusZ - half || wz > focusZ + half) {
+        ap.ox = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
+        ap.oz = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
+      }
+      const twinkle = 0.72 + Math.sin(t * 2.4 + ap.phase * 3.1) * 0.28;
+      const s = this.ambientBaseScale * ap.sizeMul * twinkle;
+      _pPos.set(wx, wy, wz);
+      _pScale.set(s, s, s);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      this.ambientMesh.setMatrixAt(i, _pMat);
+    }
+    this.ambientMesh.instanceMatrix.needsUpdate = true;
   }
 
   private updateParticles(dt: number): void {
@@ -1290,7 +2235,14 @@ export class SceneRenderer {
       }
       p.vy -= 9.5 * dt;
       p.x += p.vx * dt;
-      p.y = Math.max(0.05, p.y + p.vy * dt);
+      p.y += p.vy * dt;
+      // Gentle floor bounce for mining chips & sparks
+      if (p.y < 0.05) {
+        p.y = 0.05;
+        p.vy = -p.vy * 0.35;
+        p.vx *= 0.72;
+        p.vz *= 0.72;
+      }
       p.z += p.vz * dt;
       const s = p.scale * (1 - p.life / p.maxLife);
       _pPos.set(p.x, p.y, p.z);
@@ -1371,113 +2323,37 @@ export class SceneRenderer {
     });
     const sprite = new THREE.Sprite(mat);
     sprite.scale.set(2.1, 0.525, 1);
-    sprite.position.set(0, 1.38, 0);
+    sprite.position.set(0, 1.44, 0);
     sprite.renderOrder = 20;
     return { sprite, texture, mat };
   }
 
   private buildRemoteExplorerVisual(remote: RemotePlayerSnapshot): RemotePlayerVisual {
-    const root = new THREE.Group();
-    const shadow = new THREE.Mesh(this.unitCircleGeo, this.enemyShadowMat);
-    shadow.scale.set(0.38, 0.38, 1);
-    shadow.rotation.x = -Math.PI / 2;
-    shadow.position.y = 0.018;
-    root.add(shadow);
-
-    const body = new THREE.Group();
-    root.add(body);
-
     const accent = new THREE.Color(remote.color || '#38bdf8');
-    const tunicColor = accent.clone().multiplyScalar(0.55);
-    const bootMat = new THREE.MeshStandardMaterial({ color: 0x3b2618, roughness: 0.85 });
-    const tunicMat = new THREE.MeshStandardMaterial({ color: tunicColor, roughness: 0.7 });
-    const cloakMat = new THREE.MeshStandardMaterial({ color: accent, roughness: 0.65 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xf1c29b, roughness: 0.65 });
-    const helmetMat = new THREE.MeshStandardMaterial({
-      color: 0xc29346,
-      roughness: 0.3,
-      metalness: 0.72,
-    });
-    const pickMat = new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      roughness: 0.3,
-      metalness: 0.78,
-    });
-    const handleMat = new THREE.MeshStandardMaterial({ color: 0x7c4f2b, roughness: 0.85 });
-
-    const leftLeg = new THREE.Mesh(this.unitBoxGeo, bootMat);
-    leftLeg.scale.set(0.14, 0.26, 0.16);
-    leftLeg.position.set(-0.1, 0.13, 0);
-    body.add(leftLeg);
-
-    const rightLeg = new THREE.Mesh(this.unitBoxGeo, bootMat);
-    rightLeg.scale.set(0.14, 0.26, 0.16);
-    rightLeg.position.set(0.1, 0.13, 0);
-    body.add(rightLeg);
-
-    const torso = new THREE.Mesh(this.unitBoxGeo, tunicMat);
-    torso.scale.set(0.36, 0.36, 0.24);
-    torso.position.y = 0.44;
-    body.add(torso);
-
-    const cloak = new THREE.Mesh(this.unitBoxGeo, cloakMat);
-    cloak.scale.set(0.44, 0.16, 0.3);
-    cloak.position.set(0, 0.57, -0.02);
-    body.add(cloak);
-
-    const head = new THREE.Mesh(this.unitBoxGeo, skinMat);
-    head.scale.set(0.28, 0.26, 0.26);
-    head.position.y = 0.74;
-    body.add(head);
-
-    const helmet = new THREE.Mesh(this.unitCylGeo, helmetMat);
-    helmet.scale.set(0.2, 0.15, 0.2);
-    helmet.position.y = 0.88;
-    body.add(helmet);
-
-    const rightArm = new THREE.Group();
-    rightArm.position.set(0.24, 0.52, 0.04);
-    body.add(rightArm);
-
-    const sleeve = new THREE.Mesh(this.unitBoxGeo, tunicMat);
-    sleeve.scale.set(0.12, 0.24, 0.12);
-    sleeve.position.y = -0.08;
-    rightArm.add(sleeve);
-
-    const handle = new THREE.Mesh(this.unitBoxGeo, handleMat);
-    handle.scale.set(0.055, 0.055, 0.52);
-    handle.position.set(0, -0.12, 0.24);
-    rightArm.add(handle);
-
-    const pickHead = new THREE.Mesh(this.unitBoxGeo, pickMat);
-    pickHead.scale.set(0.4, 0.06, 0.09);
-    pickHead.position.set(0, -0.12, 0.46);
-    rightArm.add(pickHead);
+    const tunicHex = `#${accent.clone().multiplyScalar(0.55).getHexString()}`;
+    const rig = this.buildExplorerRig(remote.color || '#38bdf8', tunicHex);
 
     const { sprite: nameSprite, texture: nameTexture, mat: nameMat } = this.createNicknameSprite(
       remote.nickname,
       remote.color || '#38bdf8',
     );
-    root.add(nameSprite);
+    rig.root.add(nameSprite);
+
+    this.applyAppearanceToRig(rig, remote.appearance, tunicHex);
 
     const yaw = Math.atan2(remote.facingX || 0, remote.facingY || 1);
-    root.position.set(remote.x, 0, remote.y);
-    body.rotation.y = yaw;
-    this.scene.add(root);
+    rig.root.position.set(remote.x, 0, remote.y);
+    rig.body.rotation.y = yaw;
+    this.scene.add(rig.root);
 
     return {
-      root,
-      body,
-      rightArm,
-      leftLeg,
-      rightLeg,
+      rig,
       nameSprite,
       nameTexture,
       nameMat,
-      cloakMat,
-      tunicMat,
       nickname: remote.nickname,
       color: remote.color,
+      fallbackTunicHex: tunicHex,
       x: remote.x,
       y: remote.y,
       yaw,
@@ -1486,10 +2362,10 @@ export class SceneRenderer {
   }
 
   private disposeRemoteVisual(vis: RemotePlayerVisual): void {
-    this.scene.remove(vis.root);
+    this.scene.remove(vis.rig.root);
     vis.nameTexture.dispose();
     vis.nameMat.dispose();
-    this.disposeObjectTree(vis.root, this.sharedEnemySkip);
+    this.disposeObjectTree(vis.rig.root, this.sharedSkip);
   }
 
   public clearRemotePlayers(): void {
@@ -1504,7 +2380,9 @@ export class SceneRenderer {
     elapsedSec: number,
     dt: number,
   ): void {
-    const activeIds = new Set<string>();
+    if (remotes.length === 0 && this.remotePlayerVisuals.size === 0) return;
+    const activeIds = this.activeRemoteIds;
+    activeIds.clear();
     const posBlend = 1 - Math.exp(-14 * dt);
 
     for (const remote of remotes) {
@@ -1514,20 +2392,21 @@ export class SceneRenderer {
         vis = this.buildRemoteExplorerVisual(remote);
         this.remotePlayerVisuals.set(remote.playerId, vis);
       } else if (vis.nickname !== remote.nickname || vis.color !== remote.color) {
-        vis.root.remove(vis.nameSprite);
+        vis.rig.root.remove(vis.nameSprite);
         vis.nameTexture.dispose();
         vis.nameMat.dispose();
         const rebuilt = this.createNicknameSprite(remote.nickname, remote.color || '#38bdf8');
         vis.nameSprite = rebuilt.sprite;
         vis.nameTexture = rebuilt.texture;
         vis.nameMat = rebuilt.mat;
-        vis.root.add(vis.nameSprite);
-        const accent = new THREE.Color(remote.color || '#38bdf8');
-        vis.cloakMat.color.copy(accent);
-        vis.tunicMat.color.copy(accent).multiplyScalar(0.55);
+        vis.rig.root.add(vis.nameSprite);
+        vis.rig.baseCloakColor.set(remote.color || '#38bdf8');
+        vis.fallbackTunicHex = `#${_tintLight.set(remote.color || '#38bdf8').multiplyScalar(0.55).getHexString()}`;
         vis.nickname = remote.nickname;
         vis.color = remote.color;
       }
+
+      this.applyAppearanceToRig(vis.rig, remote.appearance, vis.fallbackTunicHex);
 
       const prevX = vis.x;
       const prevY = vis.y;
@@ -1539,29 +2418,46 @@ export class SceneRenderer {
         vis.x += (remote.x - vis.x) * posBlend;
         vis.y += (remote.y - vis.y) * posBlend;
       }
-      vis.root.position.set(vis.x, 0, vis.y);
+      vis.rig.root.position.set(vis.x, 0, vis.y);
 
       const targetYaw = Math.atan2(remote.facingX || 0, remote.facingY || 1);
       let diff = targetYaw - vis.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
       vis.yaw += diff * Math.min(1, dt * 14);
-      vis.body.rotation.y = vis.yaw;
+      vis.rig.body.rotation.y = vis.yaw;
 
       const moveSpeed = Math.hypot(vis.x - prevX, vis.y - prevY) / Math.max(0.001, dt);
       const stride = Math.min(1, moveSpeed / 4.2);
       const walkWave = Math.sin(elapsedSec * 12) * stride;
-      vis.leftLeg.rotation.x = walkWave * 0.55;
-      vis.rightLeg.rotation.x = -walkWave * 0.55;
-      vis.body.position.y = Math.abs(walkWave) * 0.04 + (remote.dashing ? 0.08 : 0);
+      vis.rig.leftLeg.rotation.x = walkWave * 0.55;
+      vis.rig.rightLeg.rotation.x = -walkWave * 0.55;
+      vis.rig.body.position.y = Math.abs(walkWave) * 0.045 + (remote.dashing ? 0.08 : 0);
+      vis.rig.cloak.rotation.x = 0.16 + stride * 0.34;
+
+      if (remote.blocking) {
+        vis.rig.leftArm.rotation.x = -0.95;
+        vis.rig.leftArm.rotation.z = 0.25;
+      } else {
+        vis.rig.leftArm.rotation.x = -walkWave * 0.35;
+        vis.rig.leftArm.rotation.z *= Math.exp(-14 * dt);
+      }
 
       if (remote.swinging) {
         vis.swingPhase = Math.min(1, vis.swingPhase + dt * 6.5);
-        vis.rightArm.rotation.x = -1.25 + Math.sin(vis.swingPhase * Math.PI) * 1.95;
+        vis.rig.rightArm.rotation.x = -1.25 + Math.sin(vis.swingPhase * Math.PI) * 1.95;
       } else {
         vis.swingPhase = 0;
-        vis.rightArm.rotation.x = -0.15 - walkWave * 0.22;
+        vis.rig.rightArm.rotation.x = -0.15 - walkWave * 0.22;
       }
+
+      if (vis.rig.heldFlame) {
+        const flicker = 0.9 + Math.sin(elapsedSec * 15 + vis.x) * 0.16;
+        vis.rig.heldFlame.scale.setScalar(0.11 * flicker);
+      }
+
+      this.tintRigByLight(vis.rig, vis.x, vis.y, 0.42);
+      vis.rig.root.visible = !remote.dead;
     }
 
     for (const [id, vis] of this.remotePlayerVisuals.entries()) {
@@ -1610,33 +2506,61 @@ export class SceneRenderer {
     this.lighting.dispose();
     this.atlas.dispose();
 
-    const sharedDropSkip = new Set<THREE.BufferGeometry | THREE.Material>([
-      this.dropGeo,
-      this.dropShadowGeo,
-      this.dropShadowMat,
-    ]);
-    for (const mesh of this.dropMeshes.values()) {
-      this.scene.remove(mesh);
-      this.disposeObjectTree(mesh, sharedDropSkip);
+    for (const vis of this.dropMeshes.values()) {
+      this.scene.remove(vis.group);
+      vis.gemMat.dispose();
+      vis.haloMat.dispose();
+      vis.beaconMat?.dispose();
     }
     this.dropMeshes.clear();
-
-    this.dropGeo.dispose();
-    this.dropShadowGeo.dispose();
-    this.dropShadowMat.dispose();
-    this.projectileGeo.dispose();
-    this.slashGeo.dispose();
 
     this.clearRemotePlayers();
     for (const vis of this.enemyVisuals.values()) {
       this.scene.remove(vis.root);
       this.scene.remove(vis.telegraphGroup);
-      this.disposeObjectTree(vis.root, this.sharedEnemySkip);
-      this.disposeObjectTree(vis.telegraphGroup, this.sharedEnemySkip);
+      this.disposeObjectTree(vis.root, this.sharedSkip);
+      this.disposeObjectTree(vis.telegraphGroup, this.sharedSkip);
     }
     this.enemyVisuals.clear();
 
-    // Dispose shared enemy unit geometries & static materials
+    for (const vis of this.projectileMeshes.values()) {
+      this.scene.remove(vis.group);
+      vis.coreMat.dispose();
+      vis.glowMat.dispose();
+    }
+    this.projectileMeshes.clear();
+
+    for (const sb of this.slashBursts) {
+      this.scene.remove(sb.group);
+      sb.outerMat.dispose();
+      sb.coreMat.dispose();
+    }
+    this.slashBursts = [];
+
+    for (const entry of this.slashGeoCache.values()) {
+      entry.outer.dispose();
+      entry.core.dispose();
+    }
+    this.slashGeoCache.clear();
+
+    for (const rb of this.ringBursts) {
+      this.scene.remove(rb.mesh);
+      rb.mat.dispose();
+    }
+    this.ringBursts = [];
+
+    for (const dg of this.dashGhosts) {
+      this.scene.remove(dg.mesh);
+      dg.mat.dispose();
+    }
+    this.dashGhosts = [];
+
+    this.scene.remove(this.explorerRig.root);
+    this.disposeObjectTree(this.explorerRig.root, this.sharedSkip);
+    this.scene.remove(this.coreMonument);
+    this.disposeObjectTree(this.coreMonument, this.sharedSkip);
+
+    // Dispose shared geometries & materials
     this.unitSphereGeo.dispose();
     this.unitBoxGeo.dispose();
     this.unitOctaGeo.dispose();
@@ -1645,39 +2569,36 @@ export class SceneRenderer {
     this.unitCircleGeo.dispose();
     this.unitRingGeo.dispose();
     this.unitPlaneGeo.dispose();
-    this.enemyShadowMat.dispose();
-    this.enemyTelegraphInnerMat.dispose();
+    this.actorShadowGeo.dispose();
+    this.actorShadowMat.dispose();
+    this.outlineMat.dispose();
     this.enemyHpBgMat.dispose();
     this.enemyHpFillMat.dispose();
     this.enemyEyeBossMat.dispose();
     this.enemyEyeMobMat.dispose();
     this.enemyCrownMat.dispose();
     this.enemyMandibleMat.dispose();
-
-    for (const mesh of this.projectileMeshes.values()) {
-      this.scene.remove(mesh);
-      (mesh.material as THREE.Material).dispose();
-    }
-    this.projectileMeshes.clear();
-
-    for (const sb of this.slashBursts) {
-      this.scene.remove(sb.mesh);
-      sb.mat.dispose();
-    }
-    this.slashBursts = [];
-
-    this.scene.remove(this.explorerGroup);
-    this.disposeObjectTree(this.explorerGroup);
-    this.scene.remove(this.coreMonument);
-    this.disposeObjectTree(this.coreMonument);
+    this.torchWoodMat.dispose();
+    this.torchFlameMat.dispose();
+    this.dropGeo.dispose();
+    this.dropHaloGeo.dispose();
+    this.dropBeaconGeo.dispose();
+    this.projectileGeo.dispose();
+    this.ringBurstGeo.dispose();
+    this.dashGhostGeo.dispose();
 
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
     this.particleMesh.dispose();
+    this.ambientMesh.geometry.dispose();
+    this.ambientMat.dispose();
+    this.ambientMesh.dispose();
+
     this.hoverWire.geometry.dispose();
     this.hoverMat.dispose();
     this.hoverTopRim.geometry.dispose();
     this.hoverTopMat.dispose();
+    this.textures.dispose();
     this.scene.environment?.dispose();
     this.scene.environment = null;
     this.renderer.dispose();

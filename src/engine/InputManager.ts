@@ -43,6 +43,7 @@ export class InputManager {
   public rightDown = false;
   public rightJustPressed = false;
   public leftJustPressed = false;
+  public keyEJustPressed = false;
 
   // Virtual touch controls state (driven by MobileTouchControls)
   public touchMoveX = 0;
@@ -106,6 +107,7 @@ export class InputManager {
     this.rightDown = false;
     this.leftJustPressed = false;
     this.rightJustPressed = false;
+    this.keyEJustPressed = false;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
     this.touchAimActive = false;
@@ -360,9 +362,9 @@ export class InputManager {
         return;
       }
 
-      // E key acts as quick place / interact right-click equivalent
+      // E key acts as quick place / interact (with smart facing fallback on desktop)
       if (code === 'KeyE' && !e.repeat) {
-        this.rightJustPressed = true;
+        this.keyEJustPressed = true;
       }
     }
 
@@ -507,6 +509,7 @@ export class InputManager {
   public consumeEdges(): {
     left: boolean;
     right: boolean;
+    keyE: boolean;
     touchPrimary: boolean;
     touchSecondary: boolean;
     worldTouchTap: WorldTouchTap | null;
@@ -514,12 +517,14 @@ export class InputManager {
     const out = {
       left: this.leftJustPressed,
       right: this.rightJustPressed,
+      keyE: this.keyEJustPressed,
       touchPrimary: this.touchPrimaryJustPressed,
       touchSecondary: this.touchSecondaryJustPressed,
       worldTouchTap: this.worldTouchTapPending,
     };
     this.leftJustPressed = false;
     this.rightJustPressed = false;
+    this.keyEJustPressed = false;
     this.touchPrimaryJustPressed = false;
     this.touchSecondaryJustPressed = false;
     this.worldTouchTapPending = null;

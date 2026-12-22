@@ -1,0 +1,343 @@
+import { getItemDef } from '../src/data/registry';
+import type { EquipmentLoadout, InventorySlot } from '../src/types/item';
+
+export type HeldVisualKind =
+  | 'none'
+  | 'pickaxe'
+  | 'sword'
+  | 'axe'
+  | 'staff'
+  | 'torch'
+  | 'bomb'
+  | 'consumable'
+  | 'block';
+
+export interface PlayerAppearance {
+  heldItemId?: string | null;
+  shieldItemId?: string | null;
+  helmetItemId?: string | null;
+  chestItemId?: string | null;
+  legsItemId?: string | null;
+}
+
+export interface SlashArcStyle {
+  innerRadius: number;
+  outerRadius: number;
+  arcSpan: number;
+  durationSec: number;
+  coreHex: string;
+  glowScale: number;
+}
+
+export interface AmbientParticleProfile {
+  colorHex: string;
+  secondaryHex: string;
+  speedY: number;
+  driftSpeed: number;
+  scale: number;
+  opacity: number;
+}
+
+function sanitizeOptionalItemId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 48) return null;
+  if (!/^[a-z0-9_]+$/i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function isUsableSlot(slot: InventorySlot | null | undefined): slot is InventorySlot {
+  if (!slot || typeof slot.itemId !== 'string' || slot.itemId.length === 0) return false;
+  if (slot.durability !== undefined && slot.durability <= 0) return false;
+  return true;
+}
+
+/**
+ * Extracts a lightweight, serializable visual appearance snapshot from inventory/loadout state.
+ * Broken equipment (durability <= 0) is excluded so visuals accurately match active gear.
+ */
+export function extractPlayerAppearance(
+  hotbar: readonly (InventorySlot | null)[],
+  selectedHotbarIndex: number,
+  loadouts: readonly EquipmentLoadout[],
+  activeLoadoutIndex: number,
+): PlayerAppearance {
+  const safeHotbarIdx = Math.max(0, Math.min(hotbar.length - 1, Math.floor(selectedHotbarIndex || 0)));
+  const heldSlot = hotbar[safeHotbarIdx];
+  const heldItemId = heldSlot && heldSlot.count > 0 ? sanitizeOptionalItemId(heldSlot.itemId) : null;
+
+  const safeLoadoutIdx = Math.max(
+    0,
+    Math.min(loadouts.length - 1, Math.floor(activeLoadoutIndex || 0)),
+  );
+  const loadout = loadouts[safeLoadoutIdx];
+
+  return {
+    heldItemId,
+    shieldItemId: loadout && isUsableSlot(loadout.offhand)
+      ? sanitizeOptionalItemId(loadout.offhand.itemId)
+      : null,
+    helmetItemId: loadout && isUsableSlot(loadout.helmet)
+      ? sanitizeOptionalItemId(loadout.helmet.itemId)
+      : null,
+    chestItemId: loadout && isUsableSlot(loadout.chest)
+      ? sanitizeOptionalItemId(loadout.chest.itemId)
+      : null,
+    legsItemId: loadout && isUsableSlot(loadout.legs)
+      ? sanitizeOptionalItemId(loadout.legs.itemId)
+      : null,
+  };
+}
+
+export function sanitizePlayerAppearance(raw: unknown): PlayerAppearance | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  return {
+    heldItemId: sanitizeOptionalItemId(obj.heldItemId),
+    shieldItemId: sanitizeOptionalItemId(obj.shieldItemId),
+    helmetItemId: sanitizeOptionalItemId(obj.helmetItemId),
+    chestItemId: sanitizeOptionalItemId(obj.chestItemId),
+    legsItemId: sanitizeOptionalItemId(obj.legsItemId),
+  };
+}
+
+export function appearanceKey(a: PlayerAppearance | undefined): string {
+  if (!a) return 'none';
+  return `${a.heldItemId ?? ''}|${a.shieldItemId ?? ''}|${a.helmetItemId ?? ''}|${a.chestItemId ?? ''}|${a.legsItemId ?? ''}`;
+}
+
+export function resolveHeldVisualKind(itemId: string | null | undefined): HeldVisualKind {
+  if (!itemId) return 'none';
+  const def = getItemDef(itemId);
+  const lower = itemId.toLowerCase();
+
+  if (lower === 'torch' || def?.category === 'light') return 'torch';
+  if (lower.includes('pickaxe') || def?.category === 'tool') {
+    if (lower.includes('axe') && !lower.includes('pickaxe')) return 'axe';
+    return 'pickaxe';
+  }
+  if (def?.category === 'bomb' || lower.includes('bomb')) return 'bomb';
+  if (def?.damageType === 'magic' || lower.includes('staff') || lower.includes('wand') || lower.includes('tome')) {
+    return 'staff';
+  }
+  if (def?.category === 'weapon') {
+    if (lower.includes('axe') || lower.includes('halberd') || lower.includes('hammer')) return 'axe';
+    return 'sword';
+  }
+  if (
+    def?.category === 'consumable' ||
+    def?.category === 'cooked_food' ||
+    def?.category === 'ingredient'
+  ) {
+    return 'consumable';
+  }
+  if (
+    def?.category === 'block' ||
+    def?.category === 'bridge' ||
+    def?.category === 'station' ||
+    def?.category === 'chest'
+  ) {
+    return 'block';
+  }
+  return 'none';
+}
+
+export function getSlashArcStyle(kind: HeldVisualKind = 'sword'): SlashArcStyle {
+  switch (kind) {
+    case 'pickaxe':
+      return {
+        innerRadius: 0.42,
+        outerRadius: 1.05,
+        arcSpan: Math.PI * 0.72,
+        durationSec: 0.16,
+        coreHex: '#fff7ed',
+        glowScale: 1.15,
+      };
+    case 'axe':
+      return {
+        innerRadius: 0.38,
+        outerRadius: 1.32,
+        arcSpan: Math.PI * 1.08,
+        durationSec: 0.24,
+        coreHex: '#fef08a',
+        glowScale: 1.28,
+      };
+    case 'staff':
+      return {
+        innerRadius: 0.36,
+        outerRadius: 1.18,
+        arcSpan: Math.PI * 1.22,
+        durationSec: 0.22,
+        coreHex: '#e0f2fe',
+        glowScale: 1.35,
+      };
+    case 'sword':
+    default:
+      return {
+        innerRadius: 0.44,
+        outerRadius: 1.24,
+        arcSpan: Math.PI * 0.9,
+        durationSec: 0.19,
+        coreHex: '#fef9c3',
+        glowScale: 1.22,
+      };
+  }
+}
+
+export function getAmbientParticleProfile(biomeId: string): AmbientParticleProfile {
+  switch (biomeId) {
+    case 'clay_caves':
+      return {
+        colorHex: '#e7a977',
+        secondaryHex: '#c084fc',
+        speedY: 0.12,
+        driftSpeed: 0.35,
+        scale: 0.055,
+        opacity: 0.55,
+      };
+    case 'forgotten_ruins':
+    case 'sunken_sea':
+      return {
+        colorHex: '#38bdf8',
+        secondaryHex: '#7dd3fc',
+        speedY: 0.18,
+        driftSpeed: 0.28,
+        scale: 0.06,
+        opacity: 0.62,
+      };
+    case 'wilderness':
+      return {
+        colorHex: '#4ade80',
+        secondaryHex: '#bef264',
+        speedY: 0.14,
+        driftSpeed: 0.32,
+        scale: 0.058,
+        opacity: 0.58,
+      };
+    case 'desert':
+    case 'magma_core':
+      return {
+        colorHex: '#fb923c',
+        secondaryHex: '#fde047',
+        speedY: 0.42,
+        driftSpeed: 0.45,
+        scale: 0.062,
+        opacity: 0.72,
+      };
+    case 'crystal_frontier':
+    case 'shimmering_frontier':
+      return {
+        colorHex: '#e879f9',
+        secondaryHex: '#38bdf8',
+        speedY: 0.2,
+        driftSpeed: 0.3,
+        scale: 0.06,
+        opacity: 0.66,
+      };
+    case 'void_reach':
+    case 'passage':
+      return {
+        colorHex: '#a78bfa',
+        secondaryHex: '#f472b6',
+        speedY: 0.16,
+        driftSpeed: 0.38,
+        scale: 0.058,
+        opacity: 0.6,
+      };
+    case 'dirt_cavern':
+    default:
+      return {
+        colorHex: '#93c5fd',
+        secondaryHex: '#fde68a',
+        speedY: 0.09,
+        driftSpeed: 0.24,
+        scale: 0.052,
+        opacity: 0.48,
+      };
+  }
+}
+
+export function isRareDropItem(itemId: string): boolean {
+  const def = getItemDef(itemId);
+  if (!def) return false;
+  if (def.category === 'boss_core' || def.isLegendary || def.isGolden) return true;
+  if (def.category === 'valuable') return true;
+  if (
+    itemId.includes('ancient_gem') ||
+    itemId.includes('solar_') ||
+    itemId.includes('octarine') ||
+    itemId.includes('galaxite') ||
+    itemId.includes('pandorium') ||
+    itemId.includes('core_')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure bilinear lightmap sampler matching ChunkMeshManager's world-XZ UV space.
+ * Writes normalized HDR RGB (multiplied by 2.15 to match tile shader exposure) into `out`.
+ * Returns perceived luminance for optional readability floors.
+ */
+export function sampleLightmapBilinear(
+  data: Uint8Array,
+  originX: number,
+  originY: number,
+  size: number,
+  wx: number,
+  wz: number,
+  fallbackR: number,
+  fallbackG: number,
+  fallbackB: number,
+  out: { r: number; g: number; b: number },
+): number {
+  if (
+    !Number.isFinite(originX) ||
+    !Number.isFinite(originY) ||
+    size <= 1 ||
+    data.length < size * size * 4
+  ) {
+    out.r = fallbackR;
+    out.g = fallbackG;
+    out.b = fallbackB;
+    return out.r * 0.2126 + out.g * 0.7152 + out.b * 0.0722;
+  }
+
+  const u = (wx - originX) / size;
+  const v = (wz - originY) / size;
+  if (u < 0 || u > 1 || v < 0 || v > 1) {
+    out.r = fallbackR;
+    out.g = fallbackG;
+    out.b = fallbackB;
+    return out.r * 0.2126 + out.g * 0.7152 + out.b * 0.0722;
+  }
+
+  const fx = u * (size - 1);
+  const fy = v * (size - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(size - 1, x0 + 1);
+  const y1 = Math.min(size - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+
+  const i00 = (y0 * size + x0) * 4;
+  const i10 = (y0 * size + x1) * 4;
+  const i01 = (y1 * size + x0) * 4;
+  const i11 = (y1 * size + x1) * 4;
+
+  const invScale = 1 / 255;
+  const r0 = data[i00] + (data[i10] - data[i00]) * tx;
+  const r1 = data[i01] + (data[i11] - data[i01]) * tx;
+  const g0 = data[i00 + 1] + (data[i10 + 1] - data[i00 + 1]) * tx;
+  const g1 = data[i01 + 1] + (data[i11 + 1] - data[i01 + 1]) * tx;
+  const b0 = data[i00 + 2] + (data[i10 + 2] - data[i00 + 2]) * tx;
+  const b1 = data[i01 + 2] + (data[i11 + 2] - data[i01 + 2]) * tx;
+
+  out.r = (r0 + (r1 - r0) * ty) * invScale * 2.15;
+  out.g = (g0 + (g1 - g0) * ty) * invScale * 2.15;
+  out.b = (b0 + (b1 - b0) * ty) * invScale * 2.15;
+
+  return out.r * 0.2126 + out.g * 0.7152 + out.b * 0.0722;
+}

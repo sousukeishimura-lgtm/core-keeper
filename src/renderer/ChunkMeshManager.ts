@@ -21,8 +21,10 @@ const SECTOR_TILES = SECTOR_SIZE * SECTOR_SIZE;
 
 interface FlameEntry {
   mesh: THREE.Object3D;
+  halo?: THREE.Mesh;
   x: number;
   z: number;
+  baseHaloScale?: number;
 }
 
 interface SectorVisual {
@@ -61,6 +63,7 @@ const _scale = new THREE.Vector3(1, 1, 1);
 export class ChunkMeshManager {
   public readonly root = new THREE.Group();
   private visuals = new Map<string, ChunkVisual>();
+  private sectorsWithFlames = new Set<SectorVisual>();
 
   private groundGeoBase: THREE.PlaneGeometry;
   private wallGeoBase: THREE.BoxGeometry;
@@ -121,12 +124,62 @@ export class ChunkMeshManager {
   private sapDotGeo: THREE.SphereGeometry;
   private sapAmberMat: THREE.MeshStandardMaterial;
 
+  // Shared additive ground light halo & glow sprite assets
+  private haloGeo: THREE.PlaneGeometry;
+  private torchHaloMat: THREE.MeshBasicMaterial | null = null;
+  private emberHaloMat: THREE.MeshBasicMaterial | null = null;
+  private mushroomHaloMat: THREE.MeshBasicMaterial | null = null;
+  private runeHaloMat: THREE.MeshBasicMaterial | null = null;
+  private torchGlowSpriteMat: THREE.SpriteMaterial | null = null;
+  private emberGlowSpriteMat: THREE.SpriteMaterial | null = null;
+  private runeGlowSpriteMat: THREE.SpriteMaterial | null = null;
+
   private atlas: ProceduralAtlasBundle;
   private lighting: LightingSystem;
 
-  constructor(atlas: ProceduralAtlasBundle, lighting: LightingSystem) {
+  constructor(
+    atlas: ProceduralAtlasBundle,
+    lighting: LightingSystem,
+    lightHaloTexture?: THREE.Texture,
+    glowSpriteTexture?: THREE.Texture,
+  ) {
     this.atlas = atlas;
     this.lighting = lighting;
+
+    this.haloGeo = new THREE.PlaneGeometry(1, 1);
+    this.haloGeo.rotateX(-Math.PI / 2);
+    if (lightHaloTexture) {
+      const makeHaloMat = (color: number, opacity: number) =>
+        new THREE.MeshBasicMaterial({
+          map: lightHaloTexture,
+          color,
+          transparent: true,
+          opacity,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        });
+      this.torchHaloMat = makeHaloMat(0xff9224, 0.72);
+      this.emberHaloMat = makeHaloMat(0xff6b1a, 0.62);
+      this.mushroomHaloMat = makeHaloMat(0x00d8ff, 0.58);
+      this.runeHaloMat = makeHaloMat(0x10e890, 0.54);
+    }
+    if (glowSpriteTexture) {
+      const makeSpriteMat = (color: number, opacity: number) =>
+        new THREE.SpriteMaterial({
+          map: glowSpriteTexture,
+          color,
+          transparent: true,
+          opacity,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+      this.torchGlowSpriteMat = makeSpriteMat(0xff9f2e, 0.85);
+      this.emberGlowSpriteMat = makeSpriteMat(0xff6b22, 0.78);
+      this.runeGlowSpriteMat = makeSpriteMat(0x22f3a0, 0.76);
+    }
 
     this.groundGeoBase = new THREE.PlaneGeometry(1, 1);
     this.groundGeoBase.rotateX(-Math.PI / 2);
@@ -149,7 +202,7 @@ export class ChunkMeshManager {
       roughness: 0.35,
       metalness: 0.72,
     });
-    this.torchFlameMat = new THREE.MeshBasicMaterial({ color: 0xfcd34d });
+    this.torchFlameMat = new THREE.MeshBasicMaterial({ color: 0xffb332 });
 
     this.mushStemGeo = new THREE.CylinderGeometry(0.06, 0.08, 0.24, 6);
     this.mushCapGeo = new THREE.ConeGeometry(0.24, 0.18, 7);
@@ -176,7 +229,7 @@ export class ChunkMeshManager {
     this.woodMidMat = new THREE.MeshStandardMaterial({ color: 0x9c6638, roughness: 0.78 });
     this.brassMat = new THREE.MeshStandardMaterial({ color: 0xc29346, roughness: 0.28, metalness: 0.8 });
     this.stoneFurnaceMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.82 });
-    this.emberMat = new THREE.MeshBasicMaterial({ color: 0xf97316 });
+    this.emberMat = new THREE.MeshBasicMaterial({ color: 0xff5a12 });
     this.anvilIronMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.32, metalness: 0.75 });
     this.runeEmeraldMat = new THREE.MeshStandardMaterial({
       color: 0x34d399,
@@ -293,31 +346,42 @@ export class ChunkMeshManager {
 
           // Sample wall-occluded dynamic lightmap in world XZ space
           vec2 lmUv = (vWorldPos.xz - uLightOrigin) / uLightSize;
-          vec3 light = vec3(0.06, 0.07, 0.09);
+          vec3 light = vec3(0.032, 0.038, 0.064);
           if (lmUv.x >= 0.0 && lmUv.x <= 1.0 && lmUv.y >= 0.0 && lmUv.y <= 1.0) {
-            // Unpack dynamic light with rich torchlight exposure curve
+            // Core Keeper-inspired contrast: deep cool slate shadows vs warm torch pools
             vec3 rawLight = texture2D(uLightMap, lmUv).rgb;
-            light = rawLight * 2.15;
+            vec3 curved = pow(max(rawLight, vec3(0.0)), vec3(1.12));
+            light = max(vec3(0.028, 0.034, 0.056), curved * 2.48);
           }
 
-          // Subtle directional shading for crisp 2.5D wall relief
+          // Directional shading + vertical wall AO/top bevel for crisp 2.5D relief
           float faceShade = 1.0;
           ${
             isWall
               ? `
-          if (vNormal.y > 0.5) faceShade = 1.12;
-          else if (vNormal.z > 0.5) faceShade = 0.96;
-          else faceShade = 0.78;
+          if (vNormal.y > 0.5) {
+            faceShade = 1.16;
+            float edge = min(min(vLocalUv.x, 1.0 - vLocalUv.x), min(vLocalUv.y, 1.0 - vLocalUv.y));
+            faceShade += smoothstep(0.14, 0.0, edge) * 0.1;
+          } else if (vNormal.z > 0.5) {
+            float aoBottom = mix(0.68, 1.05, smoothstep(0.0, 0.48, vLocalUv.y));
+            float topRim = smoothstep(0.84, 1.0, vLocalUv.y) * 0.14;
+            faceShade = 0.94 * aoBottom + topRim;
+          } else {
+            float aoBottom = mix(0.66, 1.02, smoothstep(0.0, 0.48, vLocalUv.y));
+            faceShade = 0.72 * aoBottom;
+          }
           `
               : ''
           }
 
           vec3 litColor = tex.rgb * light * faceShade;
-          float pulse = 0.74 + 0.26 * sin(uTime * 3.4 + vWorldPos.x * 1.7 + vWorldPos.z * 2.1);
-          litColor += tex.rgb * (oreGlow * 0.68 * pulse + ${isWall ? '0.0' : 'vEmissive * 0.75 * pulse'});
+          float pulse = 0.7 + 0.3 * sin(uTime * 3.8 + vWorldPos.x * 1.9 + vWorldPos.z * 2.3);
+          float sparkle = pow(max(0.0, sin(uTime * 2.9 + vWorldPos.x * 4.3 - vWorldPos.z * 3.7)), 6.0);
+          litColor += tex.rgb * (oreGlow * (0.95 * pulse + 0.55 * sparkle) + ${isWall ? '0.0' : 'vEmissive * 0.85 * pulse'});
 
-          // Gentle filmic shoulder so bright overlapping torches stay warm & golden
-          litColor = litColor / (1.0 + litColor * 0.22);
+          // Filmic shoulder keeping overlapping torchlight warm & golden without blowing out
+          litColor = litColor / (1.0 + litColor * 0.24);
 
           gl_FragColor = vec4(litColor, 1.0);
         }
@@ -367,12 +431,13 @@ export class ChunkMeshManager {
           vec4 tex = texture2D(uAtlas, atlasUv);
           if (tex.a < 0.15) discard;
           vec2 lmUv = (vWorldPos.xz - uLightOrigin) / uLightSize;
-          vec3 light = vec3(0.08, 0.09, 0.11);
+          vec3 light = vec3(0.04, 0.045, 0.07);
           if (lmUv.x >= 0.0 && lmUv.x <= 1.0 && lmUv.y >= 0.0 && lmUv.y <= 1.0) {
-            light = texture2D(uLightMap, lmUv).rgb * 2.15;
+            vec3 rawLight = texture2D(uLightMap, lmUv).rgb;
+            light = max(vec3(0.032, 0.038, 0.06), pow(max(rawLight, vec3(0.0)), vec3(1.12)) * 2.48);
           }
           vec3 col = tex.rgb * light;
-          col = col / (1.0 + col * 0.22);
+          col = col / (1.0 + col * 0.24);
           gl_FragColor = vec4(col, tex.a);
         }
       `,
@@ -395,6 +460,22 @@ export class ChunkMeshManager {
     flame.position.y = 0.72;
     flame.name = 'torch_flame';
     g.add(flame);
+
+    if (this.torchHaloMat) {
+      const halo = new THREE.Mesh(this.haloGeo, this.torchHaloMat);
+      halo.position.y = 0.045;
+      halo.scale.setScalar(6.2);
+      halo.name = 'ground_halo';
+      halo.renderOrder = 2;
+      g.add(halo);
+    }
+    if (this.torchGlowSpriteMat) {
+      const glow = new THREE.Sprite(this.torchGlowSpriteMat);
+      glow.position.y = 0.76;
+      glow.scale.setScalar(1.25);
+      glow.renderOrder = 6;
+      g.add(glow);
+    }
 
     return g;
   }
@@ -420,6 +501,15 @@ export class ChunkMeshManager {
     cap2.position.set(0.14, 0.2, -0.1);
     cap2.scale.setScalar(0.72);
     g.add(cap2);
+
+    if (this.mushroomHaloMat) {
+      const halo = new THREE.Mesh(this.haloGeo, this.mushroomHaloMat);
+      halo.position.y = 0.04;
+      halo.scale.setScalar(3.0);
+      halo.name = 'ground_halo';
+      halo.renderOrder = 2;
+      g.add(halo);
+    }
 
     return g;
   }
@@ -473,6 +563,22 @@ export class ChunkMeshManager {
     ember.name = 'torch_flame';
     g.add(ember);
 
+    if (this.emberHaloMat) {
+      const halo = new THREE.Mesh(this.haloGeo, this.emberHaloMat);
+      halo.position.set(0, 0.045, 0.45);
+      halo.scale.setScalar(3.2);
+      halo.name = 'ground_halo';
+      halo.renderOrder = 2;
+      g.add(halo);
+    }
+    if (this.emberGlowSpriteMat) {
+      const glow = new THREE.Sprite(this.emberGlowSpriteMat);
+      glow.position.set(0, 0.28, 0.48);
+      glow.scale.setScalar(0.95);
+      glow.renderOrder = 6;
+      g.add(glow);
+    }
+
     return g;
   }
 
@@ -492,6 +598,22 @@ export class ChunkMeshManager {
     rune.position.set(0.24, 0.62, 0);
     rune.name = 'torch_flame';
     g.add(rune);
+
+    if (this.runeHaloMat) {
+      const halo = new THREE.Mesh(this.haloGeo, this.runeHaloMat);
+      halo.position.y = 0.045;
+      halo.scale.setScalar(2.6);
+      halo.name = 'ground_halo';
+      halo.renderOrder = 2;
+      g.add(halo);
+    }
+    if (this.runeGlowSpriteMat) {
+      const glow = new THREE.Sprite(this.runeGlowSpriteMat);
+      glow.position.set(0.24, 0.64, 0);
+      glow.scale.setScalar(0.75);
+      glow.renderOrder = 6;
+      g.add(glow);
+    }
 
     return g;
   }
@@ -532,6 +654,22 @@ export class ChunkMeshManager {
     const broth = new THREE.Mesh(this.potBrothGeo, this.potBrothMat);
     broth.position.y = 0.54;
     g.add(broth);
+
+    if (this.emberHaloMat) {
+      const halo = new THREE.Mesh(this.haloGeo, this.emberHaloMat);
+      halo.position.y = 0.045;
+      halo.scale.setScalar(3.0);
+      halo.name = 'ground_halo';
+      halo.renderOrder = 2;
+      g.add(halo);
+    }
+    if (this.emberGlowSpriteMat) {
+      const glow = new THREE.Sprite(this.emberGlowSpriteMat);
+      glow.position.y = 0.22;
+      glow.scale.setScalar(0.9);
+      glow.renderOrder = 6;
+      g.add(glow);
+    }
 
     return g;
   }
@@ -751,7 +889,16 @@ export class ChunkMeshManager {
           sector.group.add(torch);
           sector.propMeshes.push(torch);
           const flame = torch.getObjectByName('torch_flame');
-          if (flame) sector.flameMeshes.push({ mesh: flame, x: torch.position.x, z: torch.position.z });
+          const halo = torch.getObjectByName('ground_halo') as THREE.Mesh | undefined;
+          if (flame) {
+            sector.flameMeshes.push({
+              mesh: flame,
+              halo,
+              baseHaloScale: halo?.scale.x,
+              x: torch.position.x,
+              z: torch.position.z,
+            });
+          }
         } else if (overlayId === OverlayId.GlowMushroom) {
           const mush = this.createCompositeMushroom(wx, wz);
           sector.group.add(mush);
@@ -765,11 +912,31 @@ export class ChunkMeshManager {
           sector.group.add(furn);
           sector.propMeshes.push(furn);
           const flame = furn.getObjectByName('torch_flame');
-          if (flame) sector.flameMeshes.push({ mesh: flame, x: furn.position.x, z: furn.position.z });
+          const halo = furn.getObjectByName('ground_halo') as THREE.Mesh | undefined;
+          if (flame) {
+            sector.flameMeshes.push({
+              mesh: flame,
+              halo,
+              baseHaloScale: halo?.scale.x,
+              x: furn.position.x,
+              z: furn.position.z,
+            });
+          }
         } else if (overlayId === OverlayId.ReinforceBench) {
           const rb = this.createCompositeReinforceBench(wx, wz);
           sector.group.add(rb);
           sector.propMeshes.push(rb);
+          const rune = rb.getObjectByName('torch_flame');
+          const halo = rb.getObjectByName('ground_halo') as THREE.Mesh | undefined;
+          if (rune) {
+            sector.flameMeshes.push({
+              mesh: rune,
+              halo,
+              baseHaloScale: halo?.scale.x,
+              x: rb.position.x,
+              z: rb.position.z,
+            });
+          }
         } else if (
           overlayId >= OverlayId.WorkbenchBasic &&
           overlayId <= OverlayId.WorkbenchSolar
@@ -783,7 +950,16 @@ export class ChunkMeshManager {
           sector.group.add(pot);
           sector.propMeshes.push(pot);
           const flame = pot.getObjectByName('torch_flame');
-          if (flame) sector.flameMeshes.push({ mesh: flame, x: pot.position.x, z: pot.position.z });
+          const halo = pot.getObjectByName('ground_halo') as THREE.Mesh | undefined;
+          if (flame) {
+            sector.flameMeshes.push({
+              mesh: flame,
+              halo,
+              baseHaloScale: halo?.scale.x,
+              x: pot.position.x,
+              z: pot.position.z,
+            });
+          }
         } else if (overlayId === OverlayId.FeedingTrough) {
           const trough = this.createCompositeFeedingTrough(wx, wz);
           sector.group.add(trough);
@@ -818,6 +994,12 @@ export class ChunkMeshManager {
     if (bi > 0) {
       sector.overlayMesh.instanceMatrix.needsUpdate = true;
       (sector.overlayMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    if (sector.flameMeshes.length > 0) {
+      this.sectorsWithFlames.add(sector);
+    } else {
+      this.sectorsWithFlames.delete(sector);
     }
   }
 
@@ -854,18 +1036,21 @@ export class ChunkMeshManager {
   }
 
   public animateProps(elapsedSec: number): void {
-    for (const visual of this.visuals.values()) {
-      for (let s = 0; s < visual.sectors.length; s++) {
-        const flames = visual.sectors[s].flameMeshes;
-        for (let i = 0; i < flames.length; i++) {
-          const entry = flames[i];
-          const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
-          entry.mesh.scale.set(
-            flicker,
-            0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
-            flicker,
-          );
-          entry.mesh.rotation.y = elapsedSec * 2.2;
+    if (this.sectorsWithFlames.size === 0) return;
+    for (const sector of this.sectorsWithFlames) {
+      const flames = sector.flameMeshes;
+      for (let i = 0; i < flames.length; i++) {
+        const entry = flames[i];
+        const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
+        entry.mesh.scale.set(
+          flicker,
+          0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
+          flicker,
+        );
+        entry.mesh.rotation.y = elapsedSec * 2.2;
+        if (entry.halo && entry.baseHaloScale) {
+          const haloPulse = 0.94 + Math.sin(elapsedSec * 9.5 + entry.x * 2.3 + entry.z * 1.7) * 0.08;
+          entry.halo.scale.setScalar(entry.baseHaloScale * haloPulse);
         }
       }
     }
@@ -876,6 +1061,7 @@ export class ChunkMeshManager {
     if (!existing) return;
     this.root.remove(existing.group);
     for (const s of existing.sectors) {
+      this.sectorsWithFlames.delete(s);
       s.groundMesh.geometry.dispose();
       s.groundMesh.dispose();
       s.wallMesh.geometry.dispose();
@@ -941,6 +1127,14 @@ export class ChunkMeshManager {
     this.sapCoreGeo.dispose();
     this.sapDotGeo.dispose();
     this.sapAmberMat.dispose();
+    this.haloGeo.dispose();
+    this.torchHaloMat?.dispose();
+    this.emberHaloMat?.dispose();
+    this.mushroomHaloMat?.dispose();
+    this.runeHaloMat?.dispose();
+    this.torchGlowSpriteMat?.dispose();
+    this.emberGlowSpriteMat?.dispose();
+    this.runeGlowSpriteMat?.dispose();
     for (const mat of this.tierTrimMats.values()) {
       mat.dispose();
     }

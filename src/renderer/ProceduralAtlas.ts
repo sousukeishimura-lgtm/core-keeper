@@ -1045,6 +1045,35 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillRect(ox + 6, oy + 7, 4, 2);
   }
 
+  // 192: Wood Log
+  {
+    const [ox, oy] = tileOrigin(192);
+    ctx.fillStyle = '#5c3a1e';
+    ctx.fillRect(ox + 2, oy + 5, 12, 7);
+    ctx.fillStyle = '#8b5a2b';
+    ctx.fillRect(ox + 3, oy + 6, 8, 5);
+    ctx.fillStyle = '#d6a46c';
+    ctx.fillRect(ox + 11, oy + 6, 2, 5);
+    ctx.fillStyle = '#a16207';
+    ctx.fillRect(ox + 12, oy + 7, 1, 3);
+  }
+  // 193..196: Late-game Ingots (Azure, Stardust, Solar, Void)
+  const lateIngots: [number, string, string][] = [
+    [193, '#38bdf8', '#0284c7'],
+    [194, '#c084fc', '#7e22ce'],
+    [195, '#fde047', '#ca8a04'],
+    [196, '#8b5cf6', '#4c1d95'],
+  ];
+  for (const [tileIdx, mainHex, darkHex] of lateIngots) {
+    const [ox, oy] = tileOrigin(tileIdx);
+    ctx.fillStyle = darkHex;
+    ctx.fillRect(ox + 2, oy + 6, 12, 6);
+    ctx.fillStyle = mainHex;
+    ctx.fillRect(ox + 3, oy + 5, 10, 5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(ox + 4, oy + 6, 5, 1);
+  }
+
   // Generate 1:1 HUD icon data URLs from the exact same atlas!
   const iconUrls = new Map<string, string>();
   const iconCanvas = document.createElement('canvas');

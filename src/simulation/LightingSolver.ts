@@ -124,6 +124,117 @@ export function isRayOccluded(
   return false;
 }
 
+function isRayOccludedGrid(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  originX: number,
+  originY: number,
+  size: number,
+  opaqueCache: Uint8Array,
+  isOpaqueFallback: (tx: number, ty: number) => boolean,
+): boolean {
+  let tx = Math.floor(x0);
+  let ty = Math.floor(y0);
+  const startTx = tx;
+  const startTy = ty;
+  const targetTx = Math.floor(x1);
+  const targetTy = Math.floor(y1);
+
+  const adx = Math.abs(targetTx - startTx);
+  const ady = Math.abs(targetTy - startTy);
+  if (adx + ady <= 1) {
+    return false;
+  }
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+
+  const tDeltaX = stepX !== 0 ? Math.abs(1 / dx) : Number.POSITIVE_INFINITY;
+  const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Number.POSITIVE_INFINITY;
+
+  let tMaxX =
+    stepX > 0
+      ? (tx + 1 - x0) / dx
+      : stepX < 0
+        ? (tx - x0) / dx
+        : Number.POSITIVE_INFINITY;
+  let tMaxY =
+    stepY > 0
+      ? (ty + 1 - y0) / dy
+      : stepY < 0
+        ? (ty - y0) / dy
+        : Number.POSITIVE_INFINITY;
+
+  const EPS = 1e-9;
+  const maxSteps = adx + ady + 2;
+
+  for (let i = 0; i < maxSteps && (tx !== targetTx || ty !== targetTy); i++) {
+    if (Math.abs(tMaxX - tMaxY) <= EPS) {
+      const flank1X = tx + stepX;
+      const flank1Y = ty;
+      const flank2X = tx;
+      const flank2Y = ty + stepY;
+      let flank1Blocked = false;
+      if (!(flank1X === startTx && flank1Y === startTy) && !(flank1X === targetTx && flank1Y === targetTy)) {
+        const g1x = flank1X - originX;
+        const g1y = flank1Y - originY;
+        flank1Blocked =
+          g1x >= 0 && g1y >= 0 && g1x < size && g1y < size
+            ? opaqueCache[g1y * size + g1x] === 1
+            : isOpaqueFallback(flank1X, flank1Y);
+      }
+      let flank2Blocked = false;
+      if (
+        flank1Blocked &&
+        !(flank2X === startTx && flank2Y === startTy) &&
+        !(flank2X === targetTx && flank2Y === targetTy)
+      ) {
+        const g2x = flank2X - originX;
+        const g2y = flank2Y - originY;
+        flank2Blocked =
+          g2x >= 0 && g2y >= 0 && g2x < size && g2y < size
+            ? opaqueCache[g2y * size + g2x] === 1
+            : isOpaqueFallback(flank2X, flank2Y);
+      }
+      if (flank1Blocked && flank2Blocked) {
+        return true;
+      }
+      tx += stepX;
+      ty += stepY;
+      tMaxX += tDeltaX;
+      tMaxY += tDeltaY;
+    } else if (tMaxX < tMaxY) {
+      tx += stepX;
+      tMaxX += tDeltaX;
+    } else {
+      ty += stepY;
+      tMaxY += tDeltaY;
+    }
+
+    if (tx === targetTx && ty === targetTy) {
+      return false;
+    }
+    if (tx === startTx && ty === startTy) {
+      continue;
+    }
+    const gx = tx - originX;
+    const gy = ty - originY;
+    const blocked =
+      gx >= 0 && gy >= 0 && gx < size && gy < size
+        ? opaqueCache[gy * size + gx] === 1
+        : isOpaqueFallback(tx, ty);
+    if (blocked) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Computes a wall-occluded dynamic lightmap over a (size x size) tile window
  * centered on (centerX, centerY). Written into an RGBA Uint8Array for GPU DataTexture upload.
@@ -156,13 +267,6 @@ export function solveDynamicLightMap(
       opaqueCache[rowOff + gx] = isOpaque(originX + gx, ty) ? 1 : 0;
     }
   }
-
-  const isLocalOpaque = (tx: number, ty: number): boolean => {
-    const gx = tx - originX;
-    const gy = ty - originY;
-    if (gx < 0 || gy < 0 || gx >= size || gy >= size) return isOpaque(tx, ty);
-    return opaqueCache[gy * size + gx] === 1;
-  };
 
   accumR.fill(ambient[0]);
   accumG.fill(ambient[1]);
@@ -197,8 +301,9 @@ export function solveDynamicLightMap(
         const falloff = norm * norm * light.intensity;
         if (falloff <= 0.008) continue;
 
-        const occluded = isRayOccluded(light.x, light.y, tx, ty, isLocalOpaque);
-        if (occluded) continue;
+        if (isRayOccludedGrid(light.x, light.y, tx, ty, originX, originY, size, opaqueCache, isOpaque)) {
+          continue;
+        }
 
         const idx = rowOff + gx;
         // Walls facing the light receive a crisp rim so cavern silhouettes read clearly

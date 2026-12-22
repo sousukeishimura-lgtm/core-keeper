@@ -38,7 +38,7 @@ const TIER_NAMES = [
   '太陽石 (Tier 8)',
 ];
 
-export const CraftingPanel: React.FC<CraftingPanelProps> = ({
+export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
   hud,
   iconUrls,
   onClose,
@@ -53,9 +53,11 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
   const originX = hud.craftStationCoords?.x ?? hud.playerX;
   const originY = hud.craftStationCoords?.y ?? hud.playerY;
 
+  const isOnline = hud.playMode === 'online';
+
   const nearbyChests = useMemo(
-    () => findNearbyEligibleChests(originX, originY, hud.chests),
-    [originX, originY, hud.chests],
+    () => (isOnline ? [] : findNearbyEligibleChests(originX, originY, hud.chests)),
+    [isOnline, originX, originY, hud.chests],
   );
 
   const availableMap = useMemo(
@@ -128,10 +130,18 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
               {stationHeader}
             </h2>
             <p className="text-xs text-[#b5ac9a]">
-              周囲{MINING_CONFIG.chestCraftRadius}タイル自動参照チェスト:{' '}
-              <span className="font-mono-num text-[#e2a94b] font-semibold">
-                {nearbyChests.length} / {MINING_CONFIG.chestCraftMaxCount}
-              </span>
+              {isOnline ? (
+                <span className="text-[#cbd5e1]">
+                  オンライン時は所持品・ポーチ内素材を使用して製作します
+                </span>
+              ) : (
+                <>
+                  周囲{MINING_CONFIG.chestCraftRadius}タイル自動参照チェスト:{' '}
+                  <span className="font-mono-num text-[#e2a94b] font-semibold">
+                    {nearbyChests.length} / {MINING_CONFIG.chestCraftMaxCount}
+                  </span>
+                </>
+              )}
               {hud.craftStationKind === 'workbench' && hud.craftStationTier >= 2 && (
                 <span className="ml-3 text-[#7dd3fc]">下位ティア全レシピ内包</span>
               )}
@@ -371,4 +381,5 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = ({
       </div>
     </div>
   );
-};
+});
+CraftingPanel.displayName = 'CraftingPanel';

@@ -1,3 +1,4 @@
+import { extractPlayerAppearance } from '../shared/appearance';
 import {
   canOccupyShared,
   isBlockingPlaceableItem,
@@ -977,7 +978,7 @@ export class WorldSimulation {
       runtime.send({
         type: 'error',
         code: 'SPAWN_PROTECTED',
-        message: 'リスポーン地点の周辺には通行を塞ぐブロックを設置できません',
+        message: 'リスポーン地点の周辺(1マス以内)は保護されています。少し離れてから設置してください',
       });
       return false;
     }
@@ -1720,6 +1721,12 @@ export class WorldSimulation {
             dashing: other.dashActiveSec > 0,
             blocking: other.blocking,
             dead: other.record.hp <= 0,
+            appearance: extractPlayerAppearance(
+              other.inventoryState.hotbar,
+              other.inventoryState.selectedHotbarIndex,
+              other.inventoryState.loadouts,
+              other.inventoryState.activeLoadoutIndex,
+            ),
           });
         }
 

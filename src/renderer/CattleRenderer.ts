@@ -39,18 +39,31 @@ export class CattleRenderer {
   private scene: THREE.Scene;
   private cattleVisuals = new Map<string, CattleVisual>();
   private bombVisuals = new Map<number, BombVisual>();
+  private activeCattleIds = new Set<string>();
+  private activeBombIds = new Set<number>();
 
   private bodyGeo = new THREE.BoxGeometry(0.56, 0.36, 0.72);
   private headGeo = new THREE.BoxGeometry(0.32, 0.28, 0.32);
   private wingGeo = new THREE.BoxGeometry(0.58, 0.06, 0.28);
   private eyeGeo = new THREE.BoxGeometry(0.06, 0.06, 0.05);
   private eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
+  private outlineMat = new THREE.MeshBasicMaterial({ color: 0x0b0e17, side: THREE.BackSide });
+  private shadowGeo = new THREE.PlaneGeometry(0.95, 1.05);
+  private shadowMat: THREE.MeshBasicMaterial;
   private bombGeo = new THREE.SphereGeometry(0.28, 12, 10);
   private ringGeo = new THREE.RingGeometry(0.88, 1.0, 24);
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, contactShadowTexture?: THREE.Texture) {
     this.scene = scene;
     this.ringGeo.rotateX(-Math.PI / 2);
+    this.shadowGeo.rotateX(-Math.PI / 2);
+    this.shadowMat = new THREE.MeshBasicMaterial({
+      map: contactShadowTexture,
+      color: contactShadowTexture ? 0xffffff : 0x000000,
+      transparent: true,
+      opacity: contactShadowTexture ? 0.65 : 0.35,
+      depthWrite: false,
+    });
   }
 
   private buildCattleVisual(c: CattleEntity): CattleVisual {
@@ -60,6 +73,10 @@ export class CattleRenderer {
     const accentColor = new THREE.Color(sp?.accentHex ?? '#8c5a3c').getHex();
 
     const root = new THREE.Group();
+    const shadow = new THREE.Mesh(this.shadowGeo, this.shadowMat);
+    shadow.position.y = 0.018;
+    root.add(shadow);
+
     const body = new THREE.Group();
     root.add(body);
 
@@ -78,10 +95,18 @@ export class CattleRenderer {
     const torso = new THREE.Mesh(this.bodyGeo, bodyMat);
     torso.position.y = 0.28;
     body.add(torso);
+    const torsoOutline = new THREE.Mesh(this.bodyGeo, this.outlineMat);
+    torsoOutline.position.y = 0.28;
+    torsoOutline.scale.set(1.07, 1.08, 1.06);
+    body.add(torsoOutline);
 
     const head = new THREE.Mesh(this.headGeo, accentMat);
     head.position.set(0, 0.36, 0.44);
     body.add(head);
+    const headOutline = new THREE.Mesh(this.headGeo, this.outlineMat);
+    headOutline.position.set(0, 0.36, 0.44);
+    headOutline.scale.set(1.09, 1.09, 1.09);
+    body.add(headOutline);
 
     const eyeL = new THREE.Mesh(this.eyeGeo, this.eyeMat);
     eyeL.position.set(-0.1, 0.4, 0.6);
@@ -116,7 +141,9 @@ export class CattleRenderer {
   }
 
   public syncCattle(cattle: CattleEntity[], elapsedSec: number): void {
-    const active = new Set<string>();
+    if (cattle.length === 0 && this.cattleVisuals.size === 0) return;
+    const active = this.activeCattleIds;
+    active.clear();
 
     for (const c of cattle) {
       active.add(c.id);
@@ -144,7 +171,9 @@ export class CattleRenderer {
   }
 
   public syncBombs(bombs: ActiveBomb[], elapsedSec: number): void {
-    const active = new Set<number>();
+    if (bombs.length === 0 && this.bombVisuals.size === 0) return;
+    const active = this.activeBombIds;
+    active.clear();
 
     for (const b of bombs) {
       active.add(b.uid);
@@ -216,6 +245,9 @@ export class CattleRenderer {
     this.wingGeo.dispose();
     this.eyeGeo.dispose();
     this.eyeMat.dispose();
+    this.outlineMat.dispose();
+    this.shadowGeo.dispose();
+    this.shadowMat.dispose();
     this.bombGeo.dispose();
     this.ringGeo.dispose();
   }

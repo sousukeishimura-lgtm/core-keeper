@@ -179,6 +179,8 @@ import {
   RemotePlayerSnapshot,
   ServerToClientMessage,
 } from '../../shared/protocol';
+import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/appearance';
+import { isBlockingPlaceableItem, isSpawnProtectedTile } from '../../shared/collision';
 
 const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = 5.4;
@@ -200,6 +202,10 @@ export interface EngineCallbacks {
 }
 
 const MAX_VISIBLE_LIGHTS = 28;
+const PLAYER_TORCH_COLOR: [number, number, number] = [1.0, 0.66, 0.24];
+const PLAYER_STAFF_COLOR: [number, number, number] = [0.42, 0.82, 1.0];
+const PLAYER_AMBIENT_COLOR: [number, number, number] = [0.74, 0.84, 1.0];
+const LAMP_LIGHT_COLOR: [number, number, number] = [1.0, 0.94, 0.68];
 
 /**
  * Core Abyssal Core engine (Phase 1 + Phase 2):
@@ -267,6 +273,7 @@ export class GameEngine {
   private player: PlayerState;
 
   private frameHandle = 0;
+  private pendingGlSync: WebGLSync | null = null;
   private destroyed = false;
   private lastFrameTime = 0;
   private logicAccum = 0;
@@ -282,6 +289,7 @@ export class GameEngine {
   private hoveredTile: { x: number; y: number } | null = null;
   private lastHudEmit = 0;
   private lastDebugEmit = 0;
+  private debugEnabled = false;
   private lastAutoSaveSec = 0;
   private lastSavedAt: number | null = null;
   private storageUsedKb = 0;
@@ -292,6 +300,7 @@ export class GameEngine {
   private toastUntilSec = 0;
 
   private lightsCache: LightSource[] = [];
+  private lightsPool: LightSource[] = [];
   private staticLightsCache: {
     tx: number;
     ty: number;
@@ -312,6 +321,18 @@ export class GameEngine {
     priority: number;
     distSq: number;
   }[] = [];
+  private lightCandidatesPool: {
+    x: number;
+    y: number;
+    radius: number;
+    intensity: number;
+    color: [number, number, number];
+    flicker: number;
+    priority: number;
+    distSq: number;
+  }[] = [];
+  private readonly isLightOpaqueBound = (tx: number, ty: number): boolean =>
+    doesTileBlockLight(this.getLoadedTileFast(tx, ty)) || this.automation.isDoorBlocking(tx, ty);
   private lastLightScanTileX = Number.NaN;
   private lastLightScanTileY = Number.NaN;
   private staticLightsDirty = true;
@@ -340,6 +361,8 @@ export class GameEngine {
   private automationTickContext: AutomationTickContext;
   private touchModeActive = false;
   private touchHoldLastPlace: { tx: number; ty: number; timeSec: number; itemId: string } | null =
+    null;
+  private desktopHoldLastPlace: { tx: number; ty: number; timeSec: number; itemId: string } | null =
     null;
 
   // Cached HUD snapshots to reduce GC when modal is closed
@@ -1249,7 +1272,7 @@ export class GameEngine {
       for (let dx = -3; dx <= 3; dx++) {
         const tx = px + dx;
         const ty = py + dy;
-        const ovId = getOverlayId(this.getTile(tx, ty));
+        const ovId = getOverlayId(this.getLoadedTileFast(tx, ty));
         const ov = getOverlayDef(ovId);
         if (!ov?.isStation || ov.stationKind === 'cooking') continue;
         if (ov.stationKind === 'workbench' && (ov.workbenchTier ?? 1) > bestTier) {
@@ -1851,6 +1874,13 @@ export class GameEngine {
             if (placedItemId) {
               this.consumeOnlineItem(placedItemId);
             }
+            if (
+              this.toastMessage &&
+              (this.toastMessage.includes('リスポーン地点') ||
+                this.toastMessage.includes('届きません'))
+            ) {
+              this.toastMessage = null;
+            }
             this.invalidateHeavyHudCache();
           }
           this.audio.playPlaceBlock(false, dx);
@@ -2058,6 +2088,7 @@ export class GameEngine {
             break;
           case 'player_block':
             this.audio.playShieldBlock();
+            this.renderer.spawnGuardBurst(msg.x, msg.y, '#7dd3fc');
             this.renderer.spawnFloatingText(msg.x, 1.2, msg.y, 'GUARD', 'guard');
             break;
           case 'boss_spawn':
@@ -2331,6 +2362,12 @@ export class GameEngine {
     }
     this.audio.playDash();
     this.renderer.spawnParticles(this.player.x, 0.35, this.player.y, '#bae6fd', 10, 3.0);
+    this.renderer.spawnDashGhost(
+      this.player.x,
+      this.player.y,
+      Math.atan2(this.player.facingX, this.player.facingY),
+      '#38bdf8',
+    );
     this.emitHud(true);
   }
 
@@ -2970,6 +3007,10 @@ export class GameEngine {
   }
 
   public getNearbyChestsForCrafting(): ChestEntity[] {
+    if (this.playMode === 'online') {
+      // Online crafting stays atomic against server-synced inventory & pouches until server craft endpoint exists
+      return [];
+    }
     const origin = this.getCraftingOrigin();
     return findNearbyEligibleChests(origin.x, origin.y, Array.from(this.chests.values()));
   }
@@ -2985,7 +3026,9 @@ export class GameEngine {
     const res = craftRecipe(recipe, this.player, nearbyChests, this.pouches);
     if (res.ok) {
       this.grantSkillXp('crafting', 3);
+      this.invalidateHeavyHudCache();
       this.markMetaDirty();
+      this.flushOnlineInventorySync();
       const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
       this.audio.playCraftChime();
       this.showToast(`${outName} ×${recipe.outputCount} を製作しました`);
@@ -3002,7 +3045,9 @@ export class GameEngine {
     const res = reinforceEquipmentSlot(slot, this.player, nearbyChests, this.pouches);
     if (res.ok) {
       this.grantSkillXp('crafting', 5);
+      this.invalidateHeavyHudCache();
       this.markMetaDirty();
+      this.flushOnlineInventorySync();
       const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
       this.audio.playCraftChime();
       this.showToast(`${name} を補強 (+15%性能 / 耐久200%)`);
@@ -3994,20 +4039,38 @@ export class GameEngine {
     this.markMetaDirty();
   }
 
+  public setDebugEnabled(enabled: boolean): void {
+    this.debugEnabled = enabled;
+    if (enabled) {
+      this.emitDebug();
+      this.lastDebugEmit = performance.now();
+    }
+  }
+
   private scheduleNextFrame(): void {
     if (this.destroyed) return;
     if (this.renderer.isSoftwareGl) {
       const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this.pendingGlSync = sync;
       gl.flush();
       const poll = () => {
-        if (this.destroyed) return;
+        if (this.destroyed) {
+          if (this.pendingGlSync) {
+            gl.deleteSync(this.pendingGlSync);
+            this.pendingGlSync = null;
+          }
+          return;
+        }
         const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
         if (status === gl.UNSIGNALED) {
           this.frameHandle = window.setTimeout(poll, 5);
         } else {
-          if (sync) gl.deleteSync(sync);
-          this.frameHandle = window.setTimeout(() => this.tick(), 65);
+          if (sync) {
+            gl.deleteSync(sync);
+            if (this.pendingGlSync === sync) this.pendingGlSync = null;
+          }
+          this.frameHandle = window.setTimeout(() => this.tick(), 80);
         }
       };
       this.frameHandle = window.setTimeout(poll, 5);
@@ -4141,19 +4204,28 @@ export class GameEngine {
       this.elapsedRealSec,
     );
     this.renderer.updateCoreRelics(
-      Array.from(this.socketedCoreIds),
+      this.socketedCoreIds,
       this.greatBarrierUnlocked,
       this.elapsedRealSec,
     );
     if (this.playMode === 'online') {
       this.renderer.updateRemotePlayers(this.remotePlayers, this.elapsedRealSec, dt);
     }
+    this.renderer.setAmbientBiome(biome.id);
+    this.renderer.updatePlayerAppearance(
+      extractPlayerAppearance(
+        this.player.hotbar,
+        this.player.selectedHotbarIndex,
+        this.player.loadouts,
+        this.player.activeLoadoutIndex,
+      ),
+    );
     this.renderer.updateVisuals(
       this.phase,
       this.player,
       biome.ambientLight,
       this.lightsCache,
-      (tx, ty) => doesTileBlockLight(this.getTile(tx, ty)) || this.automation.isDoorBlocking(tx, ty),
+      this.isLightOpaqueBound,
       dt,
       this.elapsedRealSec,
     );
@@ -4179,7 +4251,7 @@ export class GameEngine {
       this.emitHud(false);
       this.lastHudEmit = now;
     }
-    if (now - this.lastDebugEmit > 250) {
+    if (this.debugEnabled && now - this.lastDebugEmit > 250) {
       this.emitDebug();
       this.lastDebugEmit = now;
     }
@@ -4431,7 +4503,7 @@ export class GameEngine {
     }
 
     // Armor-ignoring lava hazard check
-    const standingGround = getGroundId(this.getTile(Math.floor(this.player.x), Math.floor(this.player.y)));
+    const standingGround = getGroundId(this.getLoadedTileFast(Math.floor(this.player.x), Math.floor(this.player.y)));
     if (standingGround === GroundId.Lava) {
       this.envDamageAccum += dt;
       if (this.envDamageAccum >= 0.8) {
@@ -4445,7 +4517,7 @@ export class GameEngine {
     // 2. Wall 5.0-second self-regeneration
     const healed = tickWallRegeneration(this.wallDamage, this.simTimeSec);
     for (const pos of healed) {
-      const cell = this.getTile(pos.tx, pos.ty);
+      const cell = this.getLoadedTileFast(pos.tx, pos.ty);
       if (getWallId(cell) !== WallId.None) {
         this.setTile(pos.tx, pos.ty, setCellDamageStage(cell, 0));
       }
@@ -5090,6 +5162,9 @@ export class GameEngine {
     if (!this.input.touchSecondaryDown && !this.input.worldTouchHolding) {
       this.touchHoldLastPlace = null;
     }
+    if (!this.input.leftDown && !this.input.rightDown) {
+      this.desktopHoldLastPlace = null;
+    }
 
     // 3. Primary action: Left-click / hold, Touch Primary button, or Direct canvas hold (when not placing)
     const wantsPrimary =
@@ -5099,7 +5174,57 @@ export class GameEngine {
       edges.touchPrimary ||
       (this.input.worldTouchHolding && !worldTouchConsumedByPlacement);
 
-    if (wantsPrimary && this.actionCooldownSec <= 0) {
+    const canDesktopLeftPlace =
+      !this.touchModeActive &&
+      Boolean(heldPlaceKind && heldPlaceKind !== 'bomb' && heldItem) &&
+      inReach &&
+      !hasWall &&
+      isTileValidForHeldPlace(tx, ty) &&
+      (edges.left || (this.input.leftDown && this.desktopHoldLastPlace !== null));
+
+    const isDesktopLeftPlaceHold =
+      !this.touchModeActive &&
+      this.input.leftDown &&
+      this.desktopHoldLastPlace !== null &&
+      !this.input.rightDown;
+    let primaryHandledByPlacement = isDesktopLeftPlaceHold;
+    if (canDesktopLeftPlace && heldPlaceKind && heldItem) {
+      const nearEnemy = (this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies).some(
+        (e) =>
+          e.state !== 'dying' &&
+          (Math.hypot(e.x - wx, e.y - wz) <= e.radius + 1.2 ||
+            Math.hypot(e.x - this.player.x, e.y - this.player.y) <= e.radius + 1.6),
+      );
+      if (!nearEnemy) {
+        primaryHandledByPlacement = true;
+        if (
+          edges.left ||
+          shouldAutoPlaceDuringHold({
+            placeKind: heldPlaceKind,
+            targetTx: tx,
+            targetTy: ty,
+            itemId: heldItem.id,
+            nowSec: this.simTimeSec,
+            lastPlaced: this.desktopHoldLastPlace,
+          })
+        ) {
+          const placed = this.performInteractOrPlaceAt(tx, ty, {
+            silentFail: !edges.left,
+            placeOnly: true,
+          });
+          if (placed) {
+            this.desktopHoldLastPlace = {
+              tx,
+              ty,
+              timeSec: this.simTimeSec,
+              itemId: heldItem.id,
+            };
+          }
+        }
+      }
+    }
+
+    if (wantsPrimary && !primaryHandledByPlacement && this.actionCooldownSec <= 0) {
       if (this.playMode === 'online') {
         if (!this.onlineSelfDead) {
           const isHoldingWeapon = heldItem?.category === 'weapon';
@@ -5134,7 +5259,7 @@ export class GameEngine {
       }
     }
 
-    // 4. Secondary action: Mobile Secondary Tap/Hold-to-Place, or Desktop Right-click / E key
+    // 4. Secondary action: Mobile Secondary Tap/Hold-to-Place, Desktop Right-click/drag, or E key
     if (edges.touchSecondary) {
       if (heldPlaceKind && heldItem) {
         const target = resolveMobilePlace('tap');
@@ -5184,8 +5309,68 @@ export class GameEngine {
           };
         }
       }
+    } else if (edges.keyE) {
+      const ovAtCursor = getOverlayId(cell);
+      const ovAtCursorDef = getOverlayDef(ovAtCursor);
+      const cursorIsInteractable =
+        inReach &&
+        (ovAtCursor === OverlayId.CorePedestal ||
+          ovAtCursor === OverlayId.WoodenChest ||
+          ovAtCursor === OverlayId.CookingPot ||
+          ovAtCursor === OverlayId.Lever ||
+          ovAtCursor === OverlayId.KineticDynamo ||
+          ovAtCursor === OverlayId.RobotArm ||
+          ovAtCursor === OverlayId.FeedingTrough ||
+          ovAtCursor === OverlayId.FishTrap ||
+          Boolean(ovAtCursorDef?.isStation && ovAtCursorDef.stationKind));
+      if (cursorIsInteractable || (inReach && heldPlaceKind && isTileValidForHeldPlace(tx, ty))) {
+        const placed = this.performInteractOrPlaceAt(tx, ty);
+        if (placed && heldItem) {
+          this.desktopHoldLastPlace = { tx, ty, timeSec: this.simTimeSec, itemId: heldItem.id };
+        }
+      } else if (heldPlaceKind && heldItem) {
+        const target = resolveMobilePlace('tap');
+        const placed = this.performInteractOrPlaceAt(target.tx, target.ty);
+        if (placed) {
+          this.desktopHoldLastPlace = {
+            tx: target.tx,
+            ty: target.ty,
+            timeSec: this.simTimeSec,
+            itemId: heldItem.id,
+          };
+        }
+      } else {
+        const nearby = this.findNearestInteractableTile();
+        if (nearby) {
+          this.performInteractOrPlaceAt(nearby.tx, nearby.ty);
+        } else if (inReach) {
+          this.performInteractOrPlaceAt(tx, ty);
+        }
+      }
     } else if (edges.right && inReach) {
-      this.performInteractOrPlaceAt(tx, ty);
+      const placed = this.performInteractOrPlaceAt(tx, ty);
+      if (placed && heldItem) {
+        this.desktopHoldLastPlace = { tx, ty, timeSec: this.simTimeSec, itemId: heldItem.id };
+      }
+    } else if (this.input.rightDown && !this.touchModeActive && heldPlaceKind && heldItem && inReach && isTileValidForHeldPlace(tx, ty)) {
+      if (
+        shouldAutoPlaceDuringHold({
+          placeKind: heldPlaceKind,
+          targetTx: tx,
+          targetTy: ty,
+          itemId: heldItem.id,
+          nowSec: this.simTimeSec,
+          lastPlaced: this.desktopHoldLastPlace,
+        })
+      ) {
+        const placed = this.performInteractOrPlaceAt(tx, ty, {
+          silentFail: true,
+          placeOnly: true,
+        });
+        if (placed) {
+          this.desktopHoldLastPlace = { tx, ty, timeSec: this.simTimeSec, itemId: heldItem.id };
+        }
+      }
     } else if (edges.right) {
       const selSlot = this.player.hotbar[this.player.selectedHotbarIndex];
       const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
@@ -5198,6 +5383,8 @@ export class GameEngine {
           (selDef.hungerRestore && this.player.hunger < this.player.maxHunger))
       ) {
         this.consumeItemSlot({ container: 'hotbar', index: this.player.selectedHotbarIndex }, selDef);
+      } else if (heldPlaceKind) {
+        this.showToast('届きません（もう少し近づいてください）');
       }
     }
   }
@@ -5644,6 +5831,12 @@ export class GameEngine {
       }
       const check = tryPlaceItemAt(cell, item.id, isPlayerOnTile);
       if (check.placed) {
+        if (isBlockingPlaceableItem(item.id, cell) && isSpawnProtectedTile(tx, ty)) {
+          if (!options.silentFail) {
+            this.showToast('リスポーン地点の周辺(1マス以内)は保護されています。少し離れてから設置してください');
+          }
+          return false;
+        }
         if (this.onlineInvSyncTimer !== null) {
           this.flushOnlineInventorySync();
         }
@@ -5740,19 +5933,76 @@ export class GameEngine {
     return chunk.cells[localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty))];
   }
 
+  private acquireLightSource(
+    index: number,
+    x: number,
+    y: number,
+    radius: number,
+    intensity: number,
+    color: [number, number, number],
+    flicker: number,
+  ): LightSource {
+    let slot = this.lightsPool[index];
+    if (!slot) {
+      slot = { x, y, radius, intensity, color, flicker };
+      this.lightsPool[index] = slot;
+    } else {
+      slot.x = x;
+      slot.y = y;
+      slot.radius = radius;
+      slot.intensity = intensity;
+      slot.color = color;
+      slot.flicker = flicker;
+    }
+    return slot;
+  }
+
+  private pushLightCandidate(
+    x: number,
+    y: number,
+    radius: number,
+    intensity: number,
+    color: [number, number, number],
+    flicker: number,
+    priority: number,
+    distSq: number,
+  ): void {
+    const idx = this.lightCandidatesBuffer.length;
+    let slot = this.lightCandidatesPool[idx];
+    if (!slot) {
+      slot = { x, y, radius, intensity, color, flicker, priority, distSq };
+      this.lightCandidatesPool[idx] = slot;
+    } else {
+      slot.x = x;
+      slot.y = y;
+      slot.radius = radius;
+      slot.intensity = intensity;
+      slot.color = color;
+      slot.flicker = flicker;
+      slot.priority = priority;
+      slot.distSq = distSq;
+    }
+    this.lightCandidatesBuffer.push(slot);
+  }
+
   private collectVisibleLights(focusX: number, focusY: number): void {
     this.lightsCache.length = 0;
 
-    const holdingTorch =
-      this.player.hotbar[this.player.selectedHotbarIndex]?.itemId === 'torch';
-    this.lightsCache.push({
-      x: this.player.x,
-      y: this.player.y,
-      radius: holdingTorch ? 11.2 : 8.4,
-      intensity: holdingTorch ? 1.28 : 1.05,
-      color: holdingTorch ? [1.0, 0.78, 0.44] : [0.98, 0.86, 0.66],
-      flicker: 0,
-    });
+    const heldItemId = this.player.hotbar[this.player.selectedHotbarIndex]?.itemId;
+    const heldKind = resolveHeldVisualKind(heldItemId);
+    if (heldKind === 'torch') {
+      this.lightsCache.push(
+        this.acquireLightSource(0, this.player.x, this.player.y, 16.0, 1.72, PLAYER_TORCH_COLOR, 0.09),
+      );
+    } else if (heldKind === 'staff') {
+      this.lightsCache.push(
+        this.acquireLightSource(0, this.player.x, this.player.y, 8.2, 1.18, PLAYER_STAFF_COLOR, 0.04),
+      );
+    } else {
+      this.lightsCache.push(
+        this.acquireLightSource(0, this.player.x, this.player.y, 6.0, 0.78, PLAYER_AMBIENT_COLOR, 0),
+      );
+    }
 
     // Only rescan the 41x41 tile neighborhood when the focus tile or world cells change
     const ftx = Math.floor(focusX);
@@ -5763,7 +6013,7 @@ export class GameEngine {
       fty !== this.lastLightScanTileY
     ) {
       this.staticLightsCache.length = 0;
-      const scanR = 20;
+      const scanR = 24;
       const minX = ftx - scanR;
       const maxX = ftx + scanR;
       const minY = fty - scanR;
@@ -5815,7 +6065,14 @@ export class GameEngine {
                     ty,
                     ovId,
                     radius: ovDef.lightEmission,
-                    intensity: ovId === OverlayId.CorePedestal ? 1.45 : ovDef.isOre ? 0.42 : 1.15,
+                    intensity:
+                      ovId === OverlayId.CorePedestal
+                        ? 1.5
+                        : ovId === OverlayId.Torch
+                          ? 1.48
+                          : ovDef.isOre
+                            ? 0.45
+                            : 1.15,
                     color: ovDef.lightColor,
                     priority: isPriorityLight ? 0 : ovDef.isOre ? 2 : 1,
                     flickers: isPriorityLight,
@@ -5863,37 +6120,37 @@ export class GameEngine {
             : 1.0;
       const ddx = lx - focusX;
       const ddy = ly - focusY;
-      this.lightCandidatesBuffer.push({
-        x: lx,
-        y: ly,
-        radius: s.radius * flickerScale,
-        intensity: s.intensity,
-        color: s.color,
-        flicker: s.flickers ? 1 : 0,
-        priority: s.priority,
-        distSq: ddx * ddx + ddy * ddy,
-      });
+      this.pushLightCandidate(
+        lx,
+        ly,
+        s.radius * flickerScale,
+        s.intensity,
+        s.color,
+        s.flickers ? 1 : 0,
+        s.priority,
+        ddx * ddx + ddy * ddy,
+      );
     }
 
     // Phase 4 dynamic electric lamp lights (priority 0, steady)
     for (const dev of this.automation.devices.values()) {
       if (dev.kind !== 'electric_lamp' || dev.power <= 0) continue;
-      if (Math.abs(dev.tx - focusX) > 22 || Math.abs(dev.ty - focusY) > 22) continue;
+      if (Math.abs(dev.tx - focusX) > 24 || Math.abs(dev.ty - focusY) > 24) continue;
       const factor = getLampLightFactor(dev.power);
       const lx = dev.tx + 0.5;
       const ly = dev.ty + 0.5;
       const ddx = lx - focusX;
       const ddy = ly - focusY;
-      this.lightCandidatesBuffer.push({
-        x: lx,
-        y: ly,
-        radius: 10.5 * (0.45 + 0.55 * factor),
-        intensity: 1.38 * factor,
-        color: [1.0, 0.94, 0.68],
-        flicker: 0,
-        priority: 0,
-        distSq: ddx * ddx + ddy * ddy,
-      });
+      this.pushLightCandidate(
+        lx,
+        ly,
+        14.5 * (0.45 + 0.55 * factor),
+        1.42 * factor,
+        LAMP_LIGHT_COLOR,
+        0,
+        0,
+        ddx * ddx + ddy * ddy,
+      );
     }
 
     const maxExtra = MAX_VISIBLE_LIGHTS - this.lightsCache.length;
@@ -5903,14 +6160,17 @@ export class GameEngine {
     const take = Math.min(maxExtra, this.lightCandidatesBuffer.length);
     for (let i = 0; i < take; i++) {
       const c = this.lightCandidatesBuffer[i];
-      this.lightsCache.push({
-        x: c.x,
-        y: c.y,
-        radius: c.radius,
-        intensity: c.intensity,
-        color: c.color,
-        flicker: c.flicker,
-      });
+      this.lightsCache.push(
+        this.acquireLightSource(
+          i + 1,
+          c.x,
+          c.y,
+          c.radius,
+          c.intensity,
+          c.color,
+          c.flicker,
+        ),
+      );
     }
   }
 
@@ -5938,7 +6198,7 @@ export class GameEngine {
     let hoveredName: string | null = null;
     let hoveredHp: { current: number; max: number } | null = null;
     if (this.hoveredTile && this.phase === 'playing' && this.activeModal === 'none') {
-      const cell = this.getTile(this.hoveredTile.x, this.hoveredTile.y);
+      const cell = this.getLoadedTileFast(this.hoveredTile.x, this.hoveredTile.y);
       const wallId = getWallId(cell);
       const ovId = getOverlayId(cell);
       if (wallId !== WallId.None) {
@@ -6142,6 +6402,15 @@ export class GameEngine {
     window.removeEventListener('pagehide', this.handlePageHide);
     cancelAnimationFrame(this.frameHandle);
     clearTimeout(this.frameHandle);
+    if (this.pendingGlSync) {
+      try {
+        const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
+        gl.deleteSync(this.pendingGlSync);
+      } catch {
+        // Ignore GL context already lost during disposal
+      }
+      this.pendingGlSync = null;
+    }
     this.input.dispose();
     this.audio.dispose();
     this.renderer.dispose();

@@ -146,9 +146,15 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [debugMetrics, setDebugMetrics] = useState<DebugMetrics>(INITIAL_DEBUG);
   const [showDebug, setShowDebug] = useState(false);
+  const showDebugRef = useRef(false);
   const [iconUrls, setIconUrls] = useState<Map<string, string>>(() => new Map());
   const [touchMode, setTouchMode] = useState<TouchControlMode>(() => detectInitialTouchMode());
   const [isAutoTouch, setIsAutoTouch] = useState<boolean>(() => detectTouchViewport());
+
+  useEffect(() => {
+    showDebugRef.current = showDebug;
+    engineRef.current?.setDebugEnabled(showDebug);
+  }, [showDebug]);
 
   useEffect(() => {
     const updateTouchEnv = () => setIsAutoTouch(detectTouchViewport());
@@ -187,13 +193,18 @@ export default function App() {
       container,
       {
         onHudUpdate: (nextHud) => setHud(nextHud),
-        onDebugUpdate: (metrics) => setDebugMetrics(metrics),
+        onDebugUpdate: (metrics) => {
+          if (showDebugRef.current) {
+            setDebugMetrics(metrics);
+          }
+        },
         onToggleDebug: () => setShowDebug((v) => !v),
         onIconsReady: (icons) => setIconUrls(new Map(icons)),
       },
       autoStart,
     );
     engineRef.current = engine;
+    engine.setDebugEnabled(showDebugRef.current);
 
     return () => {
       engine.dispose();

@@ -10,6 +10,7 @@ import type {
   InventorySlot,
 } from '../src/types/item';
 import type { Direction } from '../src/types/world';
+import type { PlayerAppearance } from './appearance';
 import { ONLINE_PLAYER_MAX_HP } from './constants';
 
 export type OnlineConnectionStatus =
@@ -30,6 +31,7 @@ export interface RemotePlayerSnapshot {
   dashing: boolean;
   blocking?: boolean;
   dead?: boolean;
+  appearance?: PlayerAppearance;
 }
 
 /** Lightweight marker for minimap, world map & offscreen edge indicators (includes players outside AOI) */

@@ -27,7 +27,7 @@ interface HudOverlayProps {
   onMinimapCanvasRef: (el: HTMLCanvasElement | null) => void;
 }
 
-export const HudOverlay: React.FC<HudOverlayProps> = ({
+export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
   hud,
   iconUrls,
   isTouchActive,
@@ -1187,4 +1187,4 @@ export const HudOverlay: React.FC<HudOverlayProps> = ({
       </div>
     </div>
   );
-};
+});

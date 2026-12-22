@@ -166,6 +166,10 @@ export class AutomationRenderer {
   private conveyorRailPool: DynamicInstancedPool;
   private conveyorCleatPool: DynamicInstancedPool;
   private allPools: DynamicInstancedPool[] = [];
+  private wirePools: DynamicInstancedPool[] = [];
+  private conveyorPools: DynamicInstancedPool[] = [];
+  private lastWireFingerprint = '';
+  private hasActivePools = false;
 
   private activeDevKeys = new Set<string>();
   private activeBoulderKeys = new Set<string>();
@@ -234,15 +238,36 @@ export class AutomationRenderer {
     pool.count++;
   }
 
-  private flushPools(): void {
-    for (let i = 0; i < this.allPools.length; i++) {
-      const p = this.allPools[i];
+  private flushPoolList(pools: DynamicInstancedPool[]): void {
+    for (let i = 0; i < pools.length; i++) {
+      const p = pools[i];
       p.mesh.count = p.count;
       p.mesh.visible = p.count > 0;
       if (p.count > 0) {
         p.mesh.instanceMatrix.needsUpdate = true;
       }
     }
+  }
+
+  private computeWireFingerprint(devices: Map<string, AutomationDevice>): string {
+    let h = 2166136261 | 0;
+    let wireCount = 0;
+    const mix = (v: number) => {
+      h = Math.imul(h ^ (v | 0), 16777619);
+    };
+    mix(devices.size);
+    for (const dev of devices.values()) {
+      mix(dev.tx);
+      mix(dev.ty);
+      if (dev.kind === 'wire') {
+        wireCount++;
+        const tierCode = dev.power <= 0 ? 0 : getLampLightFactor(dev.power) >= 0.65 ? 2 : 1;
+        mix(tierCode + 11);
+      } else {
+        mix(1);
+      }
+    }
+    return `${wireCount}:${devices.size}:${h >>> 0}`;
   }
 
   private getPooledDeviceMat(kind: AutomationDeviceKind, tier: PowerTier): THREE.MeshStandardMaterial {
@@ -539,9 +564,46 @@ export class AutomationRenderer {
     elapsedSec: number,
     dt: number,
   ): void {
-    // Reset instanced pool counters
-    for (let i = 0; i < this.allPools.length; i++) {
-      this.allPools[i].count = 0;
+    // Zero-cost fast path when no automation or ore boulders exist
+    if (
+      devices.size === 0 &&
+      boulders.size === 0 &&
+      this.deviceVisuals.size === 0 &&
+      this.boulderVisuals.size === 0 &&
+      !this.hasActivePools
+    ) {
+      return;
+    }
+
+    if (this.wirePools.length === 0) {
+      this.wirePools = [
+        this.wireHubBasePool,
+        this.wireHubCorePools.off,
+        this.wireHubCorePools.weak,
+        this.wireHubCorePools.on,
+        this.wireSleeveXPool,
+        this.wireSleeveZPool,
+        this.wireArmXPools.off,
+        this.wireArmXPools.weak,
+        this.wireArmXPools.on,
+        this.wireArmZPools.off,
+        this.wireArmZPools.weak,
+        this.wireArmZPools.on,
+      ];
+      this.conveyorPools = [this.conveyorBedPool, this.conveyorRailPool, this.conveyorCleatPool];
+    }
+
+    const wireFingerprint = this.computeWireFingerprint(devices);
+    const rebuildWires = wireFingerprint !== this.lastWireFingerprint;
+    if (rebuildWires) {
+      this.lastWireFingerprint = wireFingerprint;
+      for (let i = 0; i < this.wirePools.length; i++) {
+        this.wirePools[i].count = 0;
+      }
+    }
+
+    for (let i = 0; i < this.conveyorPools.length; i++) {
+      this.conveyorPools[i].count = 0;
     }
 
     // Pulse shared generator material once per frame
@@ -553,7 +615,7 @@ export class AutomationRenderer {
     const cleatOffset = (elapsedSec * 2.0) % 1;
     this.activeDevKeys.clear();
 
-    // 1. Sync automation devices (wires & conveyors batched into InstancedMesh pools)
+    // 1. Sync automation devices (wires cached by fingerprint; conveyors animated in InstancedMesh pools)
     for (const dev of devices.values()) {
       const wx = dev.tx + 0.5;
       const wz = dev.ty + 0.5;
@@ -561,6 +623,7 @@ export class AutomationRenderer {
       const powerFactor = getLampLightFactor(dev.power);
 
       if (dev.kind === 'wire') {
+        if (!rebuildWires) continue;
         const tier: PowerTier = !powered ? 'off' : powerFactor >= 0.65 ? 'on' : 'weak';
         _quat.identity();
         _pos.set(wx, 0.035, wz);
@@ -710,7 +773,11 @@ export class AutomationRenderer {
       }
     }
 
-    this.flushPools();
+    if (rebuildWires) {
+      this.flushPoolList(this.wirePools);
+    }
+    this.flushPoolList(this.conveyorPools);
+    this.hasActivePools = this.allPools.some((p) => p.count > 0);
 
     for (const [key, vis] of this.deviceVisuals.entries()) {
       if (!this.activeDevKeys.has(key)) {

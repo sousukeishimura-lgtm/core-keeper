@@ -1,3 +1,4 @@
+import { resolveHeldVisualKind, type HeldVisualKind } from '../../shared/appearance';
 import {
   ALL_BOSSES,
   getBiomeDef,
@@ -73,7 +74,8 @@ export interface CombatRendererBridge {
     speed: number,
   ) => void;
   addCameraTrauma: (amount: number) => void;
-  spawnSlashArc: (x: number, z: number, yaw: number, hexColor: string) => void;
+  spawnSlashArc: (x: number, z: number, yaw: number, hexColor: string, kind?: HeldVisualKind) => void;
+  spawnGuardBurst?: (x: number, z: number, hexColor?: string) => void;
   spawnFloatingText?: (
     x: number,
     y: number,
@@ -840,7 +842,11 @@ export class CombatController {
       consumeSlotDurability(shieldSlot, 1);
       this.host.grantSkillXp('vitality', 2);
       this.host.audio.playShieldBlock();
-      this.host.renderer.spawnParticles(player.x, 0.65, player.y, '#7dd3fc', 10, 2.8);
+      if (this.host.renderer.spawnGuardBurst) {
+        this.host.renderer.spawnGuardBurst(player.x, player.y, '#7dd3fc');
+      } else {
+        this.host.renderer.spawnParticles(player.x, 0.65, player.y, '#7dd3fc', 10, 2.8);
+      }
       this.host.renderer.spawnFloatingText?.(
         player.x,
         1.35,
@@ -1083,6 +1089,7 @@ export class CombatController {
       player.y + ny * 0.55,
       yaw,
       item?.accentHex ?? '#f59e0b',
+      resolveHeldVisualKind(slot?.itemId),
     );
     this.host.audio.playSwordSwing(nx);
 
