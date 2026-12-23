@@ -8,6 +8,7 @@ import {
   getSlashArcStyle,
   isRareDropItem,
   resolveHeldVisualKind,
+  wrapAmbientCoord,
 } from '../../shared/appearance';
 import type { RemotePlayerSnapshot } from '../../shared/protocol';
 import { getEnemyDef, getItemDef } from '../data/registry';
@@ -169,8 +170,8 @@ interface AmbientParticle {
 }
 
 const MAX_PARTICLES = 220;
-const MAX_AMBIENT_PARTICLES = 96;
-const AMBIENT_SPREAD_XZ = 24;
+const MAX_AMBIENT_PARTICLES = 112;
+const AMBIENT_SPREAD_XZ = 28;
 const AMBIENT_HEIGHT_MAX = 3.2;
 
 const _pMat = new THREE.Matrix4();
@@ -330,6 +331,8 @@ export class SceneRenderer {
   private enemyMandibleMat: THREE.MeshStandardMaterial;
   private torchWoodMat: THREE.MeshStandardMaterial;
   private torchFlameMat: THREE.MeshBasicMaterial;
+  private heldTorchGlowMat: THREE.SpriteMaterial;
+  private readonly heldItemMatPool = new Map<string, THREE.MeshStandardMaterial>();
   private sharedSkip: Set<THREE.BufferGeometry | THREE.Material>;
 
   // Camera smoothing & shake trauma
@@ -440,6 +443,14 @@ export class SceneRenderer {
     this.enemyMandibleMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.4 });
     this.torchWoodMat = new THREE.MeshStandardMaterial({ color: 0x7c4f2b, roughness: 0.85 });
     this.torchFlameMat = new THREE.MeshBasicMaterial({ color: 0xfcd34d });
+    this.heldTorchGlowMat = new THREE.SpriteMaterial({
+      map: this.textures.glowSpriteTexture,
+      color: 0xffb347,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
 
     this.dropGeo = new THREE.OctahedronGeometry(0.17, 0);
     this.dropHaloGeo = new THREE.PlaneGeometry(1, 1);
@@ -470,6 +481,7 @@ export class SceneRenderer {
       this.enemyMandibleMat,
       this.torchWoodMat,
       this.torchFlameMat,
+      this.heldTorchGlowMat,
       this.dropGeo,
       this.dropHaloGeo,
       this.dropBeaconGeo,
@@ -864,14 +876,7 @@ export class SceneRenderer {
 
     const def = getItemDef(itemId);
     const accentHex = def?.accentHex ?? '#e07a3c';
-    const makeAccentMat = () =>
-      new THREE.MeshStandardMaterial({
-        color: accentHex,
-        roughness: 0.28,
-        metalness: kind === 'consumable' || kind === 'block' ? 0.2 : 0.78,
-        emissive: kind === 'staff' ? new THREE.Color(accentHex) : new THREE.Color(0x000000),
-        emissiveIntensity: kind === 'staff' ? 0.85 : 0,
-      });
+    const makeAccentMat = () => this.getHeldItemMaterial(kind, accentHex);
 
     let flame: THREE.Object3D | null = null;
 
@@ -914,16 +919,7 @@ export class SceneRenderer {
       f.scale.setScalar(0.11);
       f.position.set(0, 0.3, 0.16);
       group.add(f);
-      const glow = new THREE.Sprite(
-        new THREE.SpriteMaterial({
-          map: this.textures.glowSpriteTexture,
-          color: 0xffb347,
-          transparent: true,
-          opacity: 0.72,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        }),
-      );
+      const glow = new THREE.Sprite(this.heldTorchGlowMat);
       glow.scale.setScalar(0.62);
       glow.position.set(0, 0.32, 0.16);
       group.add(glow);
@@ -949,6 +945,23 @@ export class SceneRenderer {
     }
 
     return { group, flame };
+  }
+
+  private getHeldItemMaterial(kind: HeldVisualKind, accentHex: string): THREE.MeshStandardMaterial {
+    const key = `${kind}:${accentHex}`;
+    let mat = this.heldItemMatPool.get(key);
+    if (!mat) {
+      mat = new THREE.MeshStandardMaterial({
+        color: accentHex,
+        roughness: 0.28,
+        metalness: kind === 'consumable' || kind === 'block' ? 0.2 : 0.78,
+        emissive: kind === 'staff' ? new THREE.Color(accentHex) : new THREE.Color(0x000000),
+        emissiveIntensity: kind === 'staff' ? 0.85 : 0,
+      });
+      this.heldItemMatPool.set(key, mat);
+      this.sharedSkip.add(mat);
+    }
+    return mat;
   }
 
   private applyAppearanceToRig(
@@ -1891,10 +1904,11 @@ export class SceneRenderer {
     }
   }
 
-  public updateProjectiles(projectiles: ProjectileInstance[], alpha = 1): void {
+  public updateProjectiles(projectiles: ProjectileInstance[], alpha = 1, dt = 1 / 60): void {
     if (projectiles.length === 0 && this.projectileMeshes.size === 0) return;
     const active = this.activeProjUids;
     active.clear();
+    const trailProb = 1 - Math.pow(1 - 0.28, Math.max(0, dt) * 60);
     for (const proj of projectiles) {
       active.add(proj.uid);
       let vis = this.projectileMeshes.get(proj.uid);
@@ -1925,8 +1939,8 @@ export class SceneRenderer {
       const ry = proj.y - proj.vy * 0.05 * (1 - alpha);
       vis.group.position.set(rx, 0.56, ry);
 
-      // Lightweight trailing sparks
-      if (!this.reducedMotion && Math.random() < 0.28) {
+      // Lightweight trailing sparks (framerate-independent probability)
+      if (!this.reducedMotion && Math.random() < trailProb) {
         this.spawnParticles(rx, 0.54, ry, vis.colorHex, 1, 0.7);
       }
     }
@@ -2198,18 +2212,22 @@ export class SceneRenderer {
     const half = AMBIENT_SPREAD_XZ * 0.5;
     for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
       const ap = this.ambientParticles[i];
-      const wx = focusX + ap.ox + Math.sin(t * this.ambientDriftSpeed + ap.phase) * 0.85;
-      const wz = focusZ + ap.oz + Math.cos(t * this.ambientDriftSpeed * 0.8 + ap.phase * 1.3) * 0.85;
+      // World-space drift wrapped toroidally around focus so motes float independently of player motion
+      const rawWx = ap.ox + Math.sin(t * this.ambientDriftSpeed + ap.phase) * 0.85;
+      const rawWz = ap.oz + Math.cos(t * this.ambientDriftSpeed * 0.8 + ap.phase * 1.3) * 0.85;
+      const wx = wrapAmbientCoord(rawWx, focusX, AMBIENT_SPREAD_XZ);
+      const wz = wrapAmbientCoord(rawWz, focusZ, AMBIENT_SPREAD_XZ);
       const rawY = ap.oy + t * this.ambientSpeedY * ap.speedMul;
       const wrappedY = ((rawY % AMBIENT_HEIGHT_MAX) + AMBIENT_HEIGHT_MAX) % AMBIENT_HEIGHT_MAX;
       const wy = 0.22 + wrappedY;
-      // Wrap smoothly in camera-relative box
-      if (wx < focusX - half || wx > focusX + half || wz < focusZ - half || wz > focusZ + half) {
-        ap.ox = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
-        ap.oz = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
-      }
+
+      // Softly fade near horizontal wrap bounds and vertical ceiling/floor so recycling never pops
+      const edgeX = Math.max(0, Math.min(1, (half - Math.abs(wx - focusX)) * 0.5));
+      const edgeZ = Math.max(0, Math.min(1, (half - Math.abs(wz - focusZ)) * 0.5));
+      const yNorm = wrappedY / AMBIENT_HEIGHT_MAX;
+      const edgeY = Math.max(0, Math.min(1, Math.min(yNorm / 0.12, (1 - yNorm) / 0.15)));
       const twinkle = 0.72 + Math.sin(t * 2.4 + ap.phase * 3.1) * 0.28;
-      const s = this.ambientBaseScale * ap.sizeMul * twinkle;
+      const s = this.ambientBaseScale * ap.sizeMul * twinkle * edgeX * edgeZ * edgeY;
       _pPos.set(wx, wy, wz);
       _pScale.set(s, s, s);
       _pMat.compose(_pPos, _pQuat, _pScale);
@@ -2580,6 +2598,11 @@ export class SceneRenderer {
     this.enemyMandibleMat.dispose();
     this.torchWoodMat.dispose();
     this.torchFlameMat.dispose();
+    this.heldTorchGlowMat.dispose();
+    for (const mat of this.heldItemMatPool.values()) {
+      mat.dispose();
+    }
+    this.heldItemMatPool.clear();
     this.dropGeo.dispose();
     this.dropHaloGeo.dispose();
     this.dropBeaconGeo.dispose();

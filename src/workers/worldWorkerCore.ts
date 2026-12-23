@@ -16,6 +16,7 @@ export interface OpfsSyncAccessHandleLike {
 export interface OpfsWritableLike {
   write: (data: BufferSource) => Promise<void>;
   close: () => Promise<void>;
+  abort?: (reason?: unknown) => Promise<void>;
 }
 
 export interface OpfsFileHandleLike {
@@ -144,8 +145,13 @@ export class WorldWorkerRuntime {
         }
         if (typeof fileHandle.createWritable === 'function') {
           const writable = await fileHandle.createWritable();
-          await writable.write(buffer);
-          await writable.close();
+          try {
+            await writable.write(buffer);
+            await writable.close();
+          } catch (writeErr) {
+            await writable.abort?.().catch(() => {});
+            throw writeErr;
+          }
           this.memoryChunks.delete(fileName);
           return true;
         }

@@ -73,6 +73,7 @@ export interface SmartTargetCandidateEnemy {
   x: number;
   y: number;
   radius: number;
+  state?: string;
 }
 
 export interface SmartTargetInput {
@@ -83,7 +84,7 @@ export interface SmartTargetInput {
   aimRange: number;
   miningReach: number;
   preferCombat: boolean;
-  enemies: SmartTargetCandidateEnemy[];
+  enemies: ReadonlyArray<SmartTargetCandidateEnemy>;
   isMineableWallAt: (tx: number, ty: number) => boolean;
 }
 
@@ -125,7 +126,9 @@ export function selectSmartMobileTarget(input: SmartTargetInput): SmartTargetRes
   // 1. Enemy auto-aim within range (only intercept mining if enemy is immediately adjacent)
   let bestEnemy: SmartTargetCandidateEnemy | null = null;
   let bestEnemyScore = Number.POSITIVE_INFINITY;
-  for (const e of input.enemies) {
+  for (let i = 0; i < input.enemies.length; i++) {
+    const e = input.enemies[i];
+    if (e.state === 'dying') continue;
     const dx = e.x - input.playerX;
     const dy = e.y - input.playerY;
     const dist = Math.hypot(dx, dy);

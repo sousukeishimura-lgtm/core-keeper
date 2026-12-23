@@ -70,6 +70,7 @@ export interface SelfPlayerSnapshot {
   blockReduction?: number;
   permanentMaxHpBonus?: number;
   teleportEpoch?: number;
+  moveSpeedMult?: number;
 }
 
 export interface EnemySnapshot {
@@ -210,10 +211,6 @@ export type ClientToServerMessage =
       itemId: string;
       dir?: Direction;
     }
-  | {
-      type: 'sync_inventory';
-      inventoryState: OnlinePlayerInventoryState;
-    }
   | { type: 'select_hotbar'; index: number }
   | { type: 'switch_loadout'; index: number }
   | { type: 'swap_inv_slot'; a: OnlineSlotRef; b: OnlineSlotRef }
@@ -262,6 +259,7 @@ export type ServerToClientMessage =
       cx: number;
       cy: number;
       cellsBase64: string;
+      dirs?: Array<{ tx: number; ty: number; dir: Direction }>;
     }
   | {
       type: 'chunk_unload';
@@ -302,6 +300,19 @@ export type ServerToClientMessage =
   | { type: 'chest_sync'; chest: ChestEntity }
   | { type: 'chest_remove'; chestId: string }
   | { type: 'inventory_sync'; inventoryState: OnlinePlayerInventoryState }
+  | {
+      type: 'action_feedback';
+      action: 'craft' | 'craft_all_ingots' | 'reinforce' | 'use_item';
+      itemId?: string;
+      label?: string;
+      count?: number;
+      craftedTimes?: number;
+      summary?: string;
+      hpHeal?: number;
+      hungerGain?: number;
+      permGained?: number;
+      cookedData?: CookedDishData;
+    }
   | CombatEventMessage
   | {
       type: 'player_left';
@@ -351,35 +362,36 @@ export function sanitizeFoodBuffSpec(raw: unknown): FoodBuffSpec {
   const src = raw as Record<string, unknown>;
   const out: FoodBuffSpec = {};
   if (typeof src.damagePct === 'number' && Number.isFinite(src.damagePct)) {
-    out.damagePct = src.damagePct;
+    out.damagePct = Math.max(0, Math.min(2.0, src.damagePct));
   }
   if (typeof src.miningPct === 'number' && Number.isFinite(src.miningPct)) {
-    out.miningPct = src.miningPct;
+    out.miningPct = Math.max(0, Math.min(2.0, src.miningPct));
   }
   if (typeof src.armorFlat === 'number' && Number.isFinite(src.armorFlat)) {
-    out.armorFlat = src.armorFlat;
+    out.armorFlat = Math.max(0, Math.min(500, src.armorFlat));
   }
   if (typeof src.moveSpeedPct === 'number' && Number.isFinite(src.moveSpeedPct)) {
-    out.moveSpeedPct = src.moveSpeedPct;
+    out.moveSpeedPct = Math.max(0, Math.min(1.0, src.moveSpeedPct));
   }
   if (typeof src.critPct === 'number' && Number.isFinite(src.critPct)) {
-    out.critPct = src.critPct;
+    out.critPct = Math.max(0, Math.min(0.85, src.critPct));
   }
   if (typeof src.hpRegenPerSec === 'number' && Number.isFinite(src.hpRegenPerSec)) {
-    out.hpRegenPerSec = src.hpRegenPerSec;
+    out.hpRegenPerSec = Math.max(0, Math.min(100, src.hpRegenPerSec));
   }
   if (typeof src.durationSec === 'number' && Number.isFinite(src.durationSec)) {
-    out.durationSec = Math.max(0, src.durationSec);
+    out.durationSec = Math.max(0, Math.min(7200, src.durationSec));
   }
   return out;
 }
 
-export function sanitizeStringArray(raw: unknown): string[] {
+export function sanitizeStringArray(raw: unknown, maxItems = 64, maxLen = 64): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
   for (const entry of raw) {
+    if (out.length >= maxItems) break;
     if (typeof entry === 'string' && entry.length > 0) {
-      out.push(entry);
+      out.push(entry.slice(0, maxLen));
     }
   }
   return out;
@@ -394,7 +406,9 @@ export function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
     !Array.isArray(obj.ingredientIds) ||
     obj.ingredientIds.length !== 2 ||
     typeof obj.ingredientIds[0] !== 'string' ||
-    typeof obj.ingredientIds[1] !== 'string'
+    typeof obj.ingredientIds[1] !== 'string' ||
+    obj.ingredientIds[0].length === 0 ||
+    obj.ingredientIds[1].length === 0
   ) {
     return null;
   }
@@ -402,15 +416,15 @@ export function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
     ? (obj.quality as FoodQuality)
     : 'normal';
   return {
-    pairKey: obj.pairKey,
-    ingredientIds: [obj.ingredientIds[0], obj.ingredientIds[1]],
-    dishName: obj.dishName,
+    pairKey: obj.pairKey.slice(0, 128),
+    ingredientIds: [obj.ingredientIds[0].slice(0, 64), obj.ingredientIds[1].slice(0, 64)],
+    dishName: obj.dishName.slice(0, 64),
     quality,
     dualGoldenBonus: Boolean(obj.dualGoldenBonus),
     hungerRestore: finiteOr(obj.hungerRestore, 0, 0, 1000),
     hpRestore: finiteOr(obj.hpRestore, 0, 0, 10000),
     permanentMaxHpBonus: finiteOr(obj.permanentMaxHpBonus, 0, 0, 1000),
-    permanentHpSourceIds: sanitizeStringArray(obj.permanentHpSourceIds),
+    permanentHpSourceIds: sanitizeStringArray(obj.permanentHpSourceIds, 16, 64),
     buffs: sanitizeFoodBuffSpec(obj.buffs),
   };
 }

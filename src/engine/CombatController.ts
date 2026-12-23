@@ -100,6 +100,7 @@ export interface CombatHostBridge {
   getLoadedTileFast: (tx: number, ty: number) => number;
   setTile: (tx: number, ty: number, cell: number) => void;
   canEntityOccupy: (wx: number, wy: number, r: number) => boolean;
+  isProjectileBlockedAt?: (tx: number, ty: number) => boolean;
   consumeSelectedHotbar: (amount?: number) => void;
   setActionCooldown: (sec: number) => void;
   setHitstop: (sec: number) => void;
@@ -672,8 +673,11 @@ export class CombatController {
         continue;
       }
 
-      const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
-      if (cell === 0 || getWallId(cell) !== WallId.None) {
+      const ptx = Math.floor(p.x);
+      const pty = Math.floor(p.y);
+      const cell = this.host.getLoadedTileFast(ptx, pty);
+      const blockedByDoor = Boolean(this.host.isProjectileBlockedAt?.(ptx, pty));
+      if (cell === 0 || getWallId(cell) !== WallId.None || blockedByDoor) {
         if (cell !== 0) {
           this.host.renderer.spawnParticles(p.x, 0.45, p.y, p.colorHex, 6, 2.0);
         }

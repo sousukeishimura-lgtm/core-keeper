@@ -107,6 +107,7 @@ export class SaveManager {
         tx.objectStore(STORE_META).put(meta);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error('Failed to save world metadata'));
+        tx.onabort = () => reject(tx.error ?? new Error('Save world metadata transaction aborted'));
       });
       return true;
     } catch (err) {
@@ -123,6 +124,7 @@ export class SaveManager {
         const req = tx.objectStore(STORE_META).get(worldId);
         req.onsuccess = () => resolve((req.result as SavedWorldMeta | undefined) ?? null);
         req.onerror = () => reject(req.error);
+        tx.onabort = () => reject(tx.error ?? new Error('Load world metadata transaction aborted'));
       });
     } catch {
       return null;
@@ -133,12 +135,13 @@ export class SaveManager {
     try {
       const db = await this.getDb();
       const key = `${worldId}:${cx},${cy}`;
-      const copy = new Uint8Array(cells.buffer.slice(0));
+      const copy = new Uint8Array(cells.slice().buffer);
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_CHUNKS, 'readwrite');
         tx.objectStore(STORE_CHUNKS).put(copy, key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error('Failed to save chunk fallback'));
+        tx.onabort = () => reject(tx.error ?? new Error('Save chunk fallback transaction aborted'));
       });
       return true;
     } catch (err) {
@@ -163,6 +166,7 @@ export class SaveManager {
           resolve(new Uint32Array(bytes.slice().buffer));
         };
         req.onerror = () => reject(req.error);
+        tx.onabort = () => reject(tx.error ?? new Error('Load chunk fallback transaction aborted'));
       });
     } catch {
       return null;
@@ -198,6 +202,7 @@ export class SaveManager {
           cursor.continue();
         };
         req.onerror = () => reject(req.error);
+        tx.onabort = () => reject(tx.error ?? new Error('List fallback chunks transaction aborted'));
       });
     } catch {
       return [];
@@ -222,6 +227,7 @@ export class SaveManager {
         };
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('Clear world transaction aborted'));
       });
     } catch {
       // Ignore

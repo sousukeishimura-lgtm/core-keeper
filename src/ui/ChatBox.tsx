@@ -5,10 +5,16 @@ import type { ChatMessageEntry } from '../../shared/protocol';
 interface ChatBoxProps {
   messages: ChatMessageEntry[];
   openSignal: number;
+  isTouchActive?: boolean;
   onSend: (text: string) => void;
 }
 
-export const ChatBox: React.FC<ChatBoxProps> = ({ messages, openSignal, onSend }) => {
+export const ChatBox: React.FC<ChatBoxProps> = ({
+  messages,
+  openSignal,
+  isTouchActive = false,
+  onSend,
+}) => {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -39,7 +45,11 @@ export const ChatBox: React.FC<ChatBoxProps> = ({ messages, openSignal, onSend }
   return (
     <div
       data-testid="online-chat-box"
-      className="fixed left-3 bottom-[84px] sm:bottom-[92px] z-20 w-[260px] sm:w-[320px] pointer-events-none flex flex-col gap-1.5"
+      className={`fixed left-3 z-20 pointer-events-none flex flex-col gap-1.5 ${
+        isTouchActive
+          ? 'bottom-[216px] w-[228px] sm:w-[260px]'
+          : 'bottom-[84px] sm:bottom-[92px] w-[260px] sm:w-[320px]'
+      }`}
     >
       {(open || messages.length > 0) && (
         <div

@@ -44,6 +44,7 @@ export function createCattleEntity(
     cumulativeFeedings?: number;
     breedingEnabled?: boolean;
   },
+  rng: () => number = Math.random,
 ): CattleEntity {
   const sp = getCattleSpeciesDef(speciesId) ?? ALL_CATTLE_SPECIES[0];
   const isBaby = Boolean(opts?.isBaby);
@@ -67,8 +68,8 @@ export function createCattleEntity(
     breedingEnabled: opts?.breedingEnabled ?? true,
     breedingCooldownSec: 0,
     colorGene: opts?.colorGene ?? 'standard',
-    wanderAngle: Math.random() * Math.PI * 2,
-    wanderTimer: 1.5 + Math.random() * 2.5,
+    wanderAngle: rng() * Math.PI * 2,
+    wanderTimer: 1.5 + rng() * 2.5,
     totalProduced: 0,
   };
 }
@@ -300,7 +301,8 @@ export function stepCattleSimulation(
     }
 
     // 4. Breeding check: 2 same-species adults with breedingEnabled, >= 30 feedings, cooldown 0
-    if (state.cattle.length < 40) {
+    const maxCattleCount = CATTLE_CONFIG.maxCattleCount ?? 40;
+    if (state.cattle.length < maxCattleCount) {
       const adults = state.cattle.filter(
         (c) =>
           !c.isBaby &&
@@ -310,14 +312,14 @@ export function stepCattleSimulation(
       );
       const bredIds = new Set<string>();
       for (let i = 0; i < adults.length; i++) {
-        if (state.cattle.length >= 40) break;
+        if (state.cattle.length >= maxCattleCount) break;
         const a = adults[i];
         if (bredIds.has(a.id)) continue;
         const sp = getCattleSpeciesDef(a.speciesId);
         if (!sp) continue;
 
         for (let j = i + 1; j < adults.length; j++) {
-          if (state.cattle.length >= 40) break;
+          if (state.cattle.length >= maxCattleCount) break;
           const b = adults[j];
           if (bredIds.has(b.id) || b.speciesId !== a.speciesId) continue;
           const dist = Math.hypot(a.x - b.x, a.y - b.y);
@@ -329,11 +331,17 @@ export function stepCattleSimulation(
             sp.rareMutationChance,
             rng,
           );
-          const baby = createCattleEntity(sp.id, (a.x + b.x) * 0.5, (a.y + b.y) * 0.5, {
-            isBaby: true,
-            colorGene: babyGene,
-            hungerMeals: 0,
-          });
+          const baby = createCattleEntity(
+            sp.id,
+            (a.x + b.x) * 0.5,
+            (a.y + b.y) * 0.5,
+            {
+              isBaby: true,
+              colorGene: babyGene,
+              hungerMeals: 0,
+            },
+            rng,
+          );
           a.breedingCooldownSec = sp.breedingCooldownSec;
           b.breedingCooldownSec = sp.breedingCooldownSec;
           bredIds.add(a.id);
@@ -353,45 +361,97 @@ export function stepCattleSimulation(
  * Generates a ready-to-explore 7-species demo ranch beside the sanctuary so players
  * can test crop-eaters, bug-eaters (with Hardened Sap), kelp-eaters, and breeding right away.
  */
-export function createDemoRanchState(anchorX: number, anchorY: number): SavedCattleData {
+export function createDemoRanchState(
+  anchorX: number,
+  anchorY: number,
+  rng: () => number = Math.random,
+): SavedCattleData {
   const cattle: CattleEntity[] = [
     // 3 Crop/Mushroom eaters (Moomoo pair ready to breed + Bambuck + Moss Strolly)
-    createCattleEntity('moomoo_cavern', anchorX - 2.2, anchorY - 1.5, {
-      hungerMeals: 4,
-      cumulativeFeedings: 30,
-    }),
-    createCattleEntity('moomoo_cavern', anchorX - 1.0, anchorY - 1.5, {
-      hungerMeals: 4,
-      cumulativeFeedings: 30,
-      colorGene: 'golden',
-    }),
-    createCattleEntity('bambuck_wool', anchorX + 0.5, anchorY - 1.6, {
-      hungerMeals: 3,
-      cumulativeFeedings: 12,
-    }),
-    createCattleEntity('strolly_moss', anchorX + 2.0, anchorY - 1.4, {
-      hungerMeals: 3,
-      cumulativeFeedings: 10,
-    }),
+    createCattleEntity(
+      'moomoo_cavern',
+      anchorX - 2.2,
+      anchorY - 1.5,
+      {
+        hungerMeals: 4,
+        cumulativeFeedings: 30,
+      },
+      rng,
+    ),
+    createCattleEntity(
+      'moomoo_cavern',
+      anchorX - 1.0,
+      anchorY - 1.5,
+      {
+        hungerMeals: 4,
+        cumulativeFeedings: 30,
+        colorGene: 'golden',
+      },
+      rng,
+    ),
+    createCattleEntity(
+      'bambuck_wool',
+      anchorX + 0.5,
+      anchorY - 1.6,
+      {
+        hungerMeals: 3,
+        cumulativeFeedings: 12,
+      },
+      rng,
+    ),
+    createCattleEntity(
+      'strolly_moss',
+      anchorX + 2.0,
+      anchorY - 1.4,
+      {
+        hungerMeals: 3,
+        cumulativeFeedings: 10,
+      },
+      rng,
+    ),
     // 3 Bug eaters (Dodo + Snail + v1.3 Prism Moth)
-    createCattleEntity('dodo_ember', anchorX - 2.0, anchorY + 1.4, {
-      hungerMeals: 2,
-      cumulativeFeedings: 8,
-    }),
-    createCattleEntity('snale_amber', anchorX - 0.5, anchorY + 1.6, {
-      hungerMeals: 2,
-      cumulativeFeedings: 8,
-    }),
-    createCattleEntity('moth_prism', anchorX + 1.0, anchorY + 1.5, {
-      hungerMeals: 2,
-      cumulativeFeedings: 14,
-      colorGene: 'prism',
-    }),
+    createCattleEntity(
+      'dodo_ember',
+      anchorX - 2.0,
+      anchorY + 1.4,
+      {
+        hungerMeals: 2,
+        cumulativeFeedings: 8,
+      },
+      rng,
+    ),
+    createCattleEntity(
+      'snale_amber',
+      anchorX - 0.5,
+      anchorY + 1.6,
+      {
+        hungerMeals: 2,
+        cumulativeFeedings: 8,
+      },
+      rng,
+    ),
+    createCattleEntity(
+      'moth_prism',
+      anchorX + 1.0,
+      anchorY + 1.5,
+      {
+        hungerMeals: 2,
+        cumulativeFeedings: 14,
+        colorGene: 'prism',
+      },
+      rng,
+    ),
     // 1 Kelp eater (Tide Kelpie)
-    createCattleEntity('kelpie_tide', anchorX + 2.3, anchorY + 1.3, {
-      hungerMeals: 3,
-      cumulativeFeedings: 10,
-    }),
+    createCattleEntity(
+      'kelpie_tide',
+      anchorX + 2.3,
+      anchorY + 1.3,
+      {
+        hungerMeals: 3,
+        cumulativeFeedings: 10,
+      },
+      rng,
+    ),
   ];
 
   const troughs: FeedingTroughEntity[] = [

@@ -79,13 +79,38 @@ export function normalizeSkillsState(partial?: Partial<SkillsState>): SkillsStat
   for (const def of ALL_SKILLS) {
     const incoming = partial[def.id];
     if (incoming) {
-      const clampedLevel = Math.max(1, Math.min(SKILL_CONFIG.maxLevel, Math.floor(incoming.level || 1)));
+      const rawLevel =
+        typeof incoming.level === 'number' && Number.isFinite(incoming.level) ? incoming.level : 1;
+      const clampedLevel = Math.max(1, Math.min(SKILL_CONFIG.maxLevel, Math.floor(rawLevel)));
+      const rawXp = typeof incoming.xp === 'number' && Number.isFinite(incoming.xp) ? incoming.xp : 0;
+      const rawTotalXp =
+        typeof incoming.totalXp === 'number' && Number.isFinite(incoming.totalXp)
+          ? incoming.totalXp
+          : 0;
+
+      const maxPoints = getTotalTalentPoints(clampedLevel);
+      const validTalents: Record<string, number> = {};
+      const incomingTalents =
+        incoming.talents && typeof incoming.talents === 'object' ? incoming.talents : {};
+      let spent = 0;
+      for (const talent of def.talents) {
+        if (spent >= maxPoints) break;
+        const rawRank = incomingTalents[talent.id];
+        if (typeof rawRank !== 'number' || !Number.isFinite(rawRank)) continue;
+        const clampedRank = Math.max(0, Math.min(talent.maxRank, Math.floor(rawRank)));
+        const allowed = Math.min(clampedRank, maxPoints - spent);
+        if (allowed > 0) {
+          validTalents[talent.id] = allowed;
+          spent += allowed;
+        }
+      }
+
       base[def.id] = {
         level: clampedLevel,
-        xp: Math.max(0, incoming.xp || 0),
-        totalXp: Math.max(0, incoming.totalXp || 0),
+        xp: Math.max(0, rawXp),
+        totalXp: Math.max(0, rawTotalXp),
         xpNext: getSkillXpToNextLevel(def.id, clampedLevel),
-        talents: { ...(incoming.talents ?? {}) },
+        talents: validTalents,
       };
     }
   }

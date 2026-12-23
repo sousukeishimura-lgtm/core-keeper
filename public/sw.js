@@ -28,19 +28,33 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (
+    url.pathname === '/api' ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname === '/ws' ||
+    url.pathname.startsWith('/ws/')
+  ) {
+    return;
+  }
 
   const isNavigation = req.mode === 'navigate' || req.destination === 'document';
   if (isNavigation) {
+    const navCacheKey = new Request(url.origin + url.pathname);
     event.respondWith(
       fetch(req)
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            void caches.open(CACHE_NAME).then((cache) => cache.put(navCacheKey, copy));
           }
           return res;
         })
-        .catch(() => caches.match(req).then((hit) => hit || caches.match('./index.html'))),
+        .catch(() =>
+          caches
+            .match(navCacheKey)
+            .then((hit) => hit || caches.match('./index.html'))
+            .then((res) => res || Response.error()),
+        ),
     );
     return;
   }
@@ -78,13 +92,15 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        });
+        return fetch(req)
+          .then((res) => {
+            if (res.ok) {
+              const copy = res.clone();
+              void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            }
+            return res;
+          })
+          .catch(() => Response.error());
       }),
     );
   }

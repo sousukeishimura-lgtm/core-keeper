@@ -483,11 +483,23 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     [scheduleDraw],
   );
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.25 : 0.8;
-    applyCamera(cameraRef.current.centerX, cameraRef.current.centerY, cameraRef.current.zoom * factor);
-  };
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.25 : 0.8;
+      applyCamera(
+        cameraRef.current.centerX,
+        cameraRef.current.centerY,
+        cameraRef.current.zoom * factor,
+      );
+    };
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [applyCamera]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -654,7 +666,6 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
             width={1080}
             height={580}
             data-testid="worldmap-canvas"
-            onWheel={handleWheel}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}

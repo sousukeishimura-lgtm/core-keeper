@@ -257,6 +257,12 @@ export function getAmbientParticleProfile(biomeId: string): AmbientParticleProfi
   }
 }
 
+export function wrapAmbientCoord(worldCoord: number, focusCoord: number, span: number): number {
+  const half = span * 0.5;
+  const rel = ((((worldCoord - focusCoord + half) % span) + span) % span) - half;
+  return focusCoord + rel;
+}
+
 export function isRareDropItem(itemId: string): boolean {
   const def = getItemDef(itemId);
   if (!def) return false;

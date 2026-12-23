@@ -40,6 +40,7 @@ import {
   tryTriggerDash,
 } from '../simulation/DashSystem';
 import {
+  ComputedPlayerStats,
   POUCH_KINDS,
   POUCH_LABELS,
   addCookedDishToPlayerDetailed,
@@ -178,7 +179,6 @@ import {
   AllyMapMarker,
   ChatMessageEntry,
   OnlineConnectionStatus,
-  OnlinePlayerInventoryState,
   OnlineSlotRef,
   RemotePlayerSnapshot,
   ServerToClientMessage,
@@ -406,6 +406,11 @@ export class GameEngine {
   private onlineLastSnapMs = 0;
   private onlineLastBlockSent = false;
   private onlineSelfDead = false;
+  private onlineRespawnPendingUntilMs = 0;
+  private onlineSelfArmor: number | null = null;
+  private onlineSelfBlockReduction: number | null = null;
+  private onlineSelfMoveSpeedMult = 1;
+  private titleSelectedMode: 'online' | 'local' = 'online';
   private chatMessages: ChatMessageEntry[] = [];
   private chatOpenSignal = 0;
   private onlineServerChunks = new Map<string, { scx: number; scy: number }>();
@@ -418,10 +423,30 @@ export class GameEngine {
   private onlineVisualErrorX = 0;
   private onlineVisualErrorY = 0;
   private onlinePlaceCooldownUntilMs = 0;
-  private onlineInvSyncTimer: number | null = null;
   private pendingOnlineMineTools: { tx: number; ty: number; itemId: string; hotbarIndex: number }[] = [];
   private pendingOnlineDash = false;
   private localWorldDirtyAfterOnline = false;
+  private cachedPlayerStats: ComputedPlayerStats | null = null;
+  private cachedActiveSoulIdsArr: string[] = [];
+  private statsMutationVersion = 0;
+  private cachedStatsVer = -1;
+  private cachedStatsHotbarIdx = -1;
+  private cachedStatsLoadoutIdx = -1;
+  private cachedStatsHeldSlot: InventorySlot | null = null;
+  private cachedStatsHeldDur: number | undefined = undefined;
+  private cachedStatsHeldReinf = false;
+  private cachedStatsLoadoutRef: EquipmentLoadout | null = null;
+  private cachedStatsEquipDurSum = -1;
+  private cachedStatsEquipReinfMask = -1;
+  private cachedStatsEq0: InventorySlot | null = null;
+  private cachedStatsEq1: InventorySlot | null = null;
+  private cachedStatsEq2: InventorySlot | null = null;
+  private cachedStatsEq3: InventorySlot | null = null;
+  private cachedStatsEq4: InventorySlot | null = null;
+  private cachedStatsEq5: InventorySlot | null = null;
+  private cachedStatsHungerInt = -1;
+  private cachedStatsPermHp = -1;
+  private cachedStatsFoodBuff: PlayerState['activeFoodBuff'] = null;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks, autoStart = false) {
     this.cb = callbacks;
@@ -451,6 +476,7 @@ export class GameEngine {
       getLoadedTileFast: (tx, ty) => this.getLoadedTileFast(tx, ty),
       setTile: (tx, ty, cell) => this.setTile(tx, ty, cell),
       canEntityOccupy: (wx, wy, r) => this.canEntityOccupy(wx, wy, r),
+      isProjectileBlockedAt: (tx, ty) => this.automation.isDoorBlocking(tx, ty),
       consumeSelectedHotbar: (amount) => this.consumeSelectedHotbar(amount),
       setActionCooldown: (sec) => {
         this.actionCooldownSec = sec;
@@ -511,7 +537,12 @@ export class GameEngine {
       },
       onWarpHome: () => this.warpToHome(),
       onTitleStart: () => {
-        if (this.phase === 'title') this.startGame();
+        if (this.phase !== 'title') return;
+        if (this.titleSelectedMode === 'online') {
+          this.startOnlineGame(this.onlineNickname || undefined);
+        } else {
+          this.startGame();
+        }
       },
       onUserGesture: () => this.audio.unlock(),
     });
@@ -561,6 +592,9 @@ export class GameEngine {
 
     const urlParams =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    if (urlParams?.get('mode') === 'local') {
+      this.titleSelectedMode = 'local';
+    }
     const autoStartOnline = autoStart && urlParams?.get('mode') === 'online';
 
     this.initWorker();
@@ -670,28 +704,40 @@ export class GameEngine {
               this.applyPersistedChunkCells(existing, cells);
             } else {
               const myGen = this.bootstrapGeneration;
-              void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
-                if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-                if (idbCells) {
-                  this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
-                } else {
+              void this.persistence
+                .loadChunkFallback(WORLD_ID, msg.cx, msg.cy)
+                .then((idbCells) => {
+                  if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+                  if (idbCells) {
+                    this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+                  } else {
+                    this.clearProvisionalLoadState(msg.cx, msg.cy);
+                  }
+                })
+                .catch(() => {
+                  if (this.destroyed || myGen !== this.bootstrapGeneration) return;
                   this.clearProvisionalLoadState(msg.cx, msg.cy);
-                }
-              });
+                });
             }
             return;
           }
           this.enqueueChunkInstall(msg.cx, msg.cy, cells, false, !msg.fromStorage);
           if (!msg.fromStorage) {
             const myGen = this.bootstrapGeneration;
-            void this.persistence.loadChunkFallback(WORLD_ID, msg.cx, msg.cy).then((idbCells) => {
-              if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-              if (idbCells) {
-                this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
-              } else {
+            void this.persistence
+              .loadChunkFallback(WORLD_ID, msg.cx, msg.cy)
+              .then((idbCells) => {
+                if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+                if (idbCells) {
+                  this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
+                } else {
+                  this.clearProvisionalLoadState(msg.cx, msg.cy);
+                }
+              })
+              .catch(() => {
+                if (this.destroyed || myGen !== this.bootstrapGeneration) return;
                 this.clearProvisionalLoadState(msg.cx, msg.cy);
-              }
-            });
+              });
           }
           return;
         } else if (msg.type === 'ERROR') {
@@ -730,10 +776,12 @@ export class GameEngine {
       };
       this.worker.onerror = () => {
         this.worker = null;
+        this.opfsAvailable = false;
         for (const pendingReq of this.pendingWorkerRequests.values()) {
           pendingReq.reject(new Error('World worker crashed'));
         }
         this.pendingWorkerRequests.clear();
+        void this.persistence.handleOpfsWorkerError(WORLD_ID);
         this.flushPendingChunksSync();
       };
     } catch {
@@ -806,14 +854,20 @@ export class GameEngine {
       this.pendingChunks.delete(key);
       if (this.chunks.has(key)) {
         const myGen = this.bootstrapGeneration;
-        void this.persistence.loadChunkFallback(WORLD_ID, req.cx, req.cy).then((savedCells) => {
-          if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-          if (savedCells) {
-            this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
-          } else {
+        void this.persistence
+          .loadChunkFallback(WORLD_ID, req.cx, req.cy)
+          .then((savedCells) => {
+            if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+            if (savedCells) {
+              this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
+            } else {
+              this.clearProvisionalLoadState(req.cx, req.cy);
+            }
+          })
+          .catch(() => {
+            if (this.destroyed || myGen !== this.bootstrapGeneration) return;
             this.clearProvisionalLoadState(req.cx, req.cy);
-          }
-        });
+          });
         continue;
       }
       if (this.pendingInstallKeys.has(key)) continue;
@@ -869,6 +923,10 @@ export class GameEngine {
         } else {
           this.clearProvisionalLoadState(cx, cy);
         }
+      })
+      .catch(() => {
+        if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+        this.clearProvisionalLoadState(cx, cy);
       });
   }
 
@@ -961,6 +1019,7 @@ export class GameEngine {
       this.socketedCoreIds = new Set(saved.socketedCoreIds ?? []);
       this.unlockedSoulIds = new Set(saved.unlockedSoulIds ?? []);
       this.activeSoulIds = new Set(saved.activeSoulIds ?? []);
+      this.invalidatePlayerStats();
       this.greatBarrierUnlocked = Boolean(saved.greatBarrierUnlocked);
       this.pouches = normalizePouches(saved.player.pouches);
       if (saved.cattle) {
@@ -1008,7 +1067,9 @@ export class GameEngine {
       this.seedStarterOreBoulders();
     }
     this.revealExplorationAround(this.player.x, this.player.y, 9);
-    this.combat.seedInitialCavernSlimes();
+    if (!saved) {
+      this.combat.seedInitialCavernSlimes();
+    }
 
     this.bootstrapDone = true;
     if (autoStart || this.userRequestedStart) {
@@ -1230,7 +1291,7 @@ export class GameEngine {
       aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
       miningReach: MINING_CONFIG.baseMiningReachTiles,
       preferCombat: heldItem?.category === 'weapon',
-      enemies: this.combat.enemies
+      enemies: (this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies)
         .filter((e) => e.state !== 'dying')
         .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
       isMineableWallAt: (mx, my) => {
@@ -1346,6 +1407,10 @@ export class GameEngine {
     this.setActiveModal('inventory');
   }
 
+  public setTitleSelectedMode(mode: 'online' | 'local'): void {
+    this.titleSelectedMode = mode;
+  }
+
   public startGame(newSeed?: number): void {
     if (this.playMode === 'online') {
       this.disconnectOnline();
@@ -1357,6 +1422,16 @@ export class GameEngine {
       this.localWorldDirtyAfterOnline = false;
       this.bootstrapDone = false;
       this.bootstrapGeneration++;
+      this.chunks.clear();
+      this.pendingChunks.clear();
+      this.pendingChunkInstallQueue = [];
+      this.pendingInstallKeys.clear();
+      this.wallDamage.clear();
+      this.chests.clear();
+      this.openChestId = null;
+      this.worldMap.clear();
+      this.renderer.clearChunks();
+      this.invalidateHeavyHudCache();
       void this.bootstrapPersistence(true);
       return;
     }
@@ -1406,6 +1481,10 @@ export class GameEngine {
     this.onlineLastSnapMs = performance.now();
     this.onlineLastBlockSent = false;
     this.onlineSelfDead = false;
+    this.onlineRespawnPendingUntilMs = 0;
+    this.onlineSelfArmor = null;
+    this.onlineSelfBlockReduction = null;
+    this.onlineSelfMoveSpeedMult = 1;
     this.chatMessages = [];
     this.chatOpenSignal = 0;
     this.onlinePlayerId = null;
@@ -1419,7 +1498,6 @@ export class GameEngine {
     this.onlineVisualErrorY = 0;
     this.onlinePlaceCooldownUntilMs = 0;
     this.pendingOnlineMineTools = [];
-    this.clearOnlineInventorySyncTimer();
     this.pendingOnlineDash = false;
     this.worldMap.clear();
     this.renderer.clearChunks();
@@ -1440,7 +1518,6 @@ export class GameEngine {
   }
 
   public disconnectOnline(): void {
-    this.clearOnlineInventorySyncTimer();
     this.netClient.disconnect();
     this.onlineStatus = 'disconnected';
     this.onlinePlayerId = null;
@@ -1454,13 +1531,30 @@ export class GameEngine {
     this.onlineActiveBoss = null;
     this.onlineLastBlockSent = false;
     this.onlineSelfDead = false;
+    this.onlineRespawnPendingUntilMs = 0;
+    this.onlineSelfArmor = null;
+    this.onlineSelfBlockReduction = null;
+    this.onlineSelfMoveSpeedMult = 1;
+    this.player.activeFoodBuff = null;
     this.chatMessages = [];
     this.onlineServerChunks.clear();
+    this.chunks.clear();
+    this.pendingChunks.clear();
+    this.pendingChunkInstallQueue = [];
+    this.pendingInstallKeys.clear();
+    this.wallDamage.clear();
+    this.chests.clear();
+    this.automation.clear();
+    this.openChestId = null;
     this.pendingOnlineMineTools = [];
     this.onlineVisualErrorX = 0;
     this.onlineVisualErrorY = 0;
     this.predictionBuffer.reset();
+    this.worldMap.clear();
+    this.renderer.clearChunks();
     this.renderer.clearRemotePlayers();
+    this.invalidatePlayerStats();
+    this.invalidateHeavyHudCache();
     this.playMode = 'local';
   }
 
@@ -1504,77 +1598,6 @@ export class GameEngine {
     this.netClient.send({ type: 'warp_ally', targetPlayerId });
   }
 
-  private clearOnlineInventorySyncTimer(): void {
-    if (this.onlineInvSyncTimer !== null) {
-      window.clearTimeout(this.onlineInvSyncTimer);
-      this.onlineInvSyncTimer = null;
-    }
-  }
-
-  private buildOnlineInventorySnapshot(): OnlinePlayerInventoryState {
-    const cloneSlot = (s: InventorySlot | null): InventorySlot | null =>
-      s
-        ? {
-            ...s,
-            ...(s.cookedData
-              ? {
-                  cookedData: {
-                    ...s.cookedData,
-                    ingredientIds: [...s.cookedData.ingredientIds] as [string, string],
-                    permanentHpSourceIds: [...s.cookedData.permanentHpSourceIds],
-                    buffs: { ...s.cookedData.buffs },
-                  },
-                }
-              : {}),
-          }
-        : null;
-    const cloneLoadout = (l: EquipmentLoadout): EquipmentLoadout => ({
-      helmet: cloneSlot(l.helmet),
-      chest: cloneSlot(l.chest),
-      legs: cloneSlot(l.legs),
-      offhand: cloneSlot(l.offhand),
-      ring1: cloneSlot(l.ring1),
-      ring2: cloneSlot(l.ring2),
-    });
-    return {
-      hotbar: this.player.hotbar.map(cloneSlot),
-      inventory: this.player.inventory.map(cloneSlot),
-      loadouts: [
-        cloneLoadout(this.player.loadouts[0]),
-        cloneLoadout(this.player.loadouts[1]),
-        cloneLoadout(this.player.loadouts[2]),
-      ],
-      activeLoadoutIndex: this.player.activeLoadoutIndex,
-      selectedHotbarIndex: this.player.selectedHotbarIndex,
-      tilesMined: this.player.tilesMined,
-      blocksPlaced: this.player.blocksPlaced,
-      permanentMaxHpBonus: this.player.permanentMaxHpBonus,
-      consumedPermanentHpIds: [...this.player.consumedPermanentHpIds],
-    };
-  }
-
-  private flushOnlineInventorySync(): void {
-    this.clearOnlineInventorySyncTimer();
-    if (this.playMode !== 'online' || this.onlineStatus !== 'connected') return;
-    this.netClient.send({
-      type: 'sync_inventory',
-      inventoryState: this.buildOnlineInventorySnapshot(),
-    });
-  }
-
-  private scheduleOnlineInventorySync(): void {
-    if (this.playMode !== 'online' || this.onlineStatus !== 'connected') return;
-    this.clearOnlineInventorySyncTimer();
-    this.onlineInvSyncTimer = window.setTimeout(() => {
-      this.onlineInvSyncTimer = null;
-      if (this.playMode !== 'online' || this.onlineStatus !== 'connected') return;
-      this.netClient.send({
-        type: 'sync_inventory',
-        inventoryState: this.buildOnlineInventorySnapshot(),
-      });
-    }, 120);
-  }
-
   private consumeOnlineItem(itemId: string): void {
     const selIdx = this.player.selectedHotbarIndex;
     const tryConsume = (slots: (InventorySlot | null)[], idx: number): boolean => {
@@ -1608,7 +1631,12 @@ export class GameEngine {
     }
   }
 
-  private applyOnlineChunkData(scx: number, scy: number, cellsBase64: string): void {
+  private applyOnlineChunkData(
+    scx: number,
+    scy: number,
+    cellsBase64: string,
+    dirs?: Array<{ tx: number; ty: number; dir: Direction }>,
+  ): void {
     const serverCells = this.decodeServerChunkCells(cellsBase64);
     if (!serverCells) return;
 
@@ -1633,6 +1661,13 @@ export class GameEngine {
       this.chunks.set(renderKey, renderChunk);
     }
 
+    const dirMap = dirs && dirs.length > 0 ? new Map<string, Direction>() : null;
+    if (dirMap && dirs) {
+      for (const entry of dirs) {
+        dirMap.set(tileKey(entry.tx, entry.ty), entry.dir);
+      }
+    }
+
     const dstCells = renderChunk.cells;
     const baseTx = scx * SERVER_CHUNK_SIZE;
     const baseTy = scy * SERVER_CHUNK_SIZE;
@@ -1644,9 +1679,18 @@ export class GameEngine {
       const srcRow = sy * SERVER_CHUNK_SIZE;
       const ty = baseTy + sy;
       for (let sx = 0; sx < SERVER_CHUNK_SIZE; sx++) {
+        const tx = baseTx + sx;
         const cell = setCellExplored(serverCells[srcRow + sx]);
         dstCells[dstRow + sx] = cell;
-        this.worldMap.updateTile(baseTx + sx, ty, cell, false, this.resolveChestLabel);
+        this.worldMap.updateTile(tx, ty, cell, false, this.resolveChestLabel);
+        const ovId = getOverlayId(cell);
+        const devKind = overlayToDeviceKind(ovId);
+        if (devKind) {
+          const syncedDir = dirMap?.get(tileKey(tx, ty)) ?? 1;
+          this.automation.addDevice(tx, ty, devKind, syncedDir);
+        } else if (this.automation.getDevice(tx, ty)) {
+          this.automation.removeDevice(tx, ty);
+        }
       }
     }
 
@@ -1661,7 +1705,7 @@ export class GameEngine {
 
   private unloadOnlineChunk(scx: number, scy: number): void {
     this.onlineServerChunks.delete(serverChunkKey(scx, scy));
-    // [M-2] Clean up client chest cache entries residing inside the unloaded server chunk
+    // [M-2] Clean up client chest & automation device caches residing inside the unloaded server chunk
     let chestRemoved = false;
     for (const [chestId, chest] of this.chests.entries()) {
       if (
@@ -1673,6 +1717,14 @@ export class GameEngine {
           this.openChestId = null;
         }
         chestRemoved = true;
+      }
+    }
+    for (const dev of Array.from(this.automation.devices.values())) {
+      if (
+        Math.floor(dev.tx / SERVER_CHUNK_SIZE) === scx &&
+        Math.floor(dev.ty / SERVER_CHUNK_SIZE) === scy
+      ) {
+        this.automation.removeDevice(dev.tx, dev.ty);
       }
     }
     if (chestRemoved) {
@@ -1721,8 +1773,15 @@ export class GameEngine {
           this.chunks.clear();
           this.onlineServerChunks.clear();
           this.chests.clear();
+          this.automation.clear();
           this.openChestId = null;
           this.remotePlayers = [];
+          this.onlineEnemies = [];
+          this.onlineEnemyPrevPos.clear();
+          this.onlineProjectiles = [];
+          this.onlineDrops = [];
+          this.onlineActiveBoss = null;
+          this.wallDamage.clear();
           this.worldMap.clear();
           this.renderer.clearChunks();
           this.renderer.clearRemotePlayers();
@@ -1751,6 +1810,11 @@ export class GameEngine {
         this.player.hp = msg.hp;
         this.player.maxHp = msg.maxHp;
         this.onlineSelfDead = Boolean(msg.dead);
+        this.onlineRespawnPendingUntilMs = 0;
+        this.onlineSelfArmor = null;
+        this.onlineSelfBlockReduction = null;
+        this.onlineSelfMoveSpeedMult = 1;
+        this.player.activeFoodBuff = null;
         this.onlineLastBlockSent = false;
         this.player.blocking = false;
         if (this.onlineSelfDead) {
@@ -1778,7 +1842,7 @@ export class GameEngine {
         break;
       }
       case 'chunk_data': {
-        this.applyOnlineChunkData(msg.cx, msg.cy, msg.cellsBase64);
+        this.applyOnlineChunkData(msg.cx, msg.cy, msg.cellsBase64, msg.dirs);
         break;
       }
       case 'chunk_unload': {
@@ -1805,6 +1869,14 @@ export class GameEngine {
           this.staticLightsDirty = true;
           this.renderer.lighting.markDirty();
           this.worldMap.minimapDirty = true;
+        }
+
+        const nextOvId = getOverlayId(nextCell);
+        const nextDevKind = overlayToDeviceKind(nextOvId);
+        if (nextDevKind) {
+          this.automation.addDevice(msg.tx, msg.ty, nextDevKind, msg.dir ?? 1);
+        } else if (overlayToDeviceKind(prevOvId)) {
+          this.automation.removeDevice(msg.tx, msg.ty);
         }
 
         // H-2: Sync authoritative wall HP cache (and clear on break or wall regen)
@@ -2067,15 +2139,42 @@ export class GameEngine {
         }
         const prevHp = this.player.hp;
         const prevMaxHp = this.player.maxHp;
+        const prevArmor = this.onlineSelfArmor;
+        const prevBlockReduction = this.onlineSelfBlockReduction;
+        if (typeof msg.self.armor === 'number' && Number.isFinite(msg.self.armor)) {
+          this.onlineSelfArmor = msg.self.armor;
+        }
+        if (typeof msg.self.blockReduction === 'number' && Number.isFinite(msg.self.blockReduction)) {
+          this.onlineSelfBlockReduction =
+            msg.self.hasShield === false ? 0 : msg.self.blockReduction;
+        } else if (msg.self.hasShield === false) {
+          this.onlineSelfBlockReduction = 0;
+        }
+        if (typeof msg.self.moveSpeedMult === 'number' && Number.isFinite(msg.self.moveSpeedMult)) {
+          this.onlineSelfMoveSpeedMult = Math.max(0.5, Math.min(2.0, msg.self.moveSpeedMult));
+        } else {
+          this.onlineSelfMoveSpeedMult = 1;
+        }
+        const defenseChanged =
+          this.onlineSelfArmor !== prevArmor ||
+          this.onlineSelfBlockReduction !== prevBlockReduction;
         this.player.hp = msg.self.hp;
         this.player.maxHp = msg.self.maxHp;
         const hpChanged = msg.self.hp !== prevHp;
         const maxHpChanged = msg.self.maxHp !== prevMaxHp;
         this.player.blocking = Boolean(msg.self.blocking);
         const nowDead = Boolean(msg.self.dead);
-        const deadChanged = nowDead !== this.onlineSelfDead;
-        this.onlineSelfDead = nowDead;
-        if (!nowDead && !deadChanged && prevHp > 0) {
+        const respawnPending = performance.now() < this.onlineRespawnPendingUntilMs;
+        if (!nowDead) {
+          this.onlineRespawnPendingUntilMs = 0;
+        }
+        const effectiveDead = nowDead && !respawnPending;
+        if (effectiveDead) {
+          this.player.activeFoodBuff = null;
+        }
+        const deadChanged = effectiveDead !== this.onlineSelfDead;
+        this.onlineSelfDead = effectiveDead;
+        if (!effectiveDead && !deadChanged && prevHp > 0) {
           if (msg.self.hp > prevHp) {
             this.renderer.spawnFloatingText(
               this.player.x,
@@ -2097,13 +2196,13 @@ export class GameEngine {
           }
         }
         if (deadChanged) {
-          if (nowDead && this.phase === 'playing') {
+          if (effectiveDead && this.phase === 'playing') {
             this.setPhase('gameover');
-          } else if (!nowDead && this.phase === 'gameover') {
+          } else if (!effectiveDead && this.phase === 'gameover') {
             this.setPhase('playing');
           }
         }
-        if (countChanged || deadChanged || hpChanged || maxHpChanged) {
+        if (countChanged || deadChanged || hpChanged || maxHpChanged || defenseChanged) {
           this.emitHud(true);
         }
         break;
@@ -2217,7 +2316,6 @@ export class GameEngine {
         break;
       }
       case 'inventory_sync': {
-        this.clearOnlineInventorySyncTimer();
         this.player.hotbar = msg.inventoryState.hotbar;
         this.player.inventory = msg.inventoryState.inventory;
         this.player.loadouts = msg.inventoryState.loadouts;
@@ -2231,11 +2329,59 @@ export class GameEngine {
         if (msg.inventoryState.consumedPermanentHpIds !== undefined) {
           this.player.consumedPermanentHpIds = [...msg.inventoryState.consumedPermanentHpIds];
         }
+        this.invalidatePlayerStats();
         const stats = this.getPlayerStats();
         this.player.maxHp = stats.maxHp;
         this.player.hp = Math.min(this.player.hp, stats.maxHp);
         this.invalidateHeavyHudCache();
         this.emitHud(true);
+        break;
+      }
+      case 'action_feedback': {
+        if (msg.action === 'craft') {
+          const times = Math.max(1, msg.craftedTimes ?? 1);
+          this.grantSkillXp('crafting', Math.min(40, times * (times > 1 ? 2 : 3)));
+          this.audio.playCraftChime();
+          const outName = msg.label ?? (msg.itemId ? getItemDef(msg.itemId)?.name ?? msg.itemId : 'アイテム');
+          const verb = times > 1 ? '一括製作しました' : '製作しました';
+          this.showToast(`${outName} ×${msg.count ?? 1} を${verb}`);
+          this.emitHud(true);
+        } else if (msg.action === 'craft_all_ingots') {
+          const total = Math.max(1, msg.count ?? 1);
+          this.grantSkillXp('crafting', Math.min(40, total * 2));
+          this.audio.playCraftChime();
+          this.showToast(
+            msg.summary
+              ? `インゴット一括製作: ${msg.summary} (計${total}個)`
+              : `インゴットを計${total}個精錬しました`,
+          );
+          this.emitHud(true);
+        } else if (msg.action === 'reinforce') {
+          this.grantSkillXp('crafting', 5);
+          this.audio.playCraftChime();
+          const name = msg.label ?? (msg.itemId ? getItemDef(msg.itemId)?.name ?? msg.itemId : '装備');
+          this.showToast(`${name} を補強 (+15%性能 / 耐久200%)`);
+          this.emitHud(true);
+        } else if (msg.action === 'use_item') {
+          if (msg.cookedData) {
+            const activeBuff = createActiveFoodBuff(msg.cookedData);
+            if (activeBuff) {
+              this.player.activeFoodBuff = activeBuff;
+            }
+          }
+          const hungerGain = msg.hungerGain ?? 0;
+          if (hungerGain > 0) {
+            this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + hungerGain);
+          }
+          this.invalidatePlayerStats();
+          this.audio.playPickup();
+          const label = msg.label ?? (msg.itemId ? getItemDef(msg.itemId)?.name ?? msg.itemId : 'アイテム');
+          const hpHeal = msg.hpHeal ?? 0;
+          const permGained = msg.permGained ?? 0;
+          const permMsg = permGained > 0 ? ` / 永続最大HP +${permGained}` : '';
+          this.showToast(`${label}を使用 (HP +${hpHeal} / 満腹 +${hungerGain}${permMsg})`);
+          this.emitHud(true);
+        }
         break;
       }
       case 'player_left': {
@@ -2302,6 +2448,7 @@ export class GameEngine {
     this.socketedCoreIds.clear();
     this.unlockedSoulIds.clear();
     this.activeSoulIds.clear();
+    this.invalidatePlayerStats();
     this.greatBarrierUnlocked = false;
     this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0, xpAwarded: false };
     this.automation.clear();
@@ -2340,6 +2487,7 @@ export class GameEngine {
         this.netClient.send({ type: 'respawn' });
       }
       this.onlineSelfDead = false;
+      this.onlineRespawnPendingUntilMs = performance.now() + 2500;
       this.onlineLastBlockSent = false;
       this.player.invulnTimer = 2.0;
       this.dashState = createInitialDashState();
@@ -2468,8 +2616,91 @@ export class GameEngine {
     this.emitHud(true);
   }
 
-  private getPlayerStats() {
-    return computePlayerStats(this.player, Array.from(this.activeSoulIds));
+  private invalidatePlayerStats(): void {
+    this.statsMutationVersion++;
+    this.cachedPlayerStats = null;
+    this.cachedActiveSoulIdsArr = Array.from(this.activeSoulIds);
+  }
+
+  private getPlayerStats(): ComputedPlayerStats {
+    const p = this.player;
+    const heldIdx = p.selectedHotbarIndex;
+    const heldSlot = p.hotbar[heldIdx] ?? null;
+    const heldDur = heldSlot?.durability;
+    const heldReinf = Boolean(heldSlot?.reinforced);
+    const loadoutIdx = p.activeLoadoutIndex;
+    const loadout = getActiveLoadout(p);
+    const hungerInt = Math.floor(p.hunger);
+    const e0 = loadout.helmet;
+    const e1 = loadout.chest;
+    const e2 = loadout.legs;
+    const e3 = loadout.offhand;
+    const e4 = loadout.ring1;
+    const e5 = loadout.ring2;
+    const equipDurSum =
+      (e0?.durability ?? -1) +
+      (e1?.durability ?? -1) * 3 +
+      (e2?.durability ?? -1) * 7 +
+      (e3?.durability ?? -1) * 13 +
+      (e4?.durability ?? -1) * 19 +
+      (e5?.durability ?? -1) * 29;
+    const equipReinfMask =
+      (e0?.reinforced ? 1 : 0) |
+      (e1?.reinforced ? 2 : 0) |
+      (e2?.reinforced ? 4 : 0) |
+      (e3?.reinforced ? 8 : 0) |
+      (e4?.reinforced ? 16 : 0) |
+      (e5?.reinforced ? 32 : 0);
+
+    if (
+      this.cachedPlayerStats &&
+      this.cachedStatsVer === this.statsMutationVersion &&
+      this.cachedStatsHotbarIdx === heldIdx &&
+      this.cachedStatsLoadoutIdx === loadoutIdx &&
+      this.cachedStatsHeldSlot === heldSlot &&
+      this.cachedStatsHeldDur === heldDur &&
+      this.cachedStatsHeldReinf === heldReinf &&
+      this.cachedStatsLoadoutRef === loadout &&
+      this.cachedStatsEq0 === e0 &&
+      this.cachedStatsEq1 === e1 &&
+      this.cachedStatsEq2 === e2 &&
+      this.cachedStatsEq3 === e3 &&
+      this.cachedStatsEq4 === e4 &&
+      this.cachedStatsEq5 === e5 &&
+      this.cachedStatsEquipDurSum === equipDurSum &&
+      this.cachedStatsEquipReinfMask === equipReinfMask &&
+      this.cachedStatsHungerInt === hungerInt &&
+      this.cachedStatsPermHp === p.permanentMaxHpBonus &&
+      this.cachedStatsFoodBuff === p.activeFoodBuff &&
+      this.cachedActiveSoulIdsArr.length === this.activeSoulIds.size
+    ) {
+      return this.cachedPlayerStats;
+    }
+
+    if (this.cachedActiveSoulIdsArr.length !== this.activeSoulIds.size) {
+      this.cachedActiveSoulIdsArr = Array.from(this.activeSoulIds);
+    }
+    const stats = computePlayerStats(p, this.cachedActiveSoulIdsArr);
+    this.cachedPlayerStats = stats;
+    this.cachedStatsVer = this.statsMutationVersion;
+    this.cachedStatsHotbarIdx = heldIdx;
+    this.cachedStatsLoadoutIdx = loadoutIdx;
+    this.cachedStatsHeldSlot = heldSlot;
+    this.cachedStatsHeldDur = heldDur;
+    this.cachedStatsHeldReinf = heldReinf;
+    this.cachedStatsLoadoutRef = loadout;
+    this.cachedStatsEq0 = e0;
+    this.cachedStatsEq1 = e1;
+    this.cachedStatsEq2 = e2;
+    this.cachedStatsEq3 = e3;
+    this.cachedStatsEq4 = e4;
+    this.cachedStatsEq5 = e5;
+    this.cachedStatsEquipDurSum = equipDurSum;
+    this.cachedStatsEquipReinfMask = equipReinfMask;
+    this.cachedStatsHungerInt = hungerInt;
+    this.cachedStatsPermHp = p.permanentMaxHpBonus;
+    this.cachedStatsFoodBuff = p.activeFoodBuff;
+    return stats;
   }
 
   private readSlot(ref: SlotLocationRef): InventorySlot | null {
@@ -2718,6 +2949,7 @@ export class GameEngine {
     this.player.meleeXp = this.player.skills.melee.xp;
 
     if (res.leveledUp) {
+      this.invalidatePlayerStats();
       const def = getSkillDef(skillId);
       const stats = this.getPlayerStats();
       this.player.maxHp = stats.maxHp;
@@ -2733,6 +2965,7 @@ export class GameEngine {
       if (res.reason) this.showToast(res.reason);
       return;
     }
+    this.invalidatePlayerStats();
     const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
@@ -2763,6 +2996,7 @@ export class GameEngine {
       nearbyChests,
       this.pouches,
     );
+    this.invalidatePlayerStats();
     const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
@@ -2966,21 +3200,7 @@ export class GameEngine {
       });
       if (!sent) {
         this.showToast('サーバーへ接続中です');
-        return;
       }
-      if (slot.cookedData) {
-        const activeBuff = createActiveFoodBuff(slot.cookedData);
-        if (activeBuff) {
-          this.player.activeFoodBuff = activeBuff;
-        }
-        this.player.hunger = Math.min(
-          this.player.maxHunger,
-          this.player.hunger + slot.cookedData.hungerRestore,
-        );
-      } else if (def.hungerRestore) {
-        this.player.hunger = Math.min(this.player.maxHunger, this.player.hunger + def.hungerRestore);
-      }
-      this.emitHud(true);
       return;
     }
 
@@ -3171,11 +3391,8 @@ export class GameEngine {
         recipeId,
         count: actualReq,
       });
-      if (sent) {
-        this.grantSkillXp('crafting', Math.min(40, actualReq * 3));
-        const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
-        this.audio.playCraftChime();
-        this.showToast(`${outName} ×${recipe.outputCount * actualReq} を製作しました`);
+      if (!sent) {
+        this.showToast('サーバーへ接続中です');
       }
       return;
     }
@@ -3220,10 +3437,8 @@ export class GameEngine {
         return;
       }
       const sent = this.netClient.send({ type: 'craft_all_ingots' });
-      if (sent) {
-        this.grantSkillXp('crafting', 6);
-        this.audio.playCraftChime();
-        this.showToast('手持ち鉱石のインゴット一括精錬をリクエストしました');
+      if (!sent) {
+        this.showToast('サーバーへ接続中です');
       }
       return;
     }
@@ -3264,11 +3479,8 @@ export class GameEngine {
         return;
       }
       const sent = this.netClient.send({ type: 'reinforce_slot', ref: onlineRef });
-      if (sent) {
-        this.grantSkillXp('crafting', 5);
-        const name = getItemDef(slot.itemId)?.name ?? slot.itemId;
-        this.audio.playCraftChime();
-        this.showToast(`${name} の補強をリクエストしました`);
+      if (!sent) {
+        this.showToast('サーバーへ接続中です');
       }
       return;
     }
@@ -3402,6 +3614,10 @@ export class GameEngine {
   }
 
   public buildDemoFactory(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではデモ工場の自動構築は利用できません');
+      return;
+    }
     // Build a complete live automated mining -> smelting -> chest factory beside the Sanctuary (x=6..13, y=-5..-2)
     this.ensureChunksAround(9, -4, true);
     const clearFloor = (tx: number, ty: number) => {
@@ -3512,6 +3728,10 @@ export class GameEngine {
   // ===== PHASE 5 PUBLIC APIs: Pouches, 7-Species Ranching, Bombs & Boss Souls =====
 
   public storeToPouches(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは専用ポーチは利用できません');
+      return;
+    }
     const moved = storeMatchingItemsToPouches(this.player, this.pouches);
     if (moved > 0) {
       this.markMetaDirty();
@@ -3524,6 +3744,10 @@ export class GameEngine {
   }
 
   public upgradePouch(kind: PouchKind): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは専用ポーチ拡張は利用できません');
+      return;
+    }
     const nearbyChests = this.getNearbyChestsForCrafting();
     const res = upgradePouchTier(this.pouches, kind, this.player, nearbyChests);
     if (res.ok && res.nextTier) {
@@ -3550,6 +3774,7 @@ export class GameEngine {
       this.activeSoulIds.add(soulId);
       this.showToast(`${boss?.soulName ?? '巨人の魂'} をONにしました!`);
     }
+    this.invalidatePlayerStats();
     const stats = this.getPlayerStats();
     this.player.maxHp = stats.maxHp;
     this.player.hp = Math.min(this.player.hp, stats.maxHp);
@@ -3578,6 +3803,10 @@ export class GameEngine {
   }
 
   public buildDemoRanchBesideSanctuary(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではデモ牧場の自動構築は利用できません');
+      return;
+    }
     const anchorX = -8;
     const anchorY = 7;
     this.ensureChunksAround(anchorX, anchorY, true);
@@ -4070,6 +4299,7 @@ export class GameEngine {
       this.socketedCoreIds = nextSocketedCoreIds;
       this.unlockedSoulIds = nextUnlockedSoulIds;
       this.activeSoulIds = nextActiveSoulIds;
+      this.invalidatePlayerStats();
       this.greatBarrierUnlocked = nextGreatBarrierUnlocked;
       this.pouches = nextPouches;
       this.cattleData = nextCattleData;
@@ -4360,6 +4590,14 @@ export class GameEngine {
           }
         } else {
           this.simTimeSec += dt;
+          if (this.player.activeFoodBuff) {
+            this.player.activeFoodBuff.remainingSec -= dt;
+            if (this.player.activeFoodBuff.remainingSec <= 0) {
+              this.player.activeFoodBuff = null;
+              this.invalidatePlayerStats();
+              this.emitHud(false);
+            }
+          }
         }
       }
       this.handlePointerAimAndActions(dt);
@@ -4429,6 +4667,7 @@ export class GameEngine {
     this.renderer.updateProjectiles(
       this.playMode === 'online' ? this.onlineProjectiles : this.combat.projectiles,
       this.playMode === 'online' ? 1 : interpAlpha,
+      dt,
     );
     this.renderer.updateAutomation(
       this.automation.devices,
@@ -4619,7 +4858,8 @@ export class GameEngine {
       // Advance dash at the exact same 20Hz step (LOGIC_DT) as WorldSimulation
       // so client prediction and server dash duration match 1:1 with zero rubber-banding.
       const prevCooldownActive = this.dashState.cooldownTimer > 0;
-      const dashStep = stepDash(this.dashState, LOGIC_DT, ONLINE_PLAYER_SPEED, DASH_CONFIG);
+      const baseOnlineSpeed = ONLINE_PLAYER_SPEED * this.onlineSelfMoveSpeedMult;
+      const dashStep = stepDash(this.dashState, LOGIC_DT, baseOnlineSpeed, DASH_CONFIG);
       if (dashStep.isDashing && dashStep.emitAfterimage) {
         this.renderer.spawnParticles(this.player.x, 0.3, this.player.y, '#cbd5e1', 3, 1.4);
       }
@@ -4630,10 +4870,10 @@ export class GameEngine {
       const activeMoveX = dashStep.isDashing ? this.dashState.dirX : move.x;
       const activeMoveY = dashStep.isDashing ? this.dashState.dirY : move.y;
       const stepSpeed = dashStep.isDashing
-        ? ONLINE_PLAYER_SPEED * ONLINE_DASH_SPEED_MULTIPLIER
+        ? baseOnlineSpeed * ONLINE_DASH_SPEED_MULTIPLIER
         : this.player.blocking
-          ? ONLINE_PLAYER_SPEED * ONLINE_BLOCK_SPEED_MULTIPLIER
-          : ONLINE_PLAYER_SPEED;
+          ? baseOnlineSpeed * ONLINE_BLOCK_SPEED_MULTIPLIER
+          : baseOnlineSpeed;
 
       if (Math.hypot(activeMoveX, activeMoveY) > 0.05) {
         this.player.facingX = activeMoveX;
@@ -5233,9 +5473,37 @@ export class GameEngine {
       }
 
       if (this.actionCooldownSec <= 0) {
-        const attacked = this.combat.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
-        if (!attacked && tapInReach) {
-          this.performMiningAt(tapPt.tx, tapPt.ty);
+        if (this.playMode === 'online') {
+          if (!this.onlineSelfDead) {
+            const isHoldingWeapon = heldItem?.category === 'weapon';
+            const nearOnlineEnemy = this.onlineEnemies.some(
+              (e) =>
+                e.state !== 'dying' &&
+                (Math.hypot(e.x - tapPt.wx, e.y - tapPt.wz) <= e.radius + 1.6 ||
+                  Math.hypot(e.x - this.player.x, e.y - this.player.y) <= e.radius + 2.2),
+            );
+            if (isHoldingWeapon || nearOnlineEnemy) {
+              this.netClient.send({
+                type: 'attack',
+                aimX: tapPt.wx,
+                aimY: tapPt.wz,
+                itemId: heldItem?.id,
+              });
+              this.actionCooldownSec = Math.max(
+                0.18,
+                (heldItem?.attackCooldownMs ?? 340) / 1000,
+              );
+              this.player.swingDuration = 0.22;
+              this.player.swingTimer = 0.22;
+            } else if (tapInReach) {
+              this.performMiningAt(tapPt.tx, tapPt.ty);
+            }
+          }
+        } else {
+          const attacked = this.combat.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
+          if (!attacked && tapInReach) {
+            this.performMiningAt(tapPt.tx, tapPt.ty);
+          }
         }
       }
       return;
@@ -5265,9 +5533,7 @@ export class GameEngine {
         aimRange: heldItem?.isRanged ? 10.5 : (heldItem?.attackRange ?? 2.4),
         miningReach: MINING_CONFIG.baseMiningReachTiles,
         preferCombat: isWeapon,
-        enemies: (this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies)
-          .filter((e) => e.state !== 'dying')
-          .map((e) => ({ x: e.x, y: e.y, radius: e.radius })),
+        enemies: this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies,
         isMineableWallAt: isMineableTarget,
       });
     };
@@ -5930,6 +6196,22 @@ export class GameEngine {
         return true;
       }
 
+      // 2.5–2.7 Local-only facilities (Cooking Pot, Automation, Fish Trap, Ranching)
+      if (
+        this.playMode === 'online' &&
+        (ovId === OverlayId.CookingPot ||
+          ovId === OverlayId.Lever ||
+          ovId === OverlayId.KineticDynamo ||
+          ovId === OverlayId.RobotArm ||
+          ovId === OverlayId.FishTrap ||
+          ovId === OverlayId.FeedingTrough)
+      ) {
+        if (!options.silentFail) {
+          this.showToast('この設備の操作は現在ソロプレイ専用です');
+        }
+        return true;
+      }
+
       // 2.5 Interact with Cooking Pot (Phase 3)
       if (ovId === OverlayId.CookingPot) {
         this.setActiveModal('cooking');
@@ -6036,6 +6318,12 @@ export class GameEngine {
 
     // Bomb deployment via right-click / secondary button as well (blocked inside solid walls)
     if (item.category === 'bomb' && item.bombRadius) {
+      if (this.playMode === 'online') {
+        if (!options.silentFail) {
+          this.showToast('オンラインモードでは爆弾は現在利用できません');
+        }
+        return false;
+      }
       if (getWallId(cell) !== WallId.None) {
         if (!options.silentFail) {
           this.showToast('壁の中には爆弾を設置できません');
@@ -6538,10 +6826,16 @@ export class GameEngine {
       nearbyChestCount: this.cachedNearbyChestCount,
       hp: Math.round(this.player.hp),
       maxHp: this.playMode === 'online' ? Math.round(this.player.maxHp) : Math.round(stats.maxHp),
-      armorTotal: stats.armor,
+      armorTotal:
+        this.playMode === 'online' && this.onlineSelfArmor !== null
+          ? Math.round(this.onlineSelfArmor)
+          : stats.armor,
       attackTotal: stats.weaponDamage,
       miningPowerTotal,
-      blockReductionPct: Math.round(stats.blockReduction * 100),
+      blockReductionPct:
+        this.playMode === 'online' && this.onlineSelfBlockReduction !== null
+          ? Math.round(this.onlineSelfBlockReduction * 100)
+          : Math.round(stats.blockReduction * 100),
       blocking: this.player.blocking,
       hunger: Math.round(this.player.hunger),
       maxHunger: Math.round(this.player.maxHunger),
@@ -6627,18 +6921,24 @@ export class GameEngine {
       workerQueueMs: Number(this.lastWorkerMs.toFixed(1)),
       timeScale: this.timeScale,
       isSoftwareGl: this.renderer.isSoftwareGl,
-      activeEnemies: this.combat.getActiveEnemyCount(),
+      activeEnemies:
+        this.playMode === 'online'
+          ? this.onlineEnemies.filter((e) => e.state !== 'dying').length
+          : this.combat.getActiveEnemyCount(),
     });
   }
 
   public dispose(): void {
     this.destroyed = true;
-    this.clearOnlineInventorySyncTimer();
     this.netClient.disconnect();
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('pagehide', this.handlePageHide);
     cancelAnimationFrame(this.frameHandle);
     clearTimeout(this.frameHandle);
+    for (const pendingReq of this.pendingWorkerRequests.values()) {
+      pendingReq.reject(new Error('GameEngine disposed'));
+    }
+    this.pendingWorkerRequests.clear();
     if (this.pendingGlSync) {
       try {
         const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;

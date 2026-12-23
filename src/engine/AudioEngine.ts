@@ -194,8 +194,21 @@ export class AudioEngine {
   private handleVisibility = () => {
     this.tabHidden = document.hidden;
     this.applyGain();
+    this.syncContextState();
     this.syncBgmScheduler();
   };
+
+  private syncContextState(): void {
+    if (!this.ctx) return;
+    const shouldSuspend = this.muted || this.tabHidden;
+    if (shouldSuspend) {
+      if (this.ctx.state === 'running') {
+        void this.ctx.suspend().catch(() => {});
+      }
+    } else if (this.unlocked && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  }
 
   public unlock(): void {
     if (this.unlocked) {
@@ -408,6 +421,7 @@ export class AudioEngine {
   public setMuted(muted: boolean): void {
     this.muted = muted;
     this.applyGain();
+    this.syncContextState();
     this.syncBgmScheduler();
   }
 

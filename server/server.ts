@@ -33,6 +33,7 @@ export interface CreateServerOptions {
   attachVite?: boolean;
   registerSignalHandlers?: boolean;
   allowedOrigins?: string;
+  trustProxy?: boolean;
   sessionOptions?: WorldSessionManagerOptions;
 }
 
@@ -97,6 +98,31 @@ export function isAllowedWebSocketOrigin(
   return false;
 }
 
+/**
+ * Resolves the client IP for rate limiting. By default ignores x-forwarded-for to prevent
+ * header spoofing; when TRUST_PROXY=1 / true (or trustProxy option) is enabled behind a
+ * trusted reverse proxy, extracts the left-most client IP from x-forwarded-for.
+ */
+export function resolveClientIp(
+  req: Pick<http.IncomingMessage, 'headers' | 'socket'>,
+  trustProxy?: boolean,
+  envTrustProxy = process.env.TRUST_PROXY,
+): string {
+  const shouldTrustProxy =
+    trustProxy ?? (envTrustProxy === '1' || envTrustProxy === 'true');
+  if (shouldTrustProxy) {
+    const rawFwd = req.headers?.['x-forwarded-for'];
+    const headerVal = Array.isArray(rawFwd) ? rawFwd[0] : rawFwd;
+    if (typeof headerVal === 'string') {
+      const firstIp = headerVal.split(',')[0]?.trim() ?? '';
+      if (firstIp.length > 0 && firstIp.length <= 64 && !/[\u0000-\u001f\u007f\s]/.test(firstIp)) {
+        return firstIp;
+      }
+    }
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
 export async function createAbyssalServer(
   options: CreateServerOptions = {},
 ): Promise<AbyssalServerInstance> {
@@ -109,6 +135,11 @@ export async function createAbyssalServer(
     dbPath: options.dbPath,
     baseDataDir: options.baseDataDir,
   });
+  try {
+    await repo.hydrateFromCloud();
+  } catch (err) {
+    console.error('[AbyssalServer] Cloud hydration failed, continuing with local SQLite:', err);
+  }
   const simulation = new WorldSimulation(repo, options.seed ?? DEFAULT_ONLINE_SEED);
   const sessions = new WorldSessionManager(repo, simulation, options.sessionOptions);
 
@@ -181,7 +212,7 @@ export async function createAbyssalServer(
   });
 
   wss.on('connection', (ws, req) => {
-    const clientIp = req.socket?.remoteAddress || 'unknown';
+    const clientIp = resolveClientIp(req, options.trustProxy);
     sessions.handleConnection(ws, clientIp);
   });
 
@@ -193,7 +224,7 @@ export async function createAbyssalServer(
   let shutdownPromise: Promise<void> | null = null;
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
-    shutdownPromise = new Promise<void>((resolve) => {
+    shutdownPromise = (async () => {
       clearInterval(heartbeatTimer);
       simulation.stop();
       sessions.shutdown();
@@ -202,19 +233,26 @@ export async function createAbyssalServer(
       } catch (err) {
         console.error('[AbyssalServer] Flush failed during shutdown:', err);
       }
-      wss.close(() => {
-        const closeable = httpServer as http.Server & {
-          closeIdleConnections?: () => void;
-          closeAllConnections?: () => void;
-        };
-        closeable.closeIdleConnections?.();
-        httpServer.close(() => {
-          repo.close();
-          resolve();
+      try {
+        await repo.flushCloudPending(4500);
+      } catch (err) {
+        console.error('[AbyssalServer] Cloud Firestore flush failed during shutdown:', err);
+      }
+      await new Promise<void>((resolve) => {
+        wss.close(() => {
+          const closeable = httpServer as http.Server & {
+            closeIdleConnections?: () => void;
+            closeAllConnections?: () => void;
+          };
+          closeable.closeIdleConnections?.();
+          httpServer.close(() => {
+            repo.close();
+            resolve();
+          });
+          closeable.closeAllConnections?.();
         });
-        closeable.closeAllConnections?.();
       });
-    });
+    })();
     return shutdownPromise;
   };
 

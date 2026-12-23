@@ -1,4 +1,4 @@
-import { TileLookupFn, stepPlayerPositionShared } from '../../shared/collision';
+import { DoorOpenLookupFn, TileLookupFn, stepPlayerPositionShared } from '../../shared/collision';
 import { ONLINE_PLAYER_RADIUS } from '../../shared/constants';
 
 export interface PredictedInputRecord {
@@ -45,6 +45,7 @@ export class PredictionBuffer {
     dt: number,
     speed: number,
     getTile: TileLookupFn,
+    isDoorOpenAt?: DoorOpenLookupFn,
   ): { seq: number; x: number; y: number } {
     const seq = this.nextSeq++;
     const entry: PredictedInputRecord = { seq, moveX, moveY, dt, speed };
@@ -59,6 +60,7 @@ export class PredictionBuffer {
       { moveX, moveY, dt, speed },
       getTile,
       ONLINE_PLAYER_RADIUS,
+      isDoorOpenAt,
     );
     return { seq, x: res.x, y: res.y };
   }
@@ -75,6 +77,7 @@ export class PredictionBuffer {
     lastProcessedSeq: number,
     getTile: TileLookupFn,
     blend = 0.35,
+    isDoorOpenAt?: DoorOpenLookupFn,
   ): ReconcileResult {
     // Discard inputs already processed by the server
     let dropCount = 0;
@@ -99,6 +102,7 @@ export class PredictionBuffer {
         },
         getTile,
         ONLINE_PLAYER_RADIUS,
+        isDoorOpenAt,
       );
       authX = stepped.x;
       authY = stepped.y;

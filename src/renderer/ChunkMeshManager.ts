@@ -43,6 +43,7 @@ interface SectorVisual {
   bUvTop: Float32Array;
   propMeshes: THREE.Object3D[];
   flameMeshes: FlameEntry[];
+  propSignature: string;
 }
 
 interface ChunkVisual {
@@ -809,6 +810,7 @@ export class ChunkMeshManager {
       bUvTop,
       propMeshes: [],
       flameMeshes: [],
+      propSignature: '',
     };
   }
 
@@ -818,12 +820,29 @@ export class ChunkMeshManager {
     const localStartX = sx * SECTOR_SIZE;
     const localStartY = sy * SECTOR_SIZE;
 
-    // Detach only this sector's previous 3D composite props
-    for (let i = 0; i < sector.propMeshes.length; i++) {
-      sector.group.remove(sector.propMeshes[i]);
+    // Compute lightweight signature of composite 3D prop tiles so wall damage ticks skip prop recreation
+    let propSig = '';
+    for (let dy = 0; dy < SECTOR_SIZE; dy++) {
+      const rowBase = (localStartY + dy) * CHUNK_SIZE + localStartX;
+      for (let dx = 0; dx < SECTOR_SIZE; dx++) {
+        const cell = chunk.cells[rowBase + dx];
+        if (getWallId(cell) === WallId.None) {
+          const ov = getOverlayId(cell);
+          if (ov !== OverlayId.None && ov !== OverlayId.WoodBridge) {
+            propSig += `${dx},${dy}:${ov};`;
+          }
+        }
+      }
     }
-    sector.propMeshes.length = 0;
-    sector.flameMeshes.length = 0;
+    const rebuildProps = propSig !== sector.propSignature;
+    if (rebuildProps) {
+      sector.propSignature = propSig;
+      for (let i = 0; i < sector.propMeshes.length; i++) {
+        sector.group.remove(sector.propMeshes[i]);
+      }
+      sector.propMeshes.length = 0;
+      sector.flameMeshes.length = 0;
+    }
 
     const { gUvTop, gUvFront, gUvOverlay, gEmissive, wUvTop, wUvFront, wUvOverlay, wEmissive, bUvTop } = sector;
     gUvOverlay.fill(0);
@@ -884,7 +903,7 @@ export class ChunkMeshManager {
           sector.overlayMesh.setMatrixAt(bi, _mat4);
           bUvTop.set(this.atlas.getUvRect(bridgeDef.atlasTile), bi * 4);
           bi++;
-        } else if (overlayId === OverlayId.Torch) {
+        } else if (rebuildProps && overlayId === OverlayId.Torch) {
           const torch = this.createCompositeTorch(wx, wz);
           sector.group.add(torch);
           sector.propMeshes.push(torch);
@@ -899,15 +918,15 @@ export class ChunkMeshManager {
               z: torch.position.z,
             });
           }
-        } else if (overlayId === OverlayId.GlowMushroom) {
+        } else if (rebuildProps && overlayId === OverlayId.GlowMushroom) {
           const mush = this.createCompositeMushroom(wx, wz);
           sector.group.add(mush);
           sector.propMeshes.push(mush);
-        } else if (overlayId === OverlayId.WoodenChest) {
+        } else if (rebuildProps && overlayId === OverlayId.WoodenChest) {
           const chest = this.createCompositeChest(wx, wz);
           sector.group.add(chest);
           sector.propMeshes.push(chest);
-        } else if (overlayId === OverlayId.Furnace) {
+        } else if (rebuildProps && overlayId === OverlayId.Furnace) {
           const furn = this.createCompositeFurnace(wx, wz);
           sector.group.add(furn);
           sector.propMeshes.push(furn);
@@ -922,7 +941,7 @@ export class ChunkMeshManager {
               z: furn.position.z,
             });
           }
-        } else if (overlayId === OverlayId.ReinforceBench) {
+        } else if (rebuildProps && overlayId === OverlayId.ReinforceBench) {
           const rb = this.createCompositeReinforceBench(wx, wz);
           sector.group.add(rb);
           sector.propMeshes.push(rb);
@@ -938,6 +957,7 @@ export class ChunkMeshManager {
             });
           }
         } else if (
+          rebuildProps &&
           overlayId >= OverlayId.WorkbenchBasic &&
           overlayId <= OverlayId.WorkbenchSolar
         ) {
@@ -945,7 +965,7 @@ export class ChunkMeshManager {
           const wb = this.createCompositeWorkbench(wx, wz, overlayId, ovDef?.baseHex ?? '#a87744');
           sector.group.add(wb);
           sector.propMeshes.push(wb);
-        } else if (overlayId === OverlayId.CookingPot) {
+        } else if (rebuildProps && overlayId === OverlayId.CookingPot) {
           const pot = this.createCompositeCookingPot(wx, wz);
           sector.group.add(pot);
           sector.propMeshes.push(pot);
@@ -960,11 +980,11 @@ export class ChunkMeshManager {
               z: pot.position.z,
             });
           }
-        } else if (overlayId === OverlayId.FeedingTrough) {
+        } else if (rebuildProps && overlayId === OverlayId.FeedingTrough) {
           const trough = this.createCompositeFeedingTrough(wx, wz);
           sector.group.add(trough);
           sector.propMeshes.push(trough);
-        } else if (overlayId === OverlayId.HardenedSap) {
+        } else if (rebuildProps && overlayId === OverlayId.HardenedSap) {
           const sap = this.createCompositeHardenedSap(wx, wz);
           sector.group.add(sap);
           sector.propMeshes.push(sap);
@@ -996,10 +1016,12 @@ export class ChunkMeshManager {
       (sector.overlayMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
     }
 
-    if (sector.flameMeshes.length > 0) {
-      this.sectorsWithFlames.add(sector);
-    } else {
-      this.sectorsWithFlames.delete(sector);
+    if (rebuildProps) {
+      if (sector.flameMeshes.length > 0) {
+        this.sectorsWithFlames.add(sector);
+      } else {
+        this.sectorsWithFlames.delete(sector);
+      }
     }
   }
 

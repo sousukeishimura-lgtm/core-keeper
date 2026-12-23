@@ -218,6 +218,19 @@ export class WorldSessionManager {
 
   public sendJson(ws: WebSocket, msg: ServerToClientMessage): void {
     if (ws.readyState !== ws.OPEN) return;
+    const buffered = ws.bufferedAmount ?? 0;
+    if (buffered > 4 * 1024 * 1024) {
+      try {
+        ws.close(1008, 'Slow consumer');
+      } catch {
+        // Ignore
+      }
+      this.handleDisconnect(ws);
+      return;
+    }
+    if (buffered > 1024 * 1024 && msg.type === 'state_snapshot') {
+      return;
+    }
     try {
       ws.send(JSON.stringify(msg));
     } catch {
@@ -357,11 +370,6 @@ export class WorldSessionManager {
       return;
     }
 
-    if (msg.type === 'sync_inventory') {
-      this.simulation.syncPlayerInventory(session.playerId, msg.inventoryState);
-      return;
-    }
-
     if (msg.type === 'select_hotbar') {
       if (typeof msg.index === 'number' && Number.isInteger(msg.index)) {
         this.simulation.handleSelectHotbar(session.playerId, msg.index);
@@ -488,6 +496,7 @@ export class WorldSessionManager {
     }
 
     if (msg.type === 'chat') {
+      if (typeof msg.text !== 'string' || msg.text.length === 0 || msg.text.length > 512) return;
       this.simulation.handleChat(session.playerId, msg.text, nowMs);
       return;
     }
@@ -498,11 +507,21 @@ export class WorldSessionManager {
     }
 
     if (msg.type === 'warp_arena') {
+      if (typeof msg.bossId !== 'string' || msg.bossId.length === 0 || msg.bossId.length > 64) {
+        return;
+      }
       this.simulation.handleWarpArena(session.playerId, msg.bossId, nowMs);
       return;
     }
 
     if (msg.type === 'warp_ally') {
+      if (
+        typeof msg.targetPlayerId !== 'string' ||
+        msg.targetPlayerId.length === 0 ||
+        msg.targetPlayerId.length > 64
+      ) {
+        return;
+      }
       this.simulation.handleWarpAlly(session.playerId, msg.targetPlayerId, nowMs);
     }
   }
@@ -515,12 +534,21 @@ export class WorldSessionManager {
   ): void {
     const requestedNickname = sanitizeNickname(msg.nickname);
     const rawToken = typeof msg.token === 'string' ? msg.token.trim() : '';
+    const boundedToken = rawToken.length >= 16 && rawToken.length <= 256 ? rawToken : '';
 
     // C-2: Once authenticated, a socket may only update/rebind its own playerId;
     // it may NEVER switch to a different account or trigger new DB createPlayer calls.
     if (session.authenticated && session.playerId) {
-      if (rawToken.length >= 16) {
-        const tokenRecord = this.repo.getPlayerByToken(rawToken);
+      if (rawToken.length > 0 && !boundedToken) {
+        this.sendJson(ws, {
+          type: 'error',
+          code: 'ALREADY_AUTHENTICATED',
+          message: '接続済みソケットから別アカウントへ切替できません',
+        });
+        return;
+      }
+      if (boundedToken) {
+        const tokenRecord = this.repo.getPlayerByToken(boundedToken);
         if (!tokenRecord || tokenRecord.playerId !== session.playerId) {
           this.sendJson(ws, {
             type: 'error',
@@ -532,23 +560,28 @@ export class WorldSessionManager {
       }
       const existingRecord = this.repo.getPlayerById(session.playerId);
       if (existingRecord) {
+        // Ignore redundant same-socket re-auth when nickname is unchanged to prevent
+        // repeated 25-chunk full AOI re-serialization amplification.
+        if (!requestedNickname || requestedNickname === existingRecord.nickname) {
+          return;
+        }
         const rebound = this.simulation.rebindPlayer(
           session.playerId,
-          requestedNickname || existingRecord.nickname,
-          rawToken.length >= 16 ? rawToken : '',
+          requestedNickname,
+          boundedToken,
           (outbound) => {
             this.sendJson(ws, outbound);
           },
         );
-        if (rebound && requestedNickname) {
+        if (rebound) {
           this.repo.savePlayerImmediate(rebound.record);
         }
       }
       return;
     }
 
-    let record = rawToken.length >= 16 ? this.repo.getPlayerByToken(rawToken) : null;
-    let issuedToken = rawToken;
+    let record = boundedToken ? this.repo.getPlayerByToken(boundedToken) : null;
+    let issuedToken = boundedToken;
 
     if (record) {
       if (requestedNickname && requestedNickname !== record.nickname) {
@@ -562,6 +595,12 @@ export class WorldSessionManager {
           code: 'ACCOUNT_RATE_LIMITED',
           message: '新規キャラクター作成の回数制限に達しました。しばらくお待ちください',
         });
+        try {
+          ws.close(4003, 'Account creation rate limited');
+        } catch {
+          // Ignore
+        }
+        this.handleDisconnect(ws);
         return;
       }
       const fallbackName =
@@ -626,10 +665,13 @@ export class WorldSessionManager {
     this.rateLimiters.delete(ws);
 
     if (session.playerId) {
-      if (this.playerSockets.get(session.playerId) === ws) {
+      const currentWs = this.playerSockets.get(session.playerId);
+      if (currentWs === ws) {
         this.playerSockets.delete(session.playerId);
+        this.simulation.detachPlayer(session.playerId, Date.now());
+      } else if (!currentWs) {
+        this.simulation.detachPlayer(session.playerId, Date.now());
       }
-      this.simulation.detachPlayer(session.playerId, Date.now());
     }
 
     // When last player leaves, flush after grace period and unload idle chunks safely

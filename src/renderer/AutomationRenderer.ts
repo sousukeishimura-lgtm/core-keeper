@@ -167,8 +167,11 @@ export class AutomationRenderer {
   private conveyorCleatPool: DynamicInstancedPool;
   private allPools: DynamicInstancedPool[] = [];
   private wirePools: DynamicInstancedPool[] = [];
-  private conveyorPools: DynamicInstancedPool[] = [];
+  private conveyorStaticPools: DynamicInstancedPool[] = [];
+  private conveyorCleatPools: DynamicInstancedPool[] = [];
   private lastWireFingerprint = '';
+  private lastConveyorFingerprint = '';
+  private cachedConveyors: { wx: number; wz: number; sinY: number; cosY: number; yaw: number }[] = [];
   private hasActivePools = false;
 
   private activeDevKeys = new Set<string>();
@@ -247,6 +250,23 @@ export class AutomationRenderer {
         p.mesh.instanceMatrix.needsUpdate = true;
       }
     }
+  }
+
+  private computeConveyorFingerprint(devices: Map<string, AutomationDevice>): string {
+    let h = 2166136261 | 0;
+    let count = 0;
+    const mix = (v: number) => {
+      h ^= v;
+      h = Math.imul(h, 16777619);
+    };
+    for (const dev of devices.values()) {
+      if (dev.kind !== 'conveyor') continue;
+      count++;
+      mix(dev.tx);
+      mix(dev.ty);
+      mix(dev.dir);
+    }
+    return `${count}:${h >>> 0}`;
   }
 
   private computeWireFingerprint(devices: Map<string, AutomationDevice>): string {
@@ -590,7 +610,8 @@ export class AutomationRenderer {
         this.wireArmZPools.weak,
         this.wireArmZPools.on,
       ];
-      this.conveyorPools = [this.conveyorBedPool, this.conveyorRailPool, this.conveyorCleatPool];
+      this.conveyorStaticPools = [this.conveyorBedPool, this.conveyorRailPool];
+      this.conveyorCleatPools = [this.conveyorCleatPool];
     }
 
     const wireFingerprint = this.computeWireFingerprint(devices);
@@ -602,9 +623,16 @@ export class AutomationRenderer {
       }
     }
 
-    for (let i = 0; i < this.conveyorPools.length; i++) {
-      this.conveyorPools[i].count = 0;
+    const conveyorFingerprint = this.computeConveyorFingerprint(devices);
+    const rebuildConveyors = conveyorFingerprint !== this.lastConveyorFingerprint;
+    if (rebuildConveyors) {
+      this.lastConveyorFingerprint = conveyorFingerprint;
+      this.cachedConveyors.length = 0;
+      for (let i = 0; i < this.conveyorStaticPools.length; i++) {
+        this.conveyorStaticPools[i].count = 0;
+      }
     }
+    this.conveyorCleatPool.count = 0;
 
     // Pulse shared generator material once per frame
     const genMat = this.deviceMatPool.get('generator:on') ?? this.deviceMatPool.get('generator:off');
@@ -674,6 +702,7 @@ export class AutomationRenderer {
       }
 
       if (dev.kind === 'conveyor') {
+        if (!rebuildConveyors) continue;
         const yaw = dirToYaw(dev.dir);
         _quat.setFromAxisAngle(_upAxis, yaw);
         const cosY = Math.cos(yaw);
@@ -693,13 +722,7 @@ export class AutomationRenderer {
         _mat4.compose(_pos, _quat, _scale);
         this.pushInstance(this.conveyorRailPool, _mat4);
 
-        // 3 animated cleats along local +Z
-        for (let i = 0; i < 3; i++) {
-          const lz = -0.45 + (((i / 3 + cleatOffset) % 1) * 0.9);
-          _pos.set(wx + lz * sinY, 0.095, wz + lz * cosY);
-          _mat4.compose(_pos, _quat, _scale);
-          this.pushInstance(this.conveyorCleatPool, _mat4);
-        }
+        this.cachedConveyors.push({ wx, wz, sinY, cosY, yaw });
         continue;
       }
 
@@ -773,10 +796,27 @@ export class AutomationRenderer {
       }
     }
 
+    // Animate conveyor cleats from cached conveyor transforms only
+    for (let c = 0; c < this.cachedConveyors.length; c++) {
+      const conv = this.cachedConveyors[c];
+      _quat.setFromAxisAngle(_upAxis, conv.yaw);
+      for (let i = 0; i < 3; i++) {
+        const lz = -0.45 + (((i / 3 + cleatOffset) % 1) * 0.9);
+        _pos.set(conv.wx + lz * conv.sinY, 0.095, conv.wz + lz * conv.cosY);
+        _mat4.compose(_pos, _quat, _scale);
+        this.pushInstance(this.conveyorCleatPool, _mat4);
+      }
+    }
+
     if (rebuildWires) {
       this.flushPoolList(this.wirePools);
     }
-    this.flushPoolList(this.conveyorPools);
+    if (rebuildConveyors) {
+      this.flushPoolList(this.conveyorStaticPools);
+    }
+    if (this.cachedConveyors.length > 0 || rebuildConveyors) {
+      this.flushPoolList(this.conveyorCleatPools);
+    }
     this.hasActivePools = this.allPools.some((p) => p.count > 0);
 
     for (const [key, vis] of this.deviceVisuals.entries()) {
@@ -836,6 +876,13 @@ export class AutomationRenderer {
       pool.mesh.dispose();
     }
     this.allPools = [];
+    this.wirePools = [];
+    this.conveyorStaticPools = [];
+    this.conveyorCleatPools = [];
+    this.cachedConveyors = [];
+    this.lastWireFingerprint = '';
+    this.lastConveyorFingerprint = '';
+    this.hasActivePools = false;
 
     for (const mat of this.deviceMatPool.values()) {
       mat.dispose();

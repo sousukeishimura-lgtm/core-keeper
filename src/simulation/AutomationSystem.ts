@@ -18,6 +18,23 @@ export const DIR_DX: readonly [number, number, number, number] = [0, 1, 0, -1];
 export const DIR_DY: readonly [number, number, number, number] = [-1, 0, 1, 0];
 export const DIR_LABELS: readonly [string, string, string, string] = ['北 (↑)', '東 (→)', '南 (↓)', '西 (←)'];
 
+const VALID_DEVICE_KINDS = new Set<AutomationDeviceKind>([
+  'wire',
+  'generator',
+  'lever',
+  'pressure_plate',
+  'kinetic_dynamo',
+  'logic_circuit',
+  'cross_circuit',
+  'delay_circuit',
+  'electric_lamp',
+  'electric_door',
+  'conveyor',
+  'drill',
+  'robot_arm',
+  'fish_trap',
+]);
+
 export function tileKey(tx: number, ty: number): string {
   return `${tx},${ty}`;
 }
@@ -795,6 +812,18 @@ export class AutomationSystem {
     }
 
     const runRobotArmsBatch = (addDt: boolean) => {
+      const dropsByTile = new Map<string, DroppedItem[]>();
+      for (let i = 0; i < ctx.droppedItems.length; i++) {
+        const drop = ctx.droppedItems[i];
+        const key = tileKey(Math.floor(drop.x), Math.floor(drop.y));
+        const bucket = dropsByTile.get(key);
+        if (bucket) {
+          bucket.push(drop);
+        } else {
+          dropsByTile.set(key, [drop]);
+        }
+      }
+
       for (const dev of this.devices.values()) {
         if (dev.kind !== 'robot_arm' || dev.power <= 0) continue;
         if (addDt) {
@@ -803,7 +832,7 @@ export class AutomationSystem {
         const maxCycles = Math.floor((dev.workAccum ?? 0) / armCycle);
         let movedCount = 0;
         for (let c = 0; c < maxCycles; c++) {
-          if (this.tryRobotArmTransfer(dev, ctx, chestByTile)) {
+          if (this.tryRobotArmTransfer(dev, ctx, chestByTile, dropsByTile)) {
             movedCount++;
           } else {
             break;
@@ -943,6 +972,7 @@ export class AutomationSystem {
     arm: AutomationDevice,
     ctx: AutomationTickContext,
     chestByTile: Map<string, ChestEntity>,
+    dropsByTile: Map<string, DroppedItem[]>,
   ): boolean {
     const rearDir = oppositeDir(arm.dir);
     const px = arm.tx + DIR_DX[rearDir];
@@ -993,28 +1023,44 @@ export class AutomationSystem {
         const leftover = ctx.insertIntoChest(targetChest, itemId, 1);
         return leftover === 0;
       }
+      const prevLen = ctx.droppedItems.length;
       ctx.spawnDrop(itemId, 1, qx + 0.5, qy + 0.5);
+      for (let k = prevLen; k < ctx.droppedItems.length; k++) {
+        const spawned = ctx.droppedItems[k];
+        const sKey = tileKey(Math.floor(spawned.x), Math.floor(spawned.y));
+        const bucket = dropsByTile.get(sKey);
+        if (bucket) {
+          bucket.push(spawned);
+        } else {
+          dropsByTile.set(sKey, [spawned]);
+        }
+      }
       return true;
     };
 
     // Source 1: Dropped item strictly on pickup tile (px, py) — NEVER on arm's own tile (arm.tx, arm.ty)!
-    for (let i = 0; i < ctx.droppedItems.length; i++) {
-      const drop = ctx.droppedItems[i];
-      const dtx = Math.floor(drop.x);
-      const dty = Math.floor(drop.y);
-      if (dtx !== px || dty !== py) continue;
-      if (filter && drop.itemId !== filter) continue;
-      if (!canAcceptAtDest(drop.itemId)) continue;
+    const pickupDrops = dropsByTile.get(pKey);
+    if (pickupDrops && pickupDrops.length > 0) {
+      for (let i = 0; i < pickupDrops.length; i++) {
+        const drop = pickupDrops[i];
+        if (drop.count <= 0) continue;
+        if (filter && drop.itemId !== filter) continue;
+        if (!canAcceptAtDest(drop.itemId)) continue;
 
-      const movedId = drop.itemId;
-      if (deliverToDest(movedId)) {
-        drop.count--;
-        if (drop.count <= 0) {
-          ctx.droppedItems.splice(i, 1);
+        const movedId = drop.itemId;
+        if (deliverToDest(movedId)) {
+          drop.count--;
+          if (drop.count <= 0) {
+            pickupDrops.splice(i, 1);
+            const globalIdx = ctx.droppedItems.indexOf(drop);
+            if (globalIdx >= 0) {
+              ctx.droppedItems.splice(globalIdx, 1);
+            }
+          }
+          arm.swingAnim = 1.0;
+          arm.holdingItemId = movedId;
+          return true;
         }
-        arm.swingAnim = 1.0;
-        arm.holdingItemId = movedId;
-        return true;
       }
     }
 
@@ -1183,19 +1229,169 @@ export class AutomationSystem {
 
   public deserialize(data?: SavedAutomationData): void {
     this.clear();
-    if (!data) return;
-    for (const d of data.devices ?? []) {
-      this.devices.set(d.key, {
-        ...d,
-        delayQueue: d.delayQueue ? d.delayQueue.map((q) => ({ ...q })) : d.kind === 'delay_circuit' ? [] : undefined,
-        trapStorage: d.trapStorage ? { ...d.trapStorage } : d.kind === 'fish_trap' ? {} : undefined,
+    if (!data || typeof data !== 'object') return;
+    const rawDevices = Array.isArray(data.devices) ? data.devices : [];
+    for (const d of rawDevices) {
+      if (!d || typeof d !== 'object') continue;
+      if (!VALID_DEVICE_KINDS.has(d.kind)) continue;
+      if (typeof d.tx !== 'number' || !Number.isFinite(d.tx)) continue;
+      if (typeof d.ty !== 'number' || !Number.isFinite(d.ty)) continue;
+      const tx = Math.trunc(d.tx);
+      const ty = Math.trunc(d.ty);
+      const key = tileKey(tx, ty);
+      const rawDir = typeof d.dir === 'number' && Number.isFinite(d.dir) ? Math.trunc(d.dir) : 0;
+      const dir = (((rawDir % 4) + 4) % 4) as Direction;
+      const power =
+        typeof d.power === 'number' && Number.isFinite(d.power)
+          ? Math.max(0, Math.min(100, d.power))
+          : 0;
+      const delayQueue =
+        d.kind === 'delay_circuit'
+          ? Array.isArray(d.delayQueue)
+            ? d.delayQueue
+                .filter(
+                  (q) =>
+                    q &&
+                    typeof q === 'object' &&
+                    typeof q.remainingSec === 'number' &&
+                    Number.isFinite(q.remainingSec) &&
+                    q.remainingSec >= 0 &&
+                    typeof q.value === 'number' &&
+                    Number.isFinite(q.value),
+                )
+                .map((q) => ({
+                  remainingSec: q.remainingSec,
+                  value: Math.max(0, Math.min(100, q.value)),
+                }))
+            : []
+          : undefined;
+      let trapStorage: Record<string, number> | undefined;
+      if (d.kind === 'fish_trap') {
+        trapStorage = {};
+        if (d.trapStorage && typeof d.trapStorage === 'object' && !Array.isArray(d.trapStorage)) {
+          for (const [itemId, qty] of Object.entries(d.trapStorage)) {
+            if (typeof itemId === 'string' && itemId.length > 0 && typeof qty === 'number' && Number.isFinite(qty) && qty > 0) {
+              trapStorage[itemId] = Math.trunc(qty);
+            }
+          }
+        }
+      }
+
+      const sanitized: AutomationDevice = {
+        key,
+        kind: d.kind,
+        tx,
+        ty,
+        dir,
+        power,
+        powerNS:
+          typeof d.powerNS === 'number' && Number.isFinite(d.powerNS)
+            ? Math.max(0, Math.min(100, d.powerNS))
+            : undefined,
+        powerEW:
+          typeof d.powerEW === 'number' && Number.isFinite(d.powerEW)
+            ? Math.max(0, Math.min(100, d.powerEW))
+            : undefined,
+        leverOn: typeof d.leverOn === 'boolean' ? d.leverOn : undefined,
+        platePressed: typeof d.platePressed === 'boolean' ? d.platePressed : undefined,
+        pulseTimer:
+          typeof d.pulseTimer === 'number' && Number.isFinite(d.pulseTimer) && d.pulseTimer >= 0
+            ? d.pulseTimer
+            : undefined,
+        delaySec:
+          typeof d.delaySec === 'number' && Number.isFinite(d.delaySec) && d.delaySec > 0
+            ? d.delaySec
+            : undefined,
+        delayQueue,
+        delayOutput:
+          typeof d.delayOutput === 'number' && Number.isFinite(d.delayOutput)
+            ? Math.max(0, Math.min(100, d.delayOutput))
+            : undefined,
+        workAccum:
+          typeof d.workAccum === 'number' && Number.isFinite(d.workAccum) && d.workAccum >= 0
+            ? d.workAccum
+            : undefined,
+        wallProgress:
+          typeof d.wallProgress === 'number' && Number.isFinite(d.wallProgress) && d.wallProgress >= 0
+            ? d.wallProgress
+            : undefined,
+        filterItemId:
+          typeof d.filterItemId === 'string' && d.filterItemId.length > 0 ? d.filterItemId : null,
+        holdingItemId:
+          typeof d.holdingItemId === 'string' && d.holdingItemId.length > 0 ? d.holdingItemId : null,
+        swingAnim:
+          typeof d.swingAnim === 'number' && Number.isFinite(d.swingAnim)
+            ? Math.max(0, Math.min(1, d.swingAnim))
+            : undefined,
+        trapStorage,
+      };
+      this.devices.set(key, sanitized);
+    }
+
+    const rawBoulders = Array.isArray(data.boulders) ? data.boulders : [];
+    for (const b of rawBoulders) {
+      if (!b || typeof b !== 'object') continue;
+      if (typeof b.tx !== 'number' || !Number.isFinite(b.tx)) continue;
+      if (typeof b.ty !== 'number' || !Number.isFinite(b.ty)) continue;
+      if (typeof b.oreItemId !== 'string' || b.oreItemId.length === 0) continue;
+      const tx = Math.trunc(b.tx);
+      const ty = Math.trunc(b.ty);
+      const key = tileKey(tx, ty);
+      const maxReserve =
+        typeof b.maxReserve === 'number' && Number.isFinite(b.maxReserve) && b.maxReserve > 0
+          ? Math.trunc(b.maxReserve)
+          : AUTOMATION_CONFIG.boulder.maxReserve;
+      const remaining =
+        typeof b.remaining === 'number' && Number.isFinite(b.remaining)
+          ? Math.max(0, Math.min(maxReserve, Math.trunc(b.remaining)))
+          : maxReserve;
+      this.boulders.set(key, {
+        key,
+        tx,
+        ty,
+        oreItemId: b.oreItemId,
+        remaining,
+        maxReserve,
       });
     }
-    for (const b of data.boulders ?? []) {
-      this.boulders.set(b.key, { ...b });
-    }
-    for (const f of data.furnaces ?? []) {
-      this.furnaces.set(f.key, { ...f });
+
+    const rawFurnaces = Array.isArray(data.furnaces) ? data.furnaces : [];
+    for (const f of rawFurnaces) {
+      if (!f || typeof f !== 'object') continue;
+      if (typeof f.tx !== 'number' || !Number.isFinite(f.tx)) continue;
+      if (typeof f.ty !== 'number' || !Number.isFinite(f.ty)) continue;
+      const tx = Math.trunc(f.tx);
+      const ty = Math.trunc(f.ty);
+      const key = tileKey(tx, ty);
+      const inputCount =
+        typeof f.inputCount === 'number' && Number.isFinite(f.inputCount) && f.inputCount > 0
+          ? Math.trunc(f.inputCount)
+          : 0;
+      const outputCount =
+        typeof f.outputCount === 'number' && Number.isFinite(f.outputCount) && f.outputCount > 0
+          ? Math.trunc(f.outputCount)
+          : 0;
+      const progressSec =
+        typeof f.progressSec === 'number' && Number.isFinite(f.progressSec) && f.progressSec >= 0
+          ? f.progressSec
+          : 0;
+      this.furnaces.set(key, {
+        key,
+        tx,
+        ty,
+        inputOreId:
+          inputCount > 0 && typeof f.inputOreId === 'string' && f.inputOreId.length > 0
+            ? f.inputOreId
+            : null,
+        inputCount: inputCount > 0 && typeof f.inputOreId === 'string' && f.inputOreId.length > 0 ? inputCount : 0,
+        outputIngotId:
+          outputCount > 0 && typeof f.outputIngotId === 'string' && f.outputIngotId.length > 0
+            ? f.outputIngotId
+            : null,
+        outputCount:
+          outputCount > 0 && typeof f.outputIngotId === 'string' && f.outputIngotId.length > 0 ? outputCount : 0,
+        progressSec,
+      });
     }
     this.evaluatePowerNetwork();
   }

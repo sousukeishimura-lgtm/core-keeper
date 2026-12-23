@@ -10,6 +10,7 @@ interface TitleOverlayProps {
   onStartOnline: (nickname: string) => void;
   onNewWorld: (seed: number) => void;
   onImportSave: (file: File) => void;
+  onModeChange?: (mode: 'online' | 'local') => void;
 }
 
 export const TitleOverlay: React.FC<TitleOverlayProps> = ({
@@ -22,6 +23,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   onStartOnline,
   onNewWorld,
   onImportSave,
+  onModeChange,
 }) => {
   const [selectedMode, setSelectedMode] = useState<'online' | 'local'>(() => {
     try {
@@ -37,6 +39,10 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   const [seedInput, setSeedInput] = useState(String(seed));
   const [showNewWorld, setShowNewWorld] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    onModeChange?.(selectedMode);
+  }, [selectedMode, onModeChange]);
 
   useEffect(() => {
     if (initialOnlineNickname && !nicknameInput) {

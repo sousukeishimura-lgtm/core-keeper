@@ -94,6 +94,9 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
 
   const [draftLabel, setDraftLabel] = useState<string>(openChest?.label ?? '');
   const renameDebounceRef = useRef<number | null>(null);
+  const pendingRenameRef = useRef<{ chestId: string; label: string } | null>(null);
+  const onRenameChestRef = useRef(onRenameChest);
+  onRenameChestRef.current = onRenameChest;
 
   useEffect(() => {
     setDraftLabel(openChest?.label ?? '');
@@ -103,6 +106,12 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     return () => {
       if (renameDebounceRef.current !== null) {
         window.clearTimeout(renameDebounceRef.current);
+        renameDebounceRef.current = null;
+      }
+      if (pendingRenameRef.current) {
+        const { chestId, label } = pendingRenameRef.current;
+        pendingRenameRef.current = null;
+        onRenameChestRef.current(chestId, label);
       }
     };
   }, []);
@@ -112,6 +121,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
       window.clearTimeout(renameDebounceRef.current);
       renameDebounceRef.current = null;
     }
+    pendingRenameRef.current = null;
     if (openChest && openChest.id === chestId && nextLabel !== openChest.label) {
       onRenameChest(chestId, nextLabel);
     }
@@ -405,9 +415,11 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                       window.clearTimeout(renameDebounceRef.current);
                     }
                     const targetId = openChest.id;
+                    pendingRenameRef.current = { chestId: targetId, label: nextVal };
                     renameDebounceRef.current = window.setTimeout(() => {
                       renameDebounceRef.current = null;
-                      onRenameChest(targetId, nextVal);
+                      pendingRenameRef.current = null;
+                      onRenameChestRef.current(targetId, nextVal);
                     }, 300);
                   }}
                   onBlur={() => commitChestRename(openChest.id, draftLabel)}

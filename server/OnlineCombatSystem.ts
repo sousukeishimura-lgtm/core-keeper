@@ -1,4 +1,4 @@
-import { canOccupyShared } from '../shared/collision';
+import { canOccupyShared, isCellWalkableShared } from '../shared/collision';
 import {
   ONLINE_DROP_LIFETIME_SEC,
   ONLINE_DROP_MAX_COUNT,
@@ -8,6 +8,8 @@ import {
   ONLINE_REGULAR_MOB_CAP,
   ONLINE_REGULAR_MOB_DESPAWN_RADIUS,
   ONLINE_REGULAR_MOB_SPAWN_RADIUS,
+  serverChunkCoord,
+  serverChunkKey,
 } from '../shared/constants';
 import type {
   CombatEventMessage,
@@ -39,7 +41,7 @@ import type {
   ProjectileInstance,
 } from '../src/types/entity';
 import type { CookedDishData } from '../src/types/item';
-import { WallId, type WorldConfig, getWallId } from '../src/types/world';
+import { OverlayId, WallId, type WorldConfig, getOverlayId, getWallId } from '../src/types/world';
 
 export interface OnlineCombatPlayerView {
   playerId: string;
@@ -58,6 +60,8 @@ export interface OnlineCombatPlayerView {
   blockReduction: number;
   attackCooldownUntilMs: number;
   swingUntilMs: number;
+  foodDamagePct?: number;
+  foodCritPct?: number;
 }
 
 export interface OnlineDropSlotMeta {
@@ -208,16 +212,15 @@ export class OnlineCombatSystem {
     if (count <= 0) return false;
     const isPriority = Boolean(meta?.priority);
     if (this.drops.length >= ONLINE_DROP_MAX_COUNT) {
-      if (isPriority) {
-        // Evict the oldest non-priority drop so chest-spill items are never silently lost.
-        const evictIdx = this.drops.findIndex((d) => !d.priority);
-        if (evictIdx >= 0) {
-          this.drops.splice(evictIdx, 1);
-        }
-        // If all drops are priority, allow bounded overflow so player gear/loot stays intact.
-      } else {
+      // Evict the oldest non-priority drop so priority chest-spill items are never lost.
+      const evictIdx = this.drops.findIndex((d) => !d.priority);
+      if (evictIdx >= 0) {
+        this.drops.splice(evictIdx, 1);
+      } else if (!isPriority) {
+        // Every slot is occupied by priority chest-spill items; refuse non-priority spawn.
         return false;
       }
+      // If all drops are priority and the new drop is also priority, allow bounded overflow.
     }
     this.drops.push({
       id: this.nextDropId++,
@@ -619,7 +622,14 @@ export class OnlineCombatSystem {
       p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
       if (p.life <= 0) { this.projectiles.splice(i, 1); continue; }
       const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
-      if (cell === 0 || getWallId(cell) !== WallId.None) { this.projectiles.splice(i, 1); continue; }
+      if (
+        cell === 0 ||
+        getWallId(cell) !== WallId.None ||
+        getOverlayId(cell) === OverlayId.ElectricDoor
+      ) {
+        this.projectiles.splice(i, 1);
+        continue;
+      }
 
       if (p.fromPlayer) {
         let hit = false;
@@ -649,7 +659,22 @@ export class OnlineCombatSystem {
       const d = this.drops[i];
       d.age += dt;
       if (d.age >= ONLINE_DROP_LIFETIME_SEC) { this.drops.splice(i, 1); continue; }
-      d.x += d.vx * dt; d.y += d.vy * dt; d.vx *= 0.84; d.vy *= 0.84;
+      const nextDropX = d.x + d.vx * dt;
+      const nextDropY = d.y + d.vy * dt;
+      const cellX = this.host.getLoadedTileFast(Math.floor(nextDropX), Math.floor(d.y));
+      if (cellX !== 0 && isCellWalkableShared(cellX)) {
+        d.x = nextDropX;
+      } else {
+        d.vx = 0;
+      }
+      const cellY = this.host.getLoadedTileFast(Math.floor(d.x), Math.floor(nextDropY));
+      if (cellY !== 0 && isCellWalkableShared(cellY)) {
+        d.y = nextDropY;
+      } else {
+        d.vy = 0;
+      }
+      d.vx *= 0.84;
+      d.vy *= 0.84;
       if (d.age <= 0.18 || alivePlayers.length === 0) continue;
       const nearest = this.findNearestPlayer(d.x, d.y, alivePlayers);
       if (!nearest) continue;
@@ -701,7 +726,13 @@ export class OnlineCombatSystem {
     const item = !opts?.broken && itemId ? getItemDef(itemId) : undefined;
     const isWeapon = item?.category === 'weapon';
     const baseDamage = isWeapon && item?.attackDamage ? Math.min(450, item.attackDamage) : 6;
-    const critChance = isWeapon && item?.critChance ? Math.min(0.85, item.critChance) : 0.05;
+    const critChance = Math.min(
+      0.85,
+      (isWeapon && item?.critChance ? Math.min(0.85, item.critChance) : 0.05) +
+        Math.max(0, Math.min(0.85, player.foodCritPct ?? 0)),
+    );
+    const percentBonus = Math.max(0, Math.min(2.0, player.foodDamagePct ?? 0));
+    const applyReinforced = isWeapon && Boolean(opts?.reinforced);
     const cooldownMs = Math.max(160, item?.attackCooldownMs ?? 320);
 
     const len = Math.hypot(aimX - player.x, aimY - player.y);
@@ -712,7 +743,12 @@ export class OnlineCombatSystem {
     if (isWeapon && item?.isRanged) {
       player.attackCooldownUntilMs = nowMs + cooldownMs;
       player.swingUntilMs = nowMs + Math.round(cooldownMs * 0.75);
-      const roll = computeOutgoingDamage({ baseDamage, critChance, reinforced: opts?.reinforced });
+      const roll = computeOutgoingDamage({
+        baseDamage,
+        percentBonus,
+        critChance,
+        reinforced: applyReinforced,
+      });
       this.spawnProjectile(
         true,
         player.x + nx * 0.5,
@@ -752,14 +788,19 @@ export class OnlineCombatSystem {
       this.host.onPlayerWeaponUsed?.(player.playerId);
     }
     for (const e of targets) {
-      const roll = computeOutgoingDamage({ baseDamage, critChance, reinforced: opts?.reinforced });
+      const roll = computeOutgoingDamage({
+        baseDamage,
+        percentBonus,
+        critChance,
+        reinforced: applyReinforced,
+      });
       this.damageEnemy(e, roll.damage, roll.isCrit, e.x - player.x, e.y - player.y, player.playerId);
     }
     return true;
   }
 
   private applyDamageToPlayer(player: OnlineCombatPlayerView, rawDamage: number, armorIgnoring: boolean): void {
-    if (player.dead || (player.invulnSec > 0 && !armorIgnoring)) return;
+    if (player.dead || player.hp <= 0 || (player.invulnSec > 0 && !armorIgnoring)) return;
     const canBlock = player.blocking && player.hasShield;
     const res = computeIncomingDamage({
       rawDamage,
@@ -769,6 +810,10 @@ export class OnlineCombatSystem {
       armorIgnoring,
     });
     player.hp = Math.max(0, player.hp - res.finalDamage);
+    if (player.hp <= 0) {
+      player.dead = true;
+      player.blocking = false;
+    }
     if (!armorIgnoring) {
       player.invulnSec = ONLINE_PLAYER_INVULN_SEC;
       if (res.blocked) {
@@ -812,12 +857,7 @@ export class OnlineCombatSystem {
           drops.push({ itemId: foodId, count: def.isBoss ? 2 : 1 });
         }
         for (const d of drops) {
-          if (this.drops.length >= ONLINE_DROP_MAX_COUNT) this.drops.shift();
-          const ang = Math.random() * Math.PI * 2;
-          this.drops.push({
-            id: this.nextDropId++, itemId: d.itemId, count: d.count,
-            x: e.x, y: e.y, vx: Math.cos(ang) * 1.8, vy: Math.sin(ang) * 1.8, age: 0,
-          });
+          this.spawnWorldDrop(e.x, e.y, d.itemId, d.count);
         }
         this.host.broadcastEventAt(e.x, e.y, {
           type: 'combat_event', kind: 'enemy_die', x: e.x, y: e.y,
@@ -825,6 +865,64 @@ export class OnlineCombatSystem {
         });
       }
     }
+  }
+
+  /**
+   * Builds per-server-chunk spatial buckets once per tick (O(M)) so per-viewer AOI
+   * snapshot assembly runs in O(subscribedChunks) instead of O(players * entities).
+   */
+  public buildAoiSnapshotBuckets(): {
+    enemiesByChunk: Map<string, EnemySnapshot[]>;
+    projectilesByChunk: Map<string, ProjectileSnapshot[]>;
+    dropsByChunk: Map<string, DropSnapshot[]>;
+  } {
+    const enemiesByChunk = new Map<string, EnemySnapshot[]>();
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      const key = serverChunkKey(serverChunkCoord(Math.floor(e.x)), serverChunkCoord(Math.floor(e.y)));
+      let bucket = enemiesByChunk.get(key);
+      if (!bucket) {
+        bucket = [];
+        enemiesByChunk.set(key, bucket);
+      }
+      bucket.push({
+        uid: e.uid, defId: e.defId, name: e.name, isBoss: e.isBoss, policy: e.policy,
+        x: e.x, y: e.y, vx: e.vx, vy: e.vy, hp: e.hp, maxHp: e.maxHp, radius: e.radius,
+        state: e.state, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
+        telegraphX: e.telegraphX, telegraphY: e.telegraphY, telegraphRadius: e.telegraphRadius,
+      });
+    }
+
+    const projectilesByChunk = new Map<string, ProjectileSnapshot[]>();
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      const key = serverChunkKey(serverChunkCoord(Math.floor(p.x)), serverChunkCoord(Math.floor(p.y)));
+      let bucket = projectilesByChunk.get(key);
+      if (!bucket) {
+        bucket = [];
+        projectilesByChunk.set(key, bucket);
+      }
+      bucket.push({
+        uid: p.uid, fromPlayer: p.fromPlayer, x: p.x, y: p.y,
+        vx: p.vx, vy: p.vy, radius: p.radius, colorHex: p.colorHex,
+      });
+    }
+
+    const dropsByChunk = new Map<string, DropSnapshot[]>();
+    for (let i = 0; i < this.drops.length; i++) {
+      const d = this.drops[i];
+      const key = serverChunkKey(serverChunkCoord(Math.floor(d.x)), serverChunkCoord(Math.floor(d.y)));
+      let bucket = dropsByChunk.get(key);
+      if (!bucket) {
+        bucket = [];
+        dropsByChunk.set(key, bucket);
+      }
+      bucket.push({
+        id: d.id, itemId: d.itemId, count: d.count, x: d.x, y: d.y, vx: d.vx, vy: d.vy,
+      });
+    }
+
+    return { enemiesByChunk, projectilesByChunk, dropsByChunk };
   }
 
   public projectEnemiesForViewer(isVisible: (x: number, y: number) => boolean): EnemySnapshot[] {

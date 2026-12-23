@@ -211,7 +211,8 @@ function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] 
   if (typeof obj.itemId !== 'string' || obj.itemId.length === 0) return null;
   const sanitizedCooked =
     obj.cookedData !== undefined ? sanitizeCookedDishData(obj.cookedData) : null;
-  if (!sanitizedCooked && !getItemDef(obj.itemId)) return null;
+  const def = getItemDef(obj.itemId);
+  if (!sanitizedCooked && !def) return null;
   const count =
     typeof obj.count === 'number' && Number.isFinite(obj.count)
       ? Math.max(1, Math.floor(obj.count))
@@ -220,14 +221,17 @@ function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] 
     itemId: obj.itemId,
     count,
   };
-  if (typeof obj.durability === 'number' && Number.isFinite(obj.durability)) {
-    slot.durability = Math.max(0, Math.round(obj.durability));
-  }
-  if (typeof obj.maxDurability === 'number' && Number.isFinite(obj.maxDurability)) {
-    slot.maxDurability = Math.max(1, Math.round(obj.maxDurability));
-  }
-  if (typeof obj.reinforced === 'boolean') {
-    slot.reinforced = obj.reinforced;
+  if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
+    const reinforced = obj.reinforced === true;
+    const cap = reinforced ? def.maxDurability * 2 : def.maxDurability;
+    slot.maxDurability = cap;
+    slot.durability =
+      typeof obj.durability === 'number' && Number.isFinite(obj.durability)
+        ? Math.max(0, Math.min(cap, Math.round(obj.durability)))
+        : cap;
+    if (reinforced) {
+      slot.reinforced = true;
+    }
   }
   if (sanitizedCooked) {
     slot.cookedData = sanitizedCooked;
@@ -338,11 +342,65 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
 
   let normalizedAutomation = meta.automation;
   if (normalizedAutomation && typeof normalizedAutomation === 'object') {
+    const validDevices = Array.isArray(normalizedAutomation.devices)
+      ? normalizedAutomation.devices.filter(
+          (d) =>
+            Boolean(
+              d &&
+                typeof d === 'object' &&
+                typeof d.key === 'string' &&
+                Number.isInteger(d.tx) &&
+                Number.isInteger(d.ty) &&
+                typeof d.kind === 'string' &&
+                typeof d.dir === 'number' &&
+                Number.isInteger(d.dir) &&
+                d.dir >= 0 &&
+                d.dir <= 3,
+            ),
+        )
+      : [];
+    const validBoulders = Array.isArray(normalizedAutomation.boulders)
+      ? normalizedAutomation.boulders.filter(
+          (b) =>
+            Boolean(
+              b &&
+                typeof b === 'object' &&
+                typeof b.key === 'string' &&
+                Number.isInteger(b.tx) &&
+                Number.isInteger(b.ty) &&
+                typeof b.oreItemId === 'string' &&
+                typeof b.remaining === 'number' &&
+                Number.isFinite(b.remaining) &&
+                b.remaining >= 0 &&
+                typeof b.maxReserve === 'number' &&
+                Number.isFinite(b.maxReserve) &&
+                b.maxReserve > 0,
+            ),
+        )
+      : [];
+    const validFurnaces = Array.isArray(normalizedAutomation.furnaces)
+      ? normalizedAutomation.furnaces.filter(
+          (f) =>
+            Boolean(
+              f &&
+                typeof f === 'object' &&
+                typeof f.key === 'string' &&
+                Number.isInteger(f.tx) &&
+                Number.isInteger(f.ty) &&
+                typeof f.inputCount === 'number' &&
+                Number.isFinite(f.inputCount) &&
+                f.inputCount >= 0 &&
+                typeof f.outputCount === 'number' &&
+                Number.isFinite(f.outputCount) &&
+                f.outputCount >= 0,
+            ),
+        )
+      : [];
     normalizedAutomation = {
       ...normalizedAutomation,
-      devices: Array.isArray(normalizedAutomation.devices) ? normalizedAutomation.devices : [],
-      boulders: Array.isArray(normalizedAutomation.boulders) ? normalizedAutomation.boulders : [],
-      furnaces: Array.isArray(normalizedAutomation.furnaces) ? normalizedAutomation.furnaces : [],
+      devices: validDevices,
+      boulders: validBoulders,
+      furnaces: validFurnaces,
     };
   } else if (normalizedAutomation !== undefined) {
     normalizedAutomation = undefined;
@@ -350,13 +408,103 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
 
   let normalizedCattle = meta.cattle;
   if (normalizedCattle && typeof normalizedCattle === 'object') {
+    const validGenes = new Set(['standard', 'golden', 'prism', 'abyssal']);
+    const validCattle = Array.isArray(normalizedCattle.cattle)
+      ? normalizedCattle.cattle
+          .filter(
+            (c) =>
+              Boolean(
+                c &&
+                  typeof c === 'object' &&
+                  typeof c.id === 'string' &&
+                  typeof c.speciesId === 'string' &&
+                  typeof c.x === 'number' &&
+                  Number.isFinite(c.x) &&
+                  typeof c.y === 'number' &&
+                  Number.isFinite(c.y),
+              ),
+          )
+          .map((c) => ({
+            ...c,
+            homeX: finiteOr(c.homeX, c.x),
+            homeY: finiteOr(c.homeY, c.y),
+            hungerMeals: Math.max(0, Math.round(finiteOr(c.hungerMeals, 0, 0, 100))),
+            digestTimerSec: finiteOr(c.digestTimerSec, 0, 0, 3600),
+            babyMealsDigested: Math.max(0, Math.round(finiteOr(c.babyMealsDigested, 0, 0, 100))),
+            cumulativeFeedings: Math.max(0, Math.round(finiteOr(c.cumulativeFeedings, 0, 0, 100000))),
+            breedingCooldownSec: finiteOr(c.breedingCooldownSec, 0, 0, 86400),
+            colorGene: validGenes.has(c.colorGene) ? c.colorGene : 'standard',
+            wanderAngle: finiteOr(c.wanderAngle, 0),
+            wanderTimer: finiteOr(c.wanderTimer, 0, 0, 60),
+            totalProduced: Math.max(0, Math.round(finiteOr(c.totalProduced, 0, 0, 100000))),
+          }))
+      : [];
+    const validTroughs = Array.isArray(normalizedCattle.troughs)
+      ? normalizedCattle.troughs
+          .filter(
+            (t) =>
+              Boolean(
+                t &&
+                  typeof t === 'object' &&
+                  typeof t.key === 'string' &&
+                  Number.isInteger(t.tx) &&
+                  Number.isInteger(t.ty),
+              ),
+          )
+          .map((t) => ({
+            ...t,
+            feedItemId:
+              typeof t.feedItemId === 'string' && getItemDef(t.feedItemId) ? t.feedItemId : null,
+            count: Math.max(0, Math.round(finiteOr(t.count, 0, 0, 999))),
+          }))
+      : [];
+    const validSaps = Array.isArray(normalizedCattle.saps)
+      ? normalizedCattle.saps
+          .filter(
+            (s) =>
+              Boolean(
+                s &&
+                  typeof s === 'object' &&
+                  typeof s.key === 'string' &&
+                  Number.isInteger(s.tx) &&
+                  Number.isInteger(s.ty),
+              ),
+          )
+          .map((s) => ({
+            ...s,
+            charges: Math.max(0, Math.round(finiteOr(s.charges, 0, 0, 100))),
+            bugTimerSec: finiteOr(s.bugTimerSec, 0, 0, 3600),
+          }))
+      : [];
     normalizedCattle = {
-      cattle: Array.isArray(normalizedCattle.cattle) ? normalizedCattle.cattle : [],
-      troughs: Array.isArray(normalizedCattle.troughs) ? normalizedCattle.troughs : [],
-      saps: Array.isArray(normalizedCattle.saps) ? normalizedCattle.saps : [],
+      cattle: validCattle,
+      troughs: validTroughs,
+      saps: validSaps,
     };
   } else if (normalizedCattle !== undefined) {
     normalizedCattle = undefined;
+  }
+
+  let normalizedCookingPot = meta.cookingPot;
+  if (normalizedCookingPot && typeof normalizedCookingPot === 'object') {
+    const rawIn1 = normalizedCookingPot.input1;
+    const rawIn2 = normalizedCookingPot.input2;
+    const sanitizedOut =
+      normalizedCookingPot.outputDish !== undefined
+        ? sanitizeCookedDishData(normalizedCookingPot.outputDish)
+        : null;
+    const outCount = sanitizedOut
+      ? Math.max(1, Math.round(finiteOr(normalizedCookingPot.outputCount, 1, 0, 999)))
+      : 0;
+    normalizedCookingPot = {
+      input1: typeof rawIn1 === 'string' && getItemDef(rawIn1) ? rawIn1 : null,
+      input2: typeof rawIn2 === 'string' && getItemDef(rawIn2) ? rawIn2 : null,
+      outputDish: sanitizedOut,
+      outputCount: outCount,
+      xpAwarded: Boolean(normalizedCookingPot.xpAwarded),
+    };
+  } else if (normalizedCookingPot !== undefined) {
+    normalizedCookingPot = undefined;
   }
 
   const normalizedExploredChunks = Array.isArray(meta.exploredMapChunks)
@@ -407,6 +555,7 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
         : undefined,
     exploredMapChunks: normalizedExploredChunks,
     mapMarkers: normalizedMapMarkers,
+    cookingPot: normalizedCookingPot,
     automation: normalizedAutomation,
     cattle: normalizedCattle,
   };

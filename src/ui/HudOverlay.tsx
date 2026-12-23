@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { DASH_CONFIG, getItemDef } from '../data/registry';
 import { DIR_LABELS } from '../simulation/AutomationSystem';
 import { evaluateBeginnerGuide } from '../simulation/BeginnerGuide';
@@ -57,7 +57,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
   const [allyMenuOpen, setAllyMenuOpen] = useState(false);
   const [goalMinimized, setGoalMinimized] = useState(false);
   const [mobileItemBannerVisible, setMobileItemBannerVisible] = useState(false);
-  const guideState = evaluateBeginnerGuide(hud);
+  const guideState = useMemo(() => evaluateBeginnerGuide(hud), [hud]);
   const onlineAllies = hud.playMode === 'online' ? (hud.onlineAllies ?? []) : [];
 
   useEffect(() => {

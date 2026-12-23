@@ -10,6 +10,7 @@ import {
   SERVER_CHUNK_BYTE_LENGTH,
   SERVER_CHUNK_TILE_COUNT,
 } from '../../shared/constants';
+import { FirestoreSyncAdapter } from './FirestoreSyncAdapter';
 
 export interface StoredPlayerRecord {
   playerId: string;
@@ -58,10 +59,12 @@ export function verifyTokenHashConstantTime(expectedHex: string, actualHex: stri
 
 /**
  * Single-file SQLite repository using Node.js built-in `node:sqlite` in WAL mode.
- * Supports atomic dirty-set batch flushing and strict parameterized queries.
+ * Supports atomic dirty-set batch flushing, strict parameterized queries, and
+ * optional write-behind Cloud Firestore persistence.
  */
 export class WorldRepository {
   private readonly db: DatabaseSync;
+  private readonly cloudSync: FirestoreSyncAdapter | null;
   private closed = false;
 
   private readonly stmtGetMeta: StatementSync;
@@ -75,7 +78,12 @@ export class WorldRepository {
   private readonly stmtGetPlayerById: StatementSync;
   private readonly stmtUpsertPlayer: StatementSync;
 
-  constructor(options?: { dbPath?: string; baseDataDir?: string }) {
+  constructor(options?: {
+    dbPath?: string;
+    baseDataDir?: string;
+    enableCloudSync?: boolean;
+    cloudSync?: FirestoreSyncAdapter | null;
+  }) {
     const requestedPath = options?.dbPath;
     let resolvedDbPath: string;
 
@@ -89,6 +97,14 @@ export class WorldRepository {
       }
       fs.mkdirSync(path.dirname(target), { recursive: true });
       resolvedDbPath = target;
+    }
+
+    if (options?.cloudSync !== undefined) {
+      this.cloudSync = options.cloudSync;
+    } else if (resolvedDbPath === ':memory:' || options?.enableCloudSync === false) {
+      this.cloudSync = null;
+    } else {
+      this.cloudSync = new FirestoreSyncAdapter();
     }
 
     this.db = new DatabaseSync(resolvedDbPath);
@@ -129,8 +145,95 @@ export class WorldRepository {
     );
 
     if (this.getMeta('schema_version') === null) {
-      this.setMeta('schema_version', String(SCHEMA_VERSION));
+      // Seed local schema_version directly without enqueueing a cloud write before hydrateFromCloud().
+      this.stmtUpsertMeta.run('schema_version', String(SCHEMA_VERSION));
     }
+  }
+
+  /**
+   * Restores cloud-persisted world state into the local SQLite database inside a
+   * single atomic transaction. Safe no-op when Cloud Firestore sync is disabled.
+   */
+  public async hydrateFromCloud(): Promise<boolean> {
+    if (this.closed || !this.cloudSync?.isEnabled()) {
+      return false;
+    }
+    const snapshot = await this.cloudSync.loadAll();
+    if (!snapshot) {
+      return false;
+    }
+
+    const metaEntries = Object.entries(snapshot.meta);
+    if (
+      metaEntries.length === 0 &&
+      snapshot.chunks.length === 0 &&
+      snapshot.containers.length === 0 &&
+      snapshot.players.length === 0
+    ) {
+      return false;
+    }
+
+    let hydratedChunks = 0;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const [k, v] of metaEntries) {
+        this.stmtUpsertMeta.run(k, v);
+      }
+
+      for (const chunk of snapshot.chunks) {
+        let decoded: Buffer;
+        try {
+          decoded = Buffer.from(chunk.tilesBase64, 'base64');
+        } catch {
+          console.warn(`[WorldRepository] Skipping invalid base64 chunk (${chunk.cx}, ${chunk.cy})`);
+          continue;
+        }
+        if (decoded.byteLength !== SERVER_CHUNK_BYTE_LENGTH) {
+          console.warn(
+            `[WorldRepository] Skipping malformed cloud chunk (${chunk.cx}, ${chunk.cy}): expected ${SERVER_CHUNK_BYTE_LENGTH} bytes, got ${decoded.byteLength}`,
+          );
+          continue;
+        }
+        const blob = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+        this.stmtUpsertChunk.run(chunk.cx, chunk.cy, blob, chunk.updatedAt);
+        hydratedChunks++;
+      }
+
+      for (const c of snapshot.containers) {
+        this.stmtUpsertContainer.run(c.id, c.cx, c.cy, c.x, c.y, c.type, c.dataJson);
+      }
+
+      for (const p of snapshot.players) {
+        this.stmtUpsertPlayer.run(
+          p.playerId,
+          p.nickname,
+          p.tokenHash,
+          p.x,
+          p.y,
+          Math.round(p.hp),
+          p.inventoryJson,
+          p.lastSeenAt,
+        );
+      }
+
+      this.db.exec('COMMIT;');
+      console.log(
+        `[WorldRepository] Hydrated from Cloud Firestore: ${metaEntries.length} meta, ${hydratedChunks} chunks, ${snapshot.containers.length} containers, ${snapshot.players.length} players`,
+      );
+      return true;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // Ignore secondary rollback error
+      }
+      throw err;
+    }
+  }
+
+  public async flushCloudPending(timeoutMs = 5000): Promise<void> {
+    if (!this.cloudSync?.isEnabled()) return;
+    await this.cloudSync.flushNow(timeoutMs);
   }
 
   public getJournalMode(): string {
@@ -147,6 +250,7 @@ export class WorldRepository {
 
   public setMeta(key: string, value: string): void {
     this.stmtUpsertMeta.run(key, value);
+    this.cloudSync?.enqueueMeta(key, value);
   }
 
   public getOrInitSeed(defaultSeed = DEFAULT_ONLINE_SEED): number {
@@ -294,6 +398,7 @@ export class WorldRepository {
       player.inventoryJson,
       player.lastSeenAt,
     );
+    this.cloudSync?.enqueuePlayer(player);
   }
 
   /**
@@ -346,6 +451,7 @@ export class WorldRepository {
         this.stmtDeleteContainer.run(id);
       }
       this.db.exec('COMMIT;');
+      this.cloudSync?.enqueueDirtyBatch(payload);
       return totalOps;
     } catch (err) {
       try {

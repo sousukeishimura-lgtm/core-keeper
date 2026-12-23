@@ -9,6 +9,7 @@ import {
   resolveHeldVisualKind,
   sampleLightmapBilinear,
   sanitizePlayerAppearance,
+  wrapAmbientCoord,
 } from '../../shared/appearance';
 import { createEmptyLoadout } from '../data/registry';
 
@@ -77,6 +78,24 @@ test('getAmbientParticleProfile returns biome-specific particle tint and drift',
   assert.notEqual(cavern.colorHex, magma.colorHex);
   assert.ok(magma.speedY > cavern.speedY);
   assert.equal(ruins.colorHex, '#38bdf8');
+});
+
+test('wrapAmbientCoord keeps particles anchored in world space independently of player movement', () => {
+  const span = 28;
+  const worldPos = 3.25;
+
+  // Moving the focus within the visible window must leave the particle world coordinate unchanged
+  assert.ok(Math.abs(wrapAmbientCoord(worldPos, 0.5, span) - worldPos) < 1e-9);
+  assert.ok(Math.abs(wrapAmbientCoord(worldPos, 6.0, span) - worldPos) < 1e-9);
+  assert.ok(Math.abs(wrapAmbientCoord(worldPos, -4.5, span) - worldPos) < 1e-9);
+
+  // Moving far away wraps cleanly by an integer multiple of span into [focus - span/2, focus + span/2)
+  const wrappedFar = wrapAmbientCoord(worldPos, 50.0, span);
+  assert.ok(wrappedFar >= 50.0 - span / 2 && wrappedFar < 50.0 + span / 2);
+  assert.ok(Math.abs(((wrappedFar - worldPos) % span + span) % span) < 1e-9);
+
+  // Negative world and focus coordinates remain stationary inside window
+  assert.ok(Math.abs(wrapAmbientCoord(-12.4, -18.0, span) - -12.4) < 1e-9);
 });
 
 test('isRareDropItem distinguishes boss cores/valuables from common blocks', () => {

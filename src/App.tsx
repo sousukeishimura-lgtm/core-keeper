@@ -39,8 +39,7 @@ function detectInitialTouchMode(): TouchControlMode {
 function detectTouchViewport(): boolean {
   if (typeof window === 'undefined') return false;
   const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
-  const hasTouch = navigator.maxTouchPoints > 0;
-  return coarse || hasTouch || window.innerWidth < 900;
+  return coarse || window.innerWidth < 900;
 }
 
 const INITIAL_HUD: HudSnapshot = {
@@ -281,6 +280,7 @@ export default function App() {
           onStartOnline={(nickname) => engineRef.current?.startOnlineGame(nickname)}
           onNewWorld={(seed) => void engineRef.current?.resetWorldWithSeed(seed, true)}
           onImportSave={(file) => void engineRef.current?.importSaveFile(file)}
+          onModeChange={(mode) => engineRef.current?.setTitleSelectedMode(mode)}
         />
       )}
 
@@ -318,6 +318,7 @@ export default function App() {
           <ChatBox
             messages={hud.chatMessages ?? []}
             openSignal={hud.chatOpenSignal ?? 0}
+            isTouchActive={showTouchControls}
             onSend={(text) => engineRef.current?.sendChat(text)}
           />
         </>

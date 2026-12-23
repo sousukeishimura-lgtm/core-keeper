@@ -83,7 +83,9 @@ import {
   transferSlotToSlots,
 } from '../src/simulation/InventorySystem';
 import { applyMiningHit, tickWallRegeneration, tryPlaceItemAt } from '../src/simulation/MiningSystem';
+import { createActiveFoodBuff } from '../src/simulation/SurvivalSystem';
 import { DEFAULT_WORLD_CONFIG, getBossSpawnAnchorForConfig } from '../src/simulation/WorldGenerator';
+import { ActiveFoodBuff } from '../src/types/entity';
 import { ChestEntity, EquipSlotKey, EquipmentLoadout, InventorySlot } from '../src/types/item';
 import {
   ActiveWallDamage,
@@ -205,11 +207,12 @@ function sanitizeInventorySlot(raw: unknown): InventorySlot | null {
   const slot: InventorySlot = { itemId: def ? def.id : candidate.itemId, count };
   if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
     const reinforced = Boolean(candidate.reinforced);
-    const cap = def.maxDurability * (reinforced ? 2 : 1);
+    const cap = Math.round(def.maxDurability * MINING_CONFIG.reinforceDurabilityMultiplier);
+    const maxCap = reinforced ? cap : def.maxDurability;
     slot.maxDurability = def.maxDurability;
     slot.durability =
       typeof candidate.durability === 'number' && Number.isFinite(candidate.durability)
-        ? Math.max(0, Math.min(cap, Math.floor(candidate.durability)))
+        ? Math.max(0, Math.min(maxCap, Math.floor(candidate.durability)))
         : def.maxDurability;
     if (reinforced && slot.durability > slot.maxDurability) {
       slot.reinforced = true;
@@ -240,7 +243,7 @@ function cloneChestEntity(chest: ChestEntity): ChestEntity {
     ty: chest.ty,
     label: chest.label,
     ...(chest.locked ? { locked: true } : {}),
-    slots: chest.slots.map((s) => (s ? { ...s } : null)),
+    slots: chest.slots.map(cloneInventorySlot),
   };
 }
 
@@ -267,7 +270,16 @@ function sanitizeLoadout(raw: unknown): EquipmentLoadout {
   if (!raw || typeof raw !== 'object') return out;
   const rec = raw as Partial<Record<EquipSlotKey, unknown>>;
   for (const k of EQUIP_KEYS) {
-    out[k] = sanitizeInventorySlot(rec[k]);
+    const slot = sanitizeInventorySlot(rec[k]);
+    if (!slot) continue;
+    const def = getItemDef(slot.itemId);
+    if (!def?.equipSlot) continue;
+    const matchesSlot =
+      def.equipSlot === k ||
+      ((def.equipSlot === 'ring1' || def.equipSlot === 'ring2') && (k === 'ring1' || k === 'ring2'));
+    if (matchesSlot) {
+      out[k] = slot;
+    }
   }
   return out;
 }
@@ -417,6 +429,8 @@ export interface OnlinePlayerRuntime {
   attackCooldownUntilMs: number;
   lastChatAtMs: number;
   lastWarpAtMs: number;
+  activeFoodBuff: ActiveFoodBuff | null;
+  regenCarry: number;
   combatView: OnlineCombatPlayerView;
   send: (msg: ServerToClientMessage) => void;
 }
@@ -475,6 +489,7 @@ export class WorldSimulation {
   private readonly chests = new Map<string, ChestEntity>();
   private readonly chestsByChunk = new Map<string, Set<string>>();
   private readonly tileDirs = new Map<string, Direction>();
+  private readonly tileDirsByChunk = new Map<string, Set<string>>();
   private readonly dirtyContainers = new Set<string>();
   private readonly deletedContainerIds = new Set<string>();
   private readonly players = new Map<string, OnlinePlayerRuntime>();
@@ -546,6 +561,14 @@ export class WorldSimulation {
         getDefeatedBossCount: () => this.combat.getDefeatedBossIds().length,
         getOnlinePlayerCount: () => this.players.size,
         onPlayerDamaged: (playerId) => {
+          const rt = this.players.get(playerId);
+          if (rt && rt.record.hp <= 0) {
+            rt.blocking = false;
+            rt.dashActiveSec = 0;
+            rt.inputQueue.length = 0;
+            rt.activeFoodBuff = null;
+            rt.regenCarry = 0;
+          }
           this.dirtyPlayers.add(playerId);
         },
         onPlayerArmorDamaged: (playerId) => {
@@ -646,7 +669,12 @@ export class WorldSimulation {
   }
 
   private refreshPlayerDerivedCache(rt: OnlinePlayerRuntime): void {
-    const stats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    const baseStats = computeOnlinePlayerCombatStats(rt.inventoryState);
+    const foodArmor = Math.max(0, Math.round(rt.activeFoodBuff?.buffs.armorFlat ?? 0));
+    const stats: OnlinePlayerCombatStats =
+      foodArmor > 0
+        ? { ...baseStats, armor: baseStats.armor + foodArmor }
+        : baseStats;
     rt.cachedCombatStats = stats;
     rt.cachedAppearance = extractPlayerAppearance(
       rt.inventoryState.hotbar,
@@ -757,6 +785,8 @@ export class WorldSimulation {
     v.blockReduction = stats.blockReduction;
     v.attackCooldownUntilMs = rt.attackCooldownUntilMs;
     v.swingUntilMs = rt.swingUntilMs;
+    v.foodDamagePct = Math.max(0, Math.min(2.0, rt.activeFoodBuff?.buffs.damagePct ?? 0));
+    v.foodCritPct = Math.max(0, Math.min(0.85, rt.activeFoodBuff?.buffs.critPct ?? 0));
     return v;
   }
 
@@ -824,7 +854,7 @@ export class WorldSimulation {
         try {
           const parsed = JSON.parse(rec.dataJson) as { dir?: unknown };
           if (parsed.dir === 0 || parsed.dir === 1 || parsed.dir === 2 || parsed.dir === 3) {
-            this.tileDirs.set(rec.id, parsed.dir);
+            this.indexTileDir(rec.id, rec.x, rec.y, parsed.dir);
           }
         } catch {
           // Ignore corrupt dir JSON
@@ -832,6 +862,44 @@ export class WorldSimulation {
       }
     }
     return entry;
+  }
+
+  private indexTileDir(dirId: string, tx: number, ty: number, dir: Direction): void {
+    this.tileDirs.set(dirId, dir);
+    const cKey = serverChunkKey(serverChunkCoord(tx), serverChunkCoord(ty));
+    let set = this.tileDirsByChunk.get(cKey);
+    if (!set) {
+      set = new Set<string>();
+      this.tileDirsByChunk.set(cKey, set);
+    }
+    set.add(dirId);
+  }
+
+  private unindexTileDir(dirId: string): void {
+    this.tileDirs.delete(dirId);
+    const coords = parseDirContainerCoords(dirId);
+    if (!coords) return;
+    const cKey = serverChunkKey(serverChunkCoord(coords.tx), serverChunkCoord(coords.ty));
+    const set = this.tileDirsByChunk.get(cKey);
+    if (!set) return;
+    set.delete(dirId);
+    if (set.size === 0) {
+      this.tileDirsByChunk.delete(cKey);
+    }
+  }
+
+  private getDirsInChunk(cx: number, cy: number): Array<{ tx: number; ty: number; dir: Direction }> {
+    const dirIds = this.tileDirsByChunk.get(serverChunkKey(cx, cy));
+    if (!dirIds || dirIds.size === 0) return [];
+    const out: Array<{ tx: number; ty: number; dir: Direction }> = [];
+    for (const dirId of dirIds) {
+      const dir = this.tileDirs.get(dirId);
+      if (dir === undefined) continue;
+      const coords = parseDirContainerCoords(dirId);
+      if (!coords) continue;
+      out.push({ tx: coords.tx, ty: coords.ty, dir });
+    }
+    return out;
   }
 
   public getTile(tx: number, ty: number): number {
@@ -924,10 +992,15 @@ export class WorldSimulation {
       inventoryState.loadouts,
       inventoryState.activeLoadoutIndex,
     );
-    const clampedHp = Math.min(Math.max(0, record.hp), stats.maxHp);
+    const safeX = Number.isFinite(record.x) ? record.x : DEFAULT_SPAWN_X;
+    const safeY = Number.isFinite(record.y) ? record.y : DEFAULT_SPAWN_Y;
+    const rawHp = Number.isFinite(record.hp) ? record.hp : stats.maxHp;
+    const clampedHp = Math.min(Math.max(0, rawHp), stats.maxHp);
     const runtime: OnlinePlayerRuntime = {
       record: {
         ...record,
+        x: safeX,
+        y: safeY,
         hp: clampedHp,
         inventoryJson: JSON.stringify(inventoryState),
         lastSeenAt: Date.now(),
@@ -958,6 +1031,8 @@ export class WorldSimulation {
       attackCooldownUntilMs: 0,
       lastChatAtMs: 0,
       lastWarpAtMs: 0,
+      activeFoodBuff: null,
+      regenCarry: 0,
       combatView: null as unknown as OnlineCombatPlayerView,
       send,
     };
@@ -1291,8 +1366,10 @@ export class WorldSimulation {
       return rem === 0 ? { hotbar: nextHotbar, inventory: nextInventory } : null;
     };
 
+    let craftedTimes = targetCount;
     let crafted = tryAtomicBatch(targetCount);
     if (!crafted && targetCount > 1) {
+      craftedTimes = 0;
       let lo = 1;
       let hi = targetCount - 1;
       while (lo <= hi) {
@@ -1300,6 +1377,7 @@ export class WorldSimulation {
         const attempt = tryAtomicBatch(mid);
         if (attempt) {
           crafted = attempt;
+          craftedTimes = mid;
           lo = mid + 1;
         } else {
           hi = mid - 1;
@@ -1307,7 +1385,7 @@ export class WorldSimulation {
       }
     }
 
-    if (!crafted) {
+    if (!crafted || craftedTimes <= 0) {
       rt.send({
         type: 'error',
         code: 'INVENTORY_FULL',
@@ -1319,6 +1397,14 @@ export class WorldSimulation {
     rt.inventoryState.hotbar = crafted.hotbar;
     rt.inventoryState.inventory = crafted.inventory;
     this.commitPlayerInventory(rt, true);
+    rt.send({
+      type: 'action_feedback',
+      action: 'craft',
+      itemId: recipe.outputItemId,
+      label: getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId,
+      count: recipe.outputCount * craftedTimes,
+      craftedTimes,
+    });
     return true;
   }
 
@@ -1340,6 +1426,7 @@ export class WorldSimulation {
     let workingHotbar = rt.inventoryState.hotbar.map(cloneInventorySlot);
     let workingInventory = rt.inventoryState.inventory.map(cloneInventorySlot);
     let totalIngots = 0;
+    const craftedByItem: { itemId: string; count: number }[] = [];
     let hadCraftableOre = false;
 
     for (const recipe of ingotRecipes) {
@@ -1385,7 +1472,9 @@ export class WorldSimulation {
       if (crafted && bestTimes > 0) {
         workingHotbar = crafted.hotbar;
         workingInventory = crafted.inventory;
-        totalIngots += recipe.outputCount * bestTimes;
+        const added = recipe.outputCount * bestTimes;
+        totalIngots += added;
+        craftedByItem.push({ itemId: recipe.outputItemId, count: added });
       }
     }
 
@@ -1403,6 +1492,17 @@ export class WorldSimulation {
     rt.inventoryState.hotbar = workingHotbar;
     rt.inventoryState.inventory = workingInventory;
     this.commitPlayerInventory(rt, true);
+    const summaryParts = craftedByItem
+      .slice(0, 3)
+      .map((e) => `${getItemDef(e.itemId)?.name ?? e.itemId}×${e.count}`)
+      .join('・');
+    const summaryExtra = craftedByItem.length > 3 ? ' 他' : '';
+    rt.send({
+      type: 'action_feedback',
+      action: 'craft_all_ingots',
+      count: totalIngots,
+      summary: `${summaryParts}${summaryExtra}`,
+    });
     return true;
   }
 
@@ -1444,6 +1544,12 @@ export class WorldSimulation {
     slot.durability = Math.round(def.maxDurability * MINING_CONFIG.reinforceDurabilityMultiplier);
     slot.reinforced = true;
     this.commitPlayerInventory(rt, true);
+    rt.send({
+      type: 'action_feedback',
+      action: 'reinforce',
+      itemId: slot.itemId,
+      label: def.name,
+    });
     return true;
   }
 
@@ -1595,17 +1701,21 @@ export class WorldSimulation {
       this.setTile(tx, ty, result.newCell);
     }
 
-    let transferredChestItems = false;
+    let shouldEmitInvSync = false;
     if (!result.resisted) {
       // Server-side tool durability consumption & loot persistence
       if (!effectiveBareHand && selSlot && selDef?.category === 'tool' && typeof selDef.miningDamage === 'number') {
+        const wasAlive = (selSlot.durability ?? 0) > 0;
         consumeSlotDurability(selSlot, 1);
+        if (wasAlive && selSlot.durability !== undefined && selSlot.durability <= 0) {
+          shouldEmitInvSync = true;
+        }
       }
       if (result.destroyed) {
         runtime.inventoryState.tilesMined += 1;
         const dirId = makeDirContainerId(tx, ty);
         if (this.tileDirs.has(dirId)) {
-          this.tileDirs.delete(dirId);
+          this.unindexTileDir(dirId);
           this.dirtyContainers.delete(dirId);
           this.deletedContainerIds.add(dirId);
         }
@@ -1633,7 +1743,7 @@ export class WorldSimulation {
                   });
                 }
                 if (rem < cSlot.count) {
-                  transferredChestItems = true;
+                  shouldEmitInvSync = true;
                 }
               }
             }
@@ -1649,11 +1759,12 @@ export class WorldSimulation {
             rem = addItemToSlots(runtime.inventoryState.inventory, drop.itemId, rem);
           }
           if (rem > 0) {
+            shouldEmitInvSync = true;
             this.combat.spawnWorldDrop(tx + 0.5, ty + 0.5, drop.itemId, rem);
           }
         }
       }
-      this.commitPlayerInventory(runtime, transferredChestItems);
+      this.commitPlayerInventory(runtime, shouldEmitInvSync);
     }
 
     // Send full delta with drops/xp only to actor; other viewers receive terrain + HP sync
@@ -1736,11 +1847,15 @@ export class WorldSimulation {
     const normalizedDir: Direction =
       dir === 0 || dir === 1 || dir === 2 || dir === 3 ? dir : 1;
     const ovDef = getOverlayDef(getOverlayId(res.newCell));
+    const dirId = makeDirContainerId(tx, ty);
     if (ovDef?.directional) {
-      const dirId = makeDirContainerId(tx, ty);
-      this.tileDirs.set(dirId, normalizedDir);
+      this.indexTileDir(dirId, tx, ty, normalizedDir);
       this.deletedContainerIds.delete(dirId);
       this.dirtyContainers.add(dirId);
+    } else if (this.tileDirs.has(dirId)) {
+      this.unindexTileDir(dirId);
+      this.dirtyContainers.delete(dirId);
+      this.deletedContainerIds.add(dirId);
     }
 
     runtime.placeCooldownUntilMs = nowMs + ONLINE_PLACE_COOLDOWN_MS;
@@ -1998,12 +2113,40 @@ export class WorldSimulation {
       );
     }
 
+    const usedItemId = slot.itemId;
+    const usedLabel = cooked ? cooked.dishName : (def?.name ?? slot.itemId);
+    const usedCooked = cooked
+      ? {
+          ...cooked,
+          ingredientIds: [cooked.ingredientIds[0], cooked.ingredientIds[1]] as [string, string],
+          buffs: { ...cooked.buffs },
+          permanentHpSourceIds: [...cooked.permanentHpSourceIds],
+        }
+      : undefined;
+
+    if (usedCooked) {
+      const serverBuff = createActiveFoodBuff(usedCooked);
+      if (serverBuff) {
+        rt.activeFoodBuff = serverBuff;
+      }
+    }
+
     slot.count -= 1;
     if (slot.count <= 0) {
       slots[index] = null;
     }
 
     this.commitPlayerInventory(rt, true);
+    rt.send({
+      type: 'action_feedback',
+      action: 'use_item',
+      itemId: usedItemId,
+      label: usedLabel,
+      hpHeal: Math.round(hpRestore),
+      hungerGain: Math.round(hungerRestore),
+      permGained: Math.round(permDelta),
+      ...(usedCooked ? { cookedData: usedCooked } : {}),
+    });
     return true;
   }
 
@@ -2064,6 +2207,9 @@ export class WorldSimulation {
     rt.vy = 0;
     rt.blocking = false;
     rt.dashActiveSec = 0;
+    rt.activeFoodBuff = null;
+    rt.regenCarry = 0;
+    this.refreshPlayerDerivedCache(rt);
     rt.invulnSec = ONLINE_RESPAWN_INVULN_SEC;
     rt.teleportEpoch += 1;
     rt.moveTimeCreditSec = SERVER_TICK_DT;
@@ -2316,9 +2462,32 @@ export class WorldSimulation {
         runtime.vy = 0;
         runtime.blocking = false;
         runtime.dashActiveSec = 0;
+        runtime.activeFoodBuff = null;
+        runtime.regenCarry = 0;
         runtime.inputQueue.length = 0;
         continue;
       }
+      if (runtime.activeFoodBuff) {
+        runtime.activeFoodBuff.remainingSec -= SERVER_TICK_DT;
+        if (runtime.activeFoodBuff.remainingSec <= 0) {
+          runtime.activeFoodBuff = null;
+          this.refreshPlayerDerivedCache(runtime);
+        } else {
+          const regen = Math.max(0, Math.min(100, runtime.activeFoodBuff.buffs.hpRegenPerSec ?? 0));
+          if (regen > 0 && runtime.record.hp < runtime.cachedCombatStats.maxHp) {
+            runtime.regenCarry += regen * SERVER_TICK_DT;
+            if (runtime.regenCarry >= 1) {
+              const whole = Math.floor(runtime.regenCarry);
+              runtime.regenCarry -= whole;
+              runtime.record.hp = Math.min(runtime.cachedCombatStats.maxHp, runtime.record.hp + whole);
+              this.dirtyPlayers.add(runtime.record.playerId);
+            }
+          }
+        }
+      }
+      const foodSpeedMult =
+        1 + Math.max(0, Math.min(1.0, runtime.activeFoodBuff?.buffs.moveSpeedPct ?? 0));
+      const basePlayerSpeed = ONLINE_PLAYER_SPEED * foodSpeedMult;
 
       // Refill movement time credit at 1.0x real-time, capped at ONLINE_MOVE_MAX_CREDIT_SEC.
       runtime.moveTimeCreditSec = Math.min(
@@ -2371,13 +2540,13 @@ export class WorldSimulation {
           let moveX = inp.moveX;
           let moveY = inp.moveY;
           let speed = runtime.blocking
-            ? ONLINE_PLAYER_SPEED * ONLINE_BLOCK_SPEED_MULTIPLIER
-            : ONLINE_PLAYER_SPEED;
+            ? basePlayerSpeed * ONLINE_BLOCK_SPEED_MULTIPLIER
+            : basePlayerSpeed;
 
           if (runtime.dashActiveSec > 0) {
             moveX = runtime.dashDirX;
             moveY = runtime.dashDirY;
-            speed = ONLINE_PLAYER_SPEED * ONLINE_DASH_SPEED_MULTIPLIER;
+            speed = basePlayerSpeed * ONLINE_DASH_SPEED_MULTIPLIER;
             runtime.dashActiveSec = Math.max(0, runtime.dashActiveSec - stepDt);
           }
 
@@ -2413,7 +2582,7 @@ export class WorldSimulation {
               moveX: runtime.dashDirX,
               moveY: runtime.dashDirY,
               dt: dashDt,
-              speed: ONLINE_PLAYER_SPEED * ONLINE_DASH_SPEED_MULTIPLIER,
+              speed: basePlayerSpeed * ONLINE_DASH_SPEED_MULTIPLIER,
             },
             tileLookup,
             ONLINE_PLAYER_RADIUS,
@@ -2452,6 +2621,13 @@ export class WorldSimulation {
             armorIgnoring: true,
           });
           runtime.record.hp = Math.max(0, runtime.record.hp - dmgRes.finalDamage);
+          if (runtime.record.hp <= 0) {
+            runtime.blocking = false;
+            runtime.dashActiveSec = 0;
+            runtime.activeFoodBuff = null;
+            runtime.regenCarry = 0;
+            runtime.inputQueue.length = 0;
+          }
           runtime.lavaDamageCooldownSec = ONLINE_LAVA_INTERVAL_SEC;
           runtime.invulnSec = Math.max(runtime.invulnSec, 0.35);
           this.dirtyPlayers.add(runtime.record.playerId);
@@ -2521,19 +2697,19 @@ export class WorldSimulation {
         }
       }
 
+      const aoiBuckets = this.combat.buildAoiSnapshotBuckets();
+
       for (const viewer of this.players.values()) {
-        const isVisible = (wx: number, wy: number): boolean => {
-          const key = serverChunkKey(
-            serverChunkCoord(Math.floor(wx)),
-            serverChunkCoord(Math.floor(wy)),
-          );
-          return this.projector.isSubscribed(viewer.record.playerId, key);
-        };
+        const subscribedKeys = this.projector.getPlayerSubscribedKeys(viewer.record.playerId);
 
         const visibleRemotes: RemotePlayerSnapshot[] = [];
         for (const other of this.players.values()) {
           if (other.record.playerId === viewer.record.playerId) continue;
-          if (!isVisible(other.record.x, other.record.y)) {
+          const otherChunkKey = serverChunkKey(
+            serverChunkCoord(Math.floor(other.record.x)),
+            serverChunkCoord(Math.floor(other.record.y)),
+          );
+          if (!this.projector.isSubscribed(viewer.record.playerId, otherChunkKey)) {
             continue;
           }
           visibleRemotes.push({
@@ -2550,6 +2726,24 @@ export class WorldSimulation {
             dead: other.record.hp <= 0,
             appearance: other.cachedAppearance,
           });
+        }
+
+        const viewerEnemies = [];
+        const viewerProjectiles = [];
+        const viewerDrops = [];
+        for (const cKey of subscribedKeys) {
+          const eb = aoiBuckets.enemiesByChunk.get(cKey);
+          if (eb) {
+            for (let i = 0; i < eb.length; i++) viewerEnemies.push(eb[i]);
+          }
+          const pb = aoiBuckets.projectilesByChunk.get(cKey);
+          if (pb) {
+            for (let i = 0; i < pb.length; i++) viewerProjectiles.push(pb[i]);
+          }
+          const db = aoiBuckets.dropsByChunk.get(cKey);
+          if (db) {
+            for (let i = 0; i < db.length; i++) viewerDrops.push(db[i]);
+          }
         }
 
         let viewerAllies: AllyMapMarker[] | undefined;
@@ -2575,13 +2769,15 @@ export class WorldSimulation {
             blockReduction: selfStats.blockReduction,
             permanentMaxHpBonus: selfStats.permanentMaxHpBonus,
             teleportEpoch: viewer.teleportEpoch,
+            moveSpeedMult:
+              1 + Math.max(0, Math.min(1.0, viewer.activeFoodBuff?.buffs.moveSpeedPct ?? 0)),
           },
           players: visibleRemotes,
           ...(viewerAllies !== undefined ? { allies: viewerAllies } : {}),
           onlineCount,
-          enemies: this.combat.projectEnemiesForViewer(isVisible),
-          projectiles: this.combat.projectProjectilesForViewer(isVisible),
-          drops: this.combat.projectDropsForViewer(isVisible),
+          enemies: viewerEnemies,
+          projectiles: viewerProjectiles,
+          drops: viewerDrops,
           activeBoss: this.combat.getActiveBossForPlayer(viewer.record.x, viewer.record.y),
         });
       }
@@ -2613,11 +2809,13 @@ export class WorldSimulation {
         const cy = Number(key.slice(comma + 1));
         const entry = this.ensureChunkLoaded(cx, cy);
         entry.lastUnreferencedAt = null;
+        const dirs = this.getDirsInChunk(entry.cx, entry.cy);
         runtime.send({
           type: 'chunk_data',
           cx: entry.cx,
           cy: entry.cy,
           cellsBase64: encodeCellsToBase64(entry.cells),
+          ...(dirs.length > 0 ? { dirs } : {}),
         });
         this.sendChestsInChunk(runtime, entry.cx, entry.cy);
       }
@@ -2626,11 +2824,13 @@ export class WorldSimulation {
     for (const c of diff.entered) {
       const entry = this.ensureChunkLoaded(c.cx, c.cy);
       entry.lastUnreferencedAt = null;
+      const dirs = this.getDirsInChunk(entry.cx, entry.cy);
       runtime.send({
         type: 'chunk_data',
         cx: entry.cx,
         cy: entry.cy,
         cellsBase64: encodeCellsToBase64(entry.cells),
+        ...(dirs.length > 0 ? { dirs } : {}),
       });
       this.sendChestsInChunk(runtime, entry.cx, entry.cy);
     }
@@ -2887,7 +3087,7 @@ export class WorldSimulation {
       this.unindexChest(cid);
     }
     for (const dirId of unloadedDirIds) {
-      this.tileDirs.delete(dirId);
+      this.unindexTileDir(dirId);
     }
     for (const c of candidates) {
       this.chunks.delete(c.key);

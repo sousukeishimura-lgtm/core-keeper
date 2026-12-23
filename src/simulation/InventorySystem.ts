@@ -396,6 +396,19 @@ export function findNearbyEligibleChests(
   return eligible.slice(0, maxCount).map((e) => e.chest);
 }
 
+function isGenericMaterialSlot(slot: InventorySlot): boolean {
+  if (slot.cookedData) return false;
+  if (slot.reinforced === true) return false;
+  if (
+    typeof slot.durability === 'number' &&
+    typeof slot.maxDurability === 'number' &&
+    slot.durability < slot.maxDurability
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function countAvailableMaterials(
   hotbar: (InventorySlot | null)[],
   inventory: (InventorySlot | null)[],
@@ -405,7 +418,7 @@ export function countAvailableMaterials(
   const counts = new Map<string, number>();
   const addFrom = (slots: (InventorySlot | null)[]) => {
     for (const s of slots) {
-      if (!s) continue;
+      if (!s || !isGenericMaterialSlot(s)) continue;
       counts.set(s.itemId, (counts.get(s.itemId) ?? 0) + s.count);
     }
   };
@@ -437,7 +450,7 @@ export function consumeItemAcrossSources(
   const pullFrom = (slots: (InventorySlot | null)[]) => {
     for (let i = 0; i < slots.length && remaining > 0; i++) {
       const s = slots[i];
-      if (!s || s.itemId !== itemId) continue;
+      if (!s || s.itemId !== itemId || !isGenericMaterialSlot(s)) continue;
       const take = Math.min(remaining, s.count);
       s.count -= take;
       remaining -= take;
@@ -507,8 +520,21 @@ export function canCraftRecipe(
   return true;
 }
 
+function cloneSlot(slot: InventorySlot): InventorySlot {
+  if (!slot.cookedData) return { ...slot };
+  return {
+    ...slot,
+    cookedData: {
+      ...slot.cookedData,
+      ingredientIds: [slot.cookedData.ingredientIds[0], slot.cookedData.ingredientIds[1]],
+      permanentHpSourceIds: [...slot.cookedData.permanentHpSourceIds],
+      buffs: { ...slot.cookedData.buffs },
+    },
+  };
+}
+
 function cloneSlots(slots: (InventorySlot | null)[]): (InventorySlot | null)[] {
-  return slots.map((s) => (s ? { ...s } : null));
+  return slots.map((s) => (s ? cloneSlot(s) : null));
 }
 
 export function craftRecipe(
@@ -591,6 +617,44 @@ export function getMaxCraftableCount(
   return maxTimes;
 }
 
+function computeDirectOutputCapacity(
+  itemId: string,
+  hotbar: (InventorySlot | null)[],
+  inventory: (InventorySlot | null)[],
+  pouches?: PlayerPouchesState,
+): number {
+  const def = getItemDef(itemId);
+  const maxStack = def?.maxStack ?? 99;
+  const canMergeStack = maxStack > 1 && !def?.maxDurability;
+  let room = 0;
+  const countInSlots = (slots: (InventorySlot | null)[]) => {
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) {
+        room += maxStack;
+      } else if (
+        canMergeStack &&
+        s.itemId === itemId &&
+        !s.cookedData &&
+        !s.reinforced &&
+        s.durability === undefined &&
+        s.count < maxStack
+      ) {
+        room += maxStack - s.count;
+      }
+    }
+  };
+  countInSlots(hotbar);
+  countInSlots(inventory);
+  if (pouches) {
+    const pouchKind = classifyItemToPouch(itemId);
+    if (pouchKind) {
+      countInSlots(pouches[pouchKind].slots);
+    }
+  }
+  return room;
+}
+
 export function craftRecipeBatch(
   recipe: RecipeDef,
   requestedCount: number,
@@ -598,6 +662,10 @@ export function craftRecipeBatch(
   nearbyChests: ChestEntity[],
   pouches?: PlayerPouchesState,
 ): { ok: boolean; craftedTimes: number; outputTotal: number; reason?: string } {
+  const outputDef = getItemDef(recipe.outputItemId);
+  if (!outputDef) {
+    return { ok: false, craftedTimes: 0, outputTotal: 0, reason: '製作できないアイテムです' };
+  }
   const counts = countAvailableMaterials(player.hotbar, player.inventory, nearbyChests, pouches);
   const maxPossible = getMaxCraftableCount(recipe, counts);
   if (maxPossible <= 0) {
@@ -609,14 +677,7 @@ export function craftRecipeBatch(
     Math.max(1, Math.min(MAX_BATCH_CRAFT, Math.floor(requestedCount))),
   );
 
-  const tryAtomicCount = (times: number): boolean => {
-    const prevHotbar = cloneSlots(player.hotbar);
-    const prevInventory = cloneSlots(player.inventory);
-    const prevChests = nearbyChests.map((c) => cloneSlots(c.slots));
-    const prevPouches = pouches
-      ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
-      : null;
-
+  const executeCraftInPlace = (times: number): number => {
     for (const ing of recipe.ingredients) {
       consumeItemAcrossSources(
         ing.itemId,
@@ -627,7 +688,6 @@ export function craftRecipeBatch(
         pouches,
       );
     }
-
     const totalOut = recipe.outputCount * times;
     let rem = addItemToSlots(player.hotbar, recipe.outputItemId, totalOut);
     if (rem > 0) {
@@ -636,77 +696,96 @@ export function craftRecipeBatch(
     if (rem > 0 && pouches) {
       rem = addItemToPouches(pouches, recipe.outputItemId, rem);
     }
-    if (rem > 0) {
-      for (let i = 0; i < prevHotbar.length; i++) player.hotbar[i] = prevHotbar[i];
-      for (let i = 0; i < prevInventory.length; i++) player.inventory[i] = prevInventory[i];
-      for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
-        const target = nearbyChests[cIdx].slots;
-        const snap = prevChests[cIdx];
-        for (let i = 0; i < snap.length; i++) target[i] = snap[i];
-      }
-      if (pouches && prevPouches) {
-        for (const entry of prevPouches) {
-          for (let i = 0; i < entry.slots.length; i++) {
-            pouches[entry.kind].slots[i] = entry.slots[i];
-          }
-        }
-      }
-      return false;
-    }
-    return true;
+    return rem;
   };
 
-  if (tryAtomicCount(targetCount)) {
+  // Fast path: if current slots already fit the full output without needing freed ingredient slots,
+  // apply directly with zero array/slot cloning.
+  const directRoom = computeDirectOutputCapacity(
+    recipe.outputItemId,
+    player.hotbar,
+    player.inventory,
+    pouches,
+  );
+  if (directRoom >= recipe.outputCount * targetCount) {
+    const canBypassSnapshot = outputDef.maxStack > 1 && !outputDef.maxDurability;
+    if (canBypassSnapshot) {
+      const rem = executeCraftInPlace(targetCount);
+      if (rem === 0) {
+        return {
+          ok: true,
+          craftedTimes: targetCount,
+          outputTotal: recipe.outputCount * targetCount,
+        };
+      }
+    }
+  }
+
+  // Fallback path when inventory is near capacity and freed ingredient slots may unlock extra room.
+  // Take ONE baseline snapshot and reuse it across binary search iterations (no double-cloning).
+  const baseHotbar = cloneSlots(player.hotbar);
+  const baseInventory = cloneSlots(player.inventory);
+  const baseChests = nearbyChests.map((c) => cloneSlots(c.slots));
+  const basePouches = pouches
+    ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
+    : null;
+
+  const restoreFromBase = () => {
+    for (let i = 0; i < baseHotbar.length; i++) {
+      player.hotbar[i] = baseHotbar[i] ? cloneSlot(baseHotbar[i]!) : null;
+    }
+    for (let i = 0; i < baseInventory.length; i++) {
+      player.inventory[i] = baseInventory[i] ? cloneSlot(baseInventory[i]!) : null;
+    }
+    for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
+      const target = nearbyChests[cIdx].slots;
+      const snap = baseChests[cIdx];
+      for (let i = 0; i < snap.length; i++) {
+        target[i] = snap[i] ? cloneSlot(snap[i]!) : null;
+      }
+    }
+    if (pouches && basePouches) {
+      for (const entry of basePouches) {
+        for (let i = 0; i < entry.slots.length; i++) {
+          pouches[entry.kind].slots[i] = entry.slots[i] ? cloneSlot(entry.slots[i]!) : null;
+        }
+      }
+    }
+  };
+
+  if (executeCraftInPlace(targetCount) === 0) {
     return {
       ok: true,
       craftedTimes: targetCount,
       outputTotal: recipe.outputCount * targetCount,
     };
   }
+  restoreFromBase();
 
-  // Binary search the maximum batch that fits into available slots
+  // Binary search the maximum batch that fits into available + freed slots
   let lo = 1;
   let hi = targetCount - 1;
   let best = 0;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const snapHotbar = cloneSlots(player.hotbar);
-    const snapInv = cloneSlots(player.inventory);
-    const snapChests = nearbyChests.map((c) => cloneSlots(c.slots));
-    const snapPouches = pouches
-      ? POUCH_KINDS.map((k) => ({ kind: k, slots: cloneSlots(pouches[k].slots) }))
-      : null;
-
-    if (tryAtomicCount(mid)) {
+    const ok = executeCraftInPlace(mid) === 0;
+    restoreFromBase();
+    if (ok) {
       best = mid;
-      // Restore before testing larger mid
-      for (let i = 0; i < snapHotbar.length; i++) player.hotbar[i] = snapHotbar[i];
-      for (let i = 0; i < snapInv.length; i++) player.inventory[i] = snapInv[i];
-      for (let cIdx = 0; cIdx < nearbyChests.length; cIdx++) {
-        const target = nearbyChests[cIdx].slots;
-        const snap = snapChests[cIdx];
-        for (let i = 0; i < snap.length; i++) target[i] = snap[i];
-      }
-      if (pouches && snapPouches) {
-        for (const entry of snapPouches) {
-          for (let i = 0; i < entry.slots.length; i++) {
-            pouches[entry.kind].slots[i] = entry.slots[i];
-          }
-        }
-      }
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
 
-  if (best > 0 && tryAtomicCount(best)) {
+  if (best > 0 && executeCraftInPlace(best) === 0) {
     return {
       ok: true,
       craftedTimes: best,
       outputTotal: recipe.outputCount * best,
     };
   }
+  restoreFromBase();
 
   return { ok: false, craftedTimes: 0, outputTotal: 0, reason: 'インベントリに空きがありません' };
 }

@@ -23,6 +23,7 @@ function hashIdToPhase(id: string): number {
 
 interface BombVisual {
   root: THREE.Group;
+  sphere: THREE.Mesh;
   sphereMat: THREE.MeshStandardMaterial;
   ring: THREE.Mesh;
   ringMat: THREE.MeshBasicMaterial;
@@ -148,6 +149,12 @@ export class CattleRenderer {
     for (const c of cattle) {
       active.add(c.id);
       let vis = this.cattleVisuals.get(c.id);
+      if (vis && (vis.speciesId !== c.speciesId || vis.colorGene !== c.colorGene)) {
+        this.scene.remove(vis.root);
+        vis.bodyMat.dispose();
+        vis.accentMat.dispose();
+        vis = undefined;
+      }
       if (!vis) {
         vis = this.buildCattleVisual(c);
         this.cattleVisuals.set(c.id, vis);
@@ -204,7 +211,7 @@ export class CattleRenderer {
         root.add(ring);
 
         this.scene.add(root);
-        vis = { root, sphereMat, ring, ringMat };
+        vis = { root, sphere, sphereMat, ring, ringMat };
         this.bombVisuals.set(b.uid, vis);
       }
 
@@ -214,7 +221,7 @@ export class CattleRenderer {
       vis.sphereMat.emissiveIntensity = 0.45 + flash * 1.6;
       vis.ringMat.opacity = 0.25 + flash * 0.45;
       const pulse = 1 + progress * 0.24 + flash * 0.08;
-      vis.root.children[0].scale.setScalar(pulse);
+      vis.sphere.scale.setScalar(pulse);
     }
 
     for (const [uid, vis] of this.bombVisuals.entries()) {

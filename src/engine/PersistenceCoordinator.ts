@@ -44,11 +44,22 @@ export interface SaveSnapshotResult {
  * and the world Web Worker (OPFS), including gzip export/import merging and
  * in-flight deduplication for asynchronous chunk fallback loads.
  */
+interface InFlightOpfsSave {
+  worldId: string;
+  cx: number;
+  cy: number;
+  cells: Uint32Array;
+  chunk?: ChunkData;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const OPFS_SAVE_TIMEOUT_MS = 15_000;
+
 export class PersistenceCoordinator {
   private readonly saveManager: SaveManagerLike;
   private readonly inFlightChunkFallbacks = new Map<string, Promise<Uint32Array | null>>();
   private readonly inFlightPersistedLoads = new Map<string, Promise<Uint32Array | null>>();
-  private readonly inFlightOpfsSaves = new Map<string, Uint32Array>();
+  private readonly inFlightOpfsSaves = new Map<string, InFlightOpfsSave>();
 
   constructor(saveManager: SaveManagerLike = new SaveManager()) {
     this.saveManager = saveManager;
@@ -79,7 +90,13 @@ export class PersistenceCoordinator {
   }
 
   public clearWorld(worldId: string): Promise<void> {
-    this.inFlightOpfsSaves.clear();
+    const prefix = `${worldId}:`;
+    for (const [k, entry] of this.inFlightOpfsSaves.entries()) {
+      if (k.startsWith(prefix)) {
+        clearTimeout(entry.timer);
+        this.inFlightOpfsSaves.delete(k);
+      }
+    }
     return this.saveManager.clearWorld(worldId);
   }
 
@@ -163,10 +180,43 @@ export class PersistenceCoordinator {
   }
 
   /**
+   * Rescues all pending in-flight OPFS saves (e.g., when the Web Worker crashes or terminates)
+   * into IndexedDB fallback storage, restoring `dirtySave = true` if fallback also fails.
+   */
+  public async handleOpfsWorkerError(worldId?: string): Promise<void> {
+    const entries: Array<[string, InFlightOpfsSave]> = [];
+    for (const [k, entry] of this.inFlightOpfsSaves.entries()) {
+      if (!worldId || entry.worldId === worldId) {
+        clearTimeout(entry.timer);
+        this.inFlightOpfsSaves.delete(k);
+        entries.push([k, entry]);
+      }
+    }
+    await Promise.all(
+      entries.map(async ([, entry]) => {
+        const payload =
+          entry.chunk && !entry.chunk.awaitingPersistedLoad
+            ? entry.chunk.cells.slice()
+            : entry.cells;
+        const ok = await this.saveManager.saveChunkFallback(
+          entry.worldId,
+          entry.cx,
+          entry.cy,
+          payload,
+        );
+        if (entry.chunk && !entry.chunk.awaitingPersistedLoad) {
+          entry.chunk.dirtySave = !ok;
+        }
+      }),
+    );
+  }
+
+  /**
    * Handles worker `CHUNK_SAVED` acknowledgement.
    * If OPFS write succeeded, drops the rescue buffer.
    * If OPFS write failed (`persistedToOpfs === false`), rescues the chunk into
    * IndexedDB even if the chunk was already unloaded from memory.
+   * If both OPFS and IndexedDB fail, restores `activeChunk.dirtySave = true`.
    */
   public async handleOpfsChunkSaved(
     worldId: string,
@@ -175,25 +225,32 @@ export class PersistenceCoordinator {
     persistedToOpfs: boolean,
     activeChunk?: ChunkData,
   ): Promise<boolean> {
-    const key = chunkKey(cx, cy);
-    const buffered = this.inFlightOpfsSaves.get(key);
-    this.inFlightOpfsSaves.delete(key);
+    const key = `${worldId}:${chunkKey(cx, cy)}`;
+    const entry = this.inFlightOpfsSaves.get(key);
+    if (entry) {
+      clearTimeout(entry.timer);
+      this.inFlightOpfsSaves.delete(key);
+    }
 
     if (persistedToOpfs) {
       return true;
     }
 
+    const targetChunk = activeChunk ?? entry?.chunk;
     const payload =
-      activeChunk && !activeChunk.awaitingPersistedLoad
-        ? activeChunk.cells.slice()
-        : buffered;
+      targetChunk && !targetChunk.awaitingPersistedLoad
+        ? targetChunk.cells.slice()
+        : entry?.cells;
     if (!payload) {
+      if (targetChunk && !targetChunk.awaitingPersistedLoad) {
+        targetChunk.dirtySave = true;
+      }
       return false;
     }
 
     const ok = await this.saveManager.saveChunkFallback(worldId, cx, cy, payload);
-    if (ok && activeChunk && !activeChunk.awaitingPersistedLoad) {
-      activeChunk.dirtySave = false;
+    if (targetChunk && !targetChunk.awaitingPersistedLoad) {
+      targetChunk.dirtySave = !ok;
     }
     return ok;
   }
@@ -249,9 +306,40 @@ export class PersistenceCoordinator {
     }
 
     if (bridge.isOpfsWorkerReady()) {
+      const key = `${worldId}:${chunk.key}`;
+      const existing = this.inFlightOpfsSaves.get(key);
+      if (existing) {
+        clearTimeout(existing.timer);
+      }
       const rescueCopy = chunk.cells.slice();
       const workerCopy = chunk.cells.slice();
-      this.inFlightOpfsSaves.set(chunk.key, rescueCopy);
+      const timer = setTimeout(() => {
+        const timedOut = this.inFlightOpfsSaves.get(key);
+        if (!timedOut || timedOut.timer !== timer) return;
+        this.inFlightOpfsSaves.delete(key);
+        const payload =
+          timedOut.chunk && !timedOut.chunk.awaitingPersistedLoad
+            ? timedOut.chunk.cells.slice()
+            : timedOut.cells;
+        void this.saveManager
+          .saveChunkFallback(worldId, timedOut.cx, timedOut.cy, payload)
+          .then((ok) => {
+            if (!ok && timedOut.chunk && !timedOut.chunk.awaitingPersistedLoad) {
+              timedOut.chunk.dirtySave = true;
+            }
+          });
+      }, OPFS_SAVE_TIMEOUT_MS);
+      if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref();
+      }
+      this.inFlightOpfsSaves.set(key, {
+        worldId,
+        cx: chunk.cx,
+        cy: chunk.cy,
+        cells: rescueCopy,
+        chunk,
+        timer,
+      });
       bridge.postWorker(
         {
           type: 'SAVE_CHUNK',
@@ -266,7 +354,7 @@ export class PersistenceCoordinator {
     }
     const idbCopy = chunk.cells.slice();
     return this.saveManager.saveChunkFallback(worldId, chunk.cx, chunk.cy, idbCopy).then((ok) => {
-      if (ok) chunk.dirtySave = false;
+      chunk.dirtySave = !ok;
       return ok;
     });
   }
