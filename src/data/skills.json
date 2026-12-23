@@ -1,0 +1,209 @@
+{
+  "config": {
+    "maxLevel": 100,
+    "levelsPerTalentPoint": 5,
+    "maxTalentPointsPerSkill": 20,
+    "talentResetCoinCost": 200,
+    "hungerInitial": 70,
+    "hungerMax": 100,
+    "hungerTilesPerPointNormal": 20,
+    "hungerTilesPerPointCasual": 40,
+    "wellFedBaseThreshold": 75,
+    "wellFedMinThreshold": 50,
+    "wellFedBonusPct": 0.05,
+    "starvingThreshold": 25,
+    "cookingBaseRareChance": 0.12,
+    "cookingBaseEpicChance": 0.03,
+    "cookingDualGoldenMultiplier": 1.15,
+    "cookingQualityMultipliers": {
+      "normal": 1.0,
+      "rare": 1.25,
+      "epic": 1.5
+    }
+  },
+  "skills": [
+    {
+      "id": "mining",
+      "name": "採掘",
+      "shortLabel": "採掘",
+      "accentHex": "#f59e0b",
+      "passiveDescription": "採掘力 +1 / Lv",
+      "passivePerLevel": 1.0,
+      "passiveUnit": "flat",
+      "xpBase": 25,
+      "xpPerLevel": 8,
+      "talents": [
+        { "id": "mining_power", "name": "強打採掘", "description": "採掘ダメージ +4% / ランク", "maxRank": 5, "effectKey": "miningDamagePct", "valuePerRank": 0.04 },
+        { "id": "mining_extra_ore", "name": "鉱脈発見", "description": "追加鉱石ドロップ率 +3% / ランク", "maxRank": 5, "effectKey": "extraOreChance", "valuePerRank": 0.03 }
+      ]
+    },
+    {
+      "id": "running",
+      "name": "走破",
+      "shortLabel": "走破",
+      "accentHex": "#38bdf8",
+      "passiveDescription": "移動速度 +0.2% / Lv",
+      "passivePerLevel": 0.002,
+      "passiveUnit": "pct",
+      "xpBase": 30,
+      "xpPerLevel": 10,
+      "talents": [
+        { "id": "running_speed", "name": "健脚", "description": "移動速度 +2% / ランク", "maxRank": 5, "effectKey": "moveSpeedPct", "valuePerRank": 0.02 },
+        { "id": "running_stride", "name": "省エネ歩行", "description": "満腹消費距離 +3タイル / ランク", "maxRank": 5, "effectKey": "hungerStrideBonus", "valuePerRank": 3 }
+      ]
+    },
+    {
+      "id": "melee",
+      "name": "近接戦闘",
+      "shortLabel": "近接",
+      "accentHex": "#ef4444",
+      "passiveDescription": "近接攻撃 +0.5% / Lv",
+      "passivePerLevel": 0.005,
+      "passiveUnit": "pct",
+      "xpBase": 30,
+      "xpPerLevel": 10,
+      "talents": [
+        { "id": "melee_power", "name": "剛剣", "description": "近接ダメージ +4% / ランク", "maxRank": 5, "effectKey": "meleeDamagePct", "valuePerRank": 0.04 },
+        { "id": "melee_crit", "name": "急所突き", "description": "クリティカル率 +2% / ランク", "maxRank": 5, "effectKey": "critChance", "valuePerRank": 0.02 }
+      ]
+    },
+    {
+      "id": "vitality",
+      "name": "生命力",
+      "shortLabel": "生命",
+      "accentHex": "#22c55e",
+      "passiveDescription": "最大HP +1 / Lv",
+      "passivePerLevel": 1.0,
+      "passiveUnit": "flat",
+      "xpBase": 35,
+      "xpPerLevel": 12,
+      "talents": [
+        { "id": "vitality_hp", "name": "頑強な体躯", "description": "最大HP +10 / ランク", "maxRank": 5, "effectKey": "maxHpFlat", "valuePerRank": 10 },
+        { "id": "vitality_regen", "name": "自然治癒", "description": "HP自然回復 +0.4/秒 / ランク", "maxRank": 5, "effectKey": "hpRegenPerSec", "valuePerRank": 0.4 }
+      ]
+    },
+    {
+      "id": "crafting",
+      "name": "製作",
+      "shortLabel": "製作",
+      "accentHex": "#d97706",
+      "passiveDescription": "防具強化 +0.3% / Lv",
+      "passivePerLevel": 0.003,
+      "passiveUnit": "pct",
+      "xpBase": 25,
+      "xpPerLevel": 8,
+      "talents": [
+        { "id": "crafting_armor", "name": "鍛造の心得", "description": "防御力 +3 / ランク", "maxRank": 5, "effectKey": "armorFlat", "valuePerRank": 3 },
+        { "id": "crafting_block", "name": "堅牢な盾", "description": "ガード軽減 +3% / ランク", "maxRank": 5, "effectKey": "blockBonusPct", "valuePerRank": 0.03 }
+      ]
+    },
+    {
+      "id": "ranged",
+      "name": "遠距離",
+      "shortLabel": "遠距離",
+      "accentHex": "#14b8a6",
+      "passiveDescription": "遠距離攻撃 +0.5% / Lv",
+      "passivePerLevel": 0.005,
+      "passiveUnit": "pct",
+      "xpBase": 30,
+      "xpPerLevel": 10,
+      "talents": [
+        { "id": "ranged_power", "name": "精密射撃", "description": "遠距離ダメージ +4% / ランク", "maxRank": 5, "effectKey": "rangedDamagePct", "valuePerRank": 0.04 },
+        { "id": "ranged_crit", "name": "狙撃眼", "description": "クリティカル率 +2% / ランク", "maxRank": 5, "effectKey": "critChance", "valuePerRank": 0.02 }
+      ]
+    },
+    {
+      "id": "farming",
+      "name": "農業",
+      "shortLabel": "農業",
+      "accentHex": "#84cc16",
+      "passiveDescription": "追加収穫 +0.4% / Lv",
+      "passivePerLevel": 0.004,
+      "passiveUnit": "pct",
+      "xpBase": 20,
+      "xpPerLevel": 7,
+      "talents": [
+        { "id": "farming_yield", "name": "豊作", "description": "追加収穫率 +5% / ランク", "maxRank": 5, "effectKey": "extraHarvestChance", "valuePerRank": 0.05 },
+        { "id": "farming_golden", "name": "黄金の芽", "description": "黄金作物率 +3% / ランク", "maxRank": 5, "effectKey": "rareHarvestChance", "valuePerRank": 0.03 }
+      ]
+    },
+    {
+      "id": "fishing",
+      "name": "釣り",
+      "shortLabel": "釣り",
+      "accentHex": "#0ea5e9",
+      "passiveDescription": "希少魚率 +0.4% / Lv",
+      "passivePerLevel": 0.004,
+      "passiveUnit": "pct",
+      "xpBase": 20,
+      "xpPerLevel": 7,
+      "talents": [
+        { "id": "fishing_rare", "name": "大物狙い", "description": "希少魚獲得率 +4% / ランク", "maxRank": 5, "effectKey": "rareFishChance", "valuePerRank": 0.04 },
+        { "id": "fishing_all_dmg", "name": "海の恵み", "description": "全攻撃力 +2% / ランク", "maxRank": 5, "effectKey": "allDamagePct", "valuePerRank": 0.02 }
+      ]
+    },
+    {
+      "id": "cooking",
+      "name": "料理",
+      "shortLabel": "料理",
+      "accentHex": "#fb923c",
+      "passiveDescription": "追加調理 +0.4% / Lv",
+      "passivePerLevel": 0.004,
+      "passiveUnit": "pct",
+      "xpBase": 1,
+      "xpPerLevel": 1,
+      "isCookingCurve": true,
+      "talents": [
+        { "id": "cooking_well_fed_threshold", "name": "満腹上手", "description": "満腹ボーナスの閾値を -5 / ランク (下限50)", "maxRank": 5, "effectKey": "wellFedThresholdReduction", "valuePerRank": 5 },
+        { "id": "cooking_quality", "name": "一流料理人", "description": "レア・エピック料理率 +5% / ランク", "maxRank": 5, "effectKey": "cookingQualityBonus", "valuePerRank": 0.05 },
+        { "id": "cooking_duration", "name": "滋味持続", "description": "料理バフ時間 +10% / ランク", "maxRank": 5, "effectKey": "foodDurationPct", "valuePerRank": 0.1 },
+        { "id": "cooking_heal", "name": "栄養満点", "description": "食事HP回復 +8% / ランク", "maxRank": 5, "effectKey": "foodHealPct", "valuePerRank": 0.08 }
+      ]
+    },
+    {
+      "id": "magic",
+      "name": "魔法",
+      "shortLabel": "魔法",
+      "accentHex": "#a855f7",
+      "passiveDescription": "魔法攻撃 +0.5% / Lv",
+      "passivePerLevel": 0.005,
+      "passiveUnit": "pct",
+      "xpBase": 30,
+      "xpPerLevel": 10,
+      "talents": [
+        { "id": "magic_power", "name": "魔力増幅", "description": "魔法ダメージ +4% / ランク", "maxRank": 5, "effectKey": "magicDamagePct", "valuePerRank": 0.04 },
+        { "id": "magic_all", "name": "秘術共鳴", "description": "全ダメージ +2% / ランク", "maxRank": 5, "effectKey": "allDamagePct", "valuePerRank": 0.02 }
+      ]
+    },
+    {
+      "id": "summoning",
+      "name": "召喚",
+      "shortLabel": "召喚",
+      "accentHex": "#c084fc",
+      "passiveDescription": "召喚強化 +0.5% / Lv",
+      "passivePerLevel": 0.005,
+      "passiveUnit": "pct",
+      "xpBase": 30,
+      "xpPerLevel": 10,
+      "talents": [
+        { "id": "summon_power", "name": "使役強化", "description": "召喚効果 +5% / ランク", "maxRank": 5, "effectKey": "summonBonusPct", "valuePerRank": 0.05 },
+        { "id": "summon_armor", "name": "霊体の護り", "description": "防御力 +3 / ランク", "maxRank": 5, "effectKey": "armorFlat", "valuePerRank": 3 }
+      ]
+    },
+    {
+      "id": "explosives",
+      "name": "爆破",
+      "shortLabel": "爆破",
+      "accentHex": "#f43f5e",
+      "passiveDescription": "爆発威力 +0.5% / Lv",
+      "passivePerLevel": 0.005,
+      "passiveUnit": "pct",
+      "xpBase": 25,
+      "xpPerLevel": 9,
+      "talents": [
+        { "id": "explosives_power", "name": "火薬調合", "description": "爆発ダメージ +6% / ランク", "maxRank": 5, "effectKey": "explosiveDamagePct", "valuePerRank": 0.06 },
+        { "id": "explosives_mining", "name": "発破採掘", "description": "採掘ダメージ +3% / ランク", "maxRank": 5, "effectKey": "miningDamagePct", "valuePerRank": 0.03 }
+      ]
+    }
+  ]
+}

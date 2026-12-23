@@ -1,0 +1,50 @@
+{
+  "power": {
+    "generatorStrength": 23,
+    "leverStrength": 11,
+    "pressurePlateStrength": 11,
+    "kineticDynamoStrength": 15,
+    "kineticDynamoPulseSec": 1.0,
+    "weakSignalThreshold": 5,
+    "logicRequiredPoweredInputs": 2,
+    "defaultDelaySec": 1.0
+  },
+  "boulder": {
+    "maxReserve": 1800,
+    "maxDrillsPerBoulder": 8,
+    "drillSingleRatePerHour": 27,
+    "drillEightRatePerHour": 15,
+    "drillWallDamagePerSec": 60
+  },
+  "logistics": {
+    "conveyorSpeedTilesPerSec": 2.4,
+    "robotArmCycleSec": 0.9,
+    "autoFurnaceSmeltSec": 3.0,
+    "autoFurnaceMaxQueue": 64,
+    "fishTrapCatchIntervalSec": 22.0,
+    "fishTrapMaxStorage": 12,
+    "fishTrapPool": [
+      { "itemId": "cave_guppy", "weight": 55 },
+      { "itemId": "azure_salmon", "weight": 30 },
+      { "itemId": "golden_carp", "weight": 15 }
+    ]
+  },
+  "boulderOreMap": {
+    "64": "copper_ore",
+    "65": "tin_ore",
+    "66": "iron_ore",
+    "67": "gold_ore",
+    "68": "crimson_ore"
+  },
+  "oreToIngot": {
+    "copper_ore": "copper_ingot",
+    "tin_ore": "tin_ingot",
+    "iron_ore": "iron_ingot",
+    "gold_ore": "gold_ingot",
+    "crimson_ore": "crimson_ingot",
+    "azure_ore": "azure_ingot",
+    "stardust_ore": "stardust_ingot",
+    "solar_ore": "solar_ingot",
+    "void_ore": "void_ingot"
+  }
+}
