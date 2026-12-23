@@ -33,6 +33,16 @@ export interface StoredContainerRecord {
   dataJson: string;
 }
 
+export interface StoredWorldDropRecord {
+  id: number;
+  itemId: string;
+  count: number;
+  x: number;
+  y: number;
+  metaJson: string;
+  createdAt: number;
+}
+
 export interface DirtyFlushPayload {
   meta?: Record<string, string>;
   chunks: Array<{ cx: number; cy: number; cells: Uint32Array }>;
@@ -77,6 +87,9 @@ export class WorldRepository {
   private readonly stmtGetPlayerByTokenHash: StatementSync;
   private readonly stmtGetPlayerById: StatementSync;
   private readonly stmtUpsertPlayer: StatementSync;
+  private readonly stmtGetAllWorldDrops: StatementSync;
+  private readonly stmtUpsertWorldDrop: StatementSync;
+  private readonly stmtDeleteWorldDrop: StatementSync;
 
   constructor(options?: {
     dbPath?: string;
@@ -143,6 +156,13 @@ export class WorldRepository {
     this.stmtUpsertPlayer = this.db.prepare(
       'INSERT INTO players (player_id, nickname, token_hash, x, y, hp, inventory_json, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(player_id) DO UPDATE SET nickname = excluded.nickname, token_hash = excluded.token_hash, x = excluded.x, y = excluded.y, hp = excluded.hp, inventory_json = excluded.inventory_json, last_seen_at = excluded.last_seen_at',
     );
+    this.stmtGetAllWorldDrops = this.db.prepare(
+      'SELECT id, item_id, count, x, y, meta_json, created_at FROM world_drops ORDER BY id ASC',
+    );
+    this.stmtUpsertWorldDrop = this.db.prepare(
+      'INSERT INTO world_drops (id, item_id, count, x, y, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id = excluded.item_id, count = excluded.count, x = excluded.x, y = excluded.y, meta_json = excluded.meta_json',
+    );
+    this.stmtDeleteWorldDrop = this.db.prepare('DELETE FROM world_drops WHERE id = ?');
 
     if (this.getMeta('schema_version') === null) {
       // Seed local schema_version directly without enqueueing a cloud write before hydrateFromCloud().
@@ -399,6 +419,46 @@ export class WorldRepository {
       player.lastSeenAt,
     );
     this.cloudSync?.enqueuePlayer(player);
+  }
+
+  public loadWorldDrops(): StoredWorldDropRecord[] {
+    if (this.closed) return [];
+    const rows = this.stmtGetAllWorldDrops.all() as Array<{
+      id: number;
+      item_id: string;
+      count: number;
+      x: number;
+      y: number;
+      meta_json: string;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      itemId: r.item_id,
+      count: r.count,
+      x: r.x,
+      y: r.y,
+      metaJson: r.meta_json,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public upsertWorldDrop(drop: StoredWorldDropRecord): void {
+    if (this.closed) return;
+    this.stmtUpsertWorldDrop.run(
+      drop.id,
+      drop.itemId,
+      drop.count,
+      drop.x,
+      drop.y,
+      drop.metaJson,
+      drop.createdAt,
+    );
+  }
+
+  public deleteWorldDrop(id: number): void {
+    if (this.closed) return;
+    this.stmtDeleteWorldDrop.run(id);
   }
 
   /**

@@ -37,3 +37,16 @@ CREATE TABLE IF NOT EXISTS players (
   last_seen_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_players_token_hash ON players(token_hash);
+
+-- 5. 永続化対象の地上ドロップ（重要ドロップ）
+CREATE TABLE IF NOT EXISTS world_drops (
+  id         INTEGER PRIMARY KEY,
+  item_id    TEXT NOT NULL,
+  count      INTEGER NOT NULL,
+  x          REAL NOT NULL,
+  y          REAL NOT NULL,
+  meta_json  TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_world_drops_pos ON world_drops(x, y);
+

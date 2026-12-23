@@ -1,7 +1,9 @@
 import { canOccupyShared, isCellWalkableShared } from '../shared/collision';
 import {
+  ARC1_BOSS_RESPAWN_COOLDOWN_SEC,
   ONLINE_DROP_LIFETIME_SEC,
   ONLINE_DROP_MAX_COUNT,
+  ONLINE_IMPORTANT_DROP_MAX_COUNT,
   ONLINE_PLAYER_INVULN_SEC,
   ONLINE_PLAYER_RADIUS,
   ONLINE_PROJECTILE_MAX_COUNT,
@@ -11,11 +13,12 @@ import {
   serverChunkCoord,
   serverChunkKey,
 } from '../shared/constants';
-import type {
-  CombatEventMessage,
-  DropSnapshot,
-  EnemySnapshot,
-  ProjectileSnapshot,
+import {
+  type CombatEventMessage,
+  type DropSnapshot,
+  type EnemySnapshot,
+  type ProjectileSnapshot,
+  sanitizeCookedDishData,
 } from '../shared/protocol';
 import { ALL_BOSSES, getEnemyDef, getItemDef } from '../src/data/registry';
 import {
@@ -81,6 +84,78 @@ export interface OnlineDropEntry extends DropSnapshot {
   priority?: boolean;
 }
 
+export interface RestorableWorldDropRecord {
+  id: number;
+  itemId: string;
+  count: number;
+  x: number;
+  y: number;
+  metaJson: string;
+}
+
+export function isImportantDrop(itemId: string, meta?: OnlineDropSlotMeta): boolean {
+  if (meta?.priority) return true;
+  if (getItemDef(itemId)?.category === 'boss_core') return true;
+  if (
+    meta?.durability !== undefined ||
+    meta?.maxDurability !== undefined ||
+    Boolean(meta?.reinforced) ||
+    Boolean(meta?.cookedData)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function cloneCookedDishData(c: CookedDishData): CookedDishData {
+  return {
+    ...c,
+    ingredientIds: [c.ingredientIds[0], c.ingredientIds[1]],
+    permanentHpSourceIds: [...c.permanentHpSourceIds],
+    buffs: { ...c.buffs },
+  };
+}
+
+function cookedDataEquals(a: CookedDishData, b: CookedDishData): boolean {
+  if (
+    a.pairKey !== b.pairKey ||
+    a.dishName !== b.dishName ||
+    a.quality !== b.quality ||
+    a.dualGoldenBonus !== b.dualGoldenBonus ||
+    a.hungerRestore !== b.hungerRestore ||
+    a.hpRestore !== b.hpRestore ||
+    a.permanentMaxHpBonus !== b.permanentMaxHpBonus ||
+    a.ingredientIds[0] !== b.ingredientIds[0] ||
+    a.ingredientIds[1] !== b.ingredientIds[1] ||
+    a.permanentHpSourceIds.length !== b.permanentHpSourceIds.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.permanentHpSourceIds.length; i++) {
+    if (a.permanentHpSourceIds[i] !== b.permanentHpSourceIds[i]) return false;
+  }
+  return (
+    a.buffs.damagePct === b.buffs.damagePct &&
+    a.buffs.miningPct === b.buffs.miningPct &&
+    a.buffs.armorFlat === b.buffs.armorFlat &&
+    a.buffs.moveSpeedPct === b.buffs.moveSpeedPct &&
+    a.buffs.critPct === b.buffs.critPct &&
+    a.buffs.hpRegenPerSec === b.buffs.hpRegenPerSec &&
+    a.buffs.durationSec === b.buffs.durationSec
+  );
+}
+
+function getBossCoreItemIds(def: EnemyDef): string[] {
+  const ids: string[] = [];
+  for (let i = 0; i < def.drops.length; i++) {
+    const itemId = def.drops[i].itemId;
+    if (getItemDef(itemId)?.category === 'boss_core' && !ids.includes(itemId)) {
+      ids.push(itemId);
+    }
+  }
+  return ids;
+}
+
 interface EnemyStageCacheEntry {
   x: number;
   y: number;
@@ -97,6 +172,7 @@ export interface OnlineCombatHost {
   getLoadedTileFast: (tx: number, ty: number) => number;
   getDefeatedBossCount?: () => number;
   getOnlinePlayerCount?: () => number;
+  isCoreSocketed?: (coreItemId: string) => boolean;
   onPlayerDamaged: (playerId: string, finalDamage: number, blocked: boolean) => void;
   onPlayerArmorDamaged?: (playerId: string) => void;
   onPlayerShieldBlocked?: (playerId: string) => void;
@@ -108,6 +184,8 @@ export interface OnlineCombatHost {
     meta?: OnlineDropSlotMeta,
   ) => number;
   onDefeatedBossChanged: () => void;
+  onSaveImportantDrop?: (drop: OnlineDropEntry) => void;
+  onDeleteImportantDrop?: (dropId: number) => void;
   broadcastEventAt: (x: number, y: number, event: CombatEventMessage) => void;
   sendEventToPlayer: (playerId: string, event: CombatEventMessage) => void;
 }
@@ -120,6 +198,7 @@ export class OnlineCombatSystem {
   private readonly host: OnlineCombatHost;
   private readonly mobSpawner = new MobSpawnSystem();
   private readonly enemyStageCache = new Map<number, EnemyStageCacheEntry>();
+  private readonly lastBossKillSimSec = new Map<string, number>();
   private defeatedBossIds = new Set<string>();
   private nextEnemyUid = 1;
   private nextProjectileUid = 1;
@@ -139,9 +218,105 @@ export class OnlineCombatSystem {
   public clearTransientEntities(): void {
     this.enemies.length = 0;
     this.projectiles.length = 0;
-    this.drops.length = 0;
+    this.drops = this.drops.filter((d) => isImportantDrop(d.itemId, d));
     this.enemyStageCache.clear();
     this.initialMobsSeeded = false;
+  }
+
+  public restoreImportantDrops(records: readonly RestorableWorldDropRecord[]): void {
+    const existingIds = new Set<number>();
+    let maxSeenId = 0;
+    for (let i = 0; i < this.drops.length; i++) {
+      existingIds.add(this.drops[i].id);
+      if (this.drops[i].id > maxSeenId) maxSeenId = this.drops[i].id;
+    }
+
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (!rec || !Number.isInteger(rec.id) || rec.id <= 0) continue;
+      if (rec.id > maxSeenId) maxSeenId = rec.id;
+      if (existingIds.has(rec.id)) continue;
+      if (typeof rec.itemId !== 'string' || rec.itemId.length === 0) continue;
+      if (!Number.isInteger(rec.count) || rec.count <= 0) continue;
+      if (!Number.isFinite(rec.x) || !Number.isFinite(rec.y)) continue;
+      if (typeof rec.metaJson !== 'string') continue;
+
+      let parsedRaw: unknown;
+      try {
+        parsedRaw = JSON.parse(rec.metaJson);
+      } catch {
+        continue;
+      }
+      if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) continue;
+      const metaObj = parsedRaw as Record<string, unknown>;
+
+      let durability: number | undefined;
+      if (metaObj.durability !== undefined) {
+        if (
+          typeof metaObj.durability !== 'number' ||
+          !Number.isFinite(metaObj.durability) ||
+          metaObj.durability < 0
+        ) {
+          continue;
+        }
+        durability = metaObj.durability;
+      }
+
+      let maxDurability: number | undefined;
+      if (metaObj.maxDurability !== undefined) {
+        if (
+          typeof metaObj.maxDurability !== 'number' ||
+          !Number.isFinite(metaObj.maxDurability) ||
+          metaObj.maxDurability <= 0
+        ) {
+          continue;
+        }
+        maxDurability = metaObj.maxDurability;
+      }
+
+      let reinforced: boolean | undefined;
+      if (metaObj.reinforced !== undefined) {
+        if (typeof metaObj.reinforced !== 'boolean') continue;
+        if (metaObj.reinforced) reinforced = true;
+      }
+
+      let priority: boolean | undefined;
+      if (metaObj.priority !== undefined) {
+        if (typeof metaObj.priority !== 'boolean') continue;
+        if (metaObj.priority) priority = true;
+      }
+
+      let cookedData: CookedDishData | undefined;
+      if (metaObj.cookedData !== undefined) {
+        const sanitized = sanitizeCookedDishData(metaObj.cookedData);
+        if (!sanitized) continue;
+        cookedData = sanitized;
+      }
+
+      if (!getItemDef(rec.itemId) && !cookedData) continue;
+
+      const entry: OnlineDropEntry = {
+        id: rec.id,
+        itemId: rec.itemId,
+        count: rec.count,
+        x: rec.x,
+        y: rec.y,
+        vx: 0,
+        vy: 0,
+        age: 0,
+        durability,
+        maxDurability,
+        reinforced,
+        cookedData,
+        priority,
+      };
+      this.drops.push(entry);
+      existingIds.add(rec.id);
+    }
+
+    if (maxSeenId >= this.nextDropId) {
+      this.nextDropId = maxSeenId + 1;
+    }
   }
 
   public getActiveEnemyCount(): number {
@@ -211,16 +386,80 @@ export class OnlineCombatSystem {
   ): boolean {
     if (count <= 0) return false;
     const isPriority = Boolean(meta?.priority);
-    if (this.drops.length >= ONLINE_DROP_MAX_COUNT) {
-      // Evict the oldest non-priority drop so priority chest-spill items are never lost.
-      const evictIdx = this.drops.findIndex((d) => !d.priority);
-      if (evictIdx >= 0) {
-        this.drops.splice(evictIdx, 1);
-      } else if (!isPriority) {
-        // Every slot is occupied by priority chest-spill items; refuse non-priority spawn.
+    const important = isImportantDrop(itemId, meta);
+
+    if (important) {
+      let importantCount = 0;
+      for (let i = 0; i < this.drops.length; i++) {
+        if (isImportantDrop(this.drops[i].itemId, this.drops[i])) importantCount++;
+      }
+      if (importantCount >= ONLINE_IMPORTANT_DROP_MAX_COUNT) {
+        const def = getItemDef(itemId);
+        const canStackMeta =
+          Boolean(def && def.maxStack > 1) &&
+          meta?.durability === undefined &&
+          meta?.maxDurability === undefined &&
+          !meta?.reinforced;
+        if (canStackMeta && def) {
+          const tileX = Math.floor(x);
+          const tileY = Math.floor(y);
+          for (let i = 0; i < this.drops.length; i++) {
+            const existing = this.drops[i];
+            if (!isImportantDrop(existing.itemId, existing)) continue;
+            if (Math.floor(existing.x) !== tileX || Math.floor(existing.y) !== tileY) continue;
+            if (existing.itemId !== itemId) continue;
+            if (Boolean(existing.priority) !== isPriority) continue;
+            if (
+              existing.durability !== undefined ||
+              existing.maxDurability !== undefined ||
+              existing.reinforced
+            ) {
+              continue;
+            }
+            if (existing.cookedData || meta?.cookedData) {
+              if (!existing.cookedData || !meta?.cookedData) continue;
+              if (!cookedDataEquals(existing.cookedData, meta.cookedData)) continue;
+            }
+            if (existing.count + count > def.maxStack) continue;
+            existing.count += count;
+            this.host.onSaveImportantDrop?.(existing);
+            return true;
+          }
+        }
         return false;
       }
-      // If all drops are priority and the new drop is also priority, allow bounded overflow.
+
+      const entry: OnlineDropEntry = {
+        id: this.nextDropId++,
+        itemId,
+        count,
+        x,
+        y,
+        vx: (Math.random() - 0.5) * 2.2,
+        vy: (Math.random() - 0.5) * 2.2,
+        age: 0,
+        durability: meta?.durability,
+        maxDurability: meta?.maxDurability,
+        reinforced: meta?.reinforced,
+        cookedData: meta?.cookedData ? cloneCookedDishData(meta.cookedData) : undefined,
+        priority: isPriority || undefined,
+      };
+      this.drops.push(entry);
+      this.host.onSaveImportantDrop?.(entry);
+      return true;
+    }
+
+    let normalCount = 0;
+    let oldestNormalIdx = -1;
+    for (let i = 0; i < this.drops.length; i++) {
+      if (!isImportantDrop(this.drops[i].itemId, this.drops[i])) {
+        normalCount++;
+        if (oldestNormalIdx < 0) oldestNormalIdx = i;
+      }
+    }
+    if (normalCount >= ONLINE_DROP_MAX_COUNT && oldestNormalIdx >= 0) {
+      // Evict the oldest non-important drop so important drops are never lost.
+      this.drops.splice(oldestNormalIdx, 1);
     }
     this.drops.push({
       id: this.nextDropId++,
@@ -234,7 +473,7 @@ export class OnlineCombatSystem {
       durability: meta?.durability,
       maxDurability: meta?.maxDurability,
       reinforced: meta?.reinforced,
-      cookedData: meta?.cookedData ? { ...meta.cookedData } : undefined,
+      cookedData: meta?.cookedData ? cloneCookedDishData(meta.cookedData) : undefined,
       priority: isPriority || undefined,
     });
     return true;
@@ -338,7 +577,16 @@ export class OnlineCombatSystem {
 
     const cfg = this.host.getWorldConfig();
     for (const bossDef of ALL_BOSSES) {
-      if (this.defeatedBossIds.has(bossDef.id)) continue;
+      if (this.defeatedBossIds.has(bossDef.id)) {
+        if (bossDef.arc !== 1 || !this.host.isCoreSocketed) continue;
+        const coreIds = getBossCoreItemIds(bossDef);
+        const hasUnsocketedCore = coreIds.some((cid) => !this.host.isCoreSocketed!(cid));
+        if (!hasUnsocketedCore) continue;
+        const lastKill = this.lastBossKillSimSec.get(bossDef.id);
+        if (lastKill !== undefined && simTimeSec - lastKill < ARC1_BOSS_RESPAWN_COOLDOWN_SEC) {
+          continue;
+        }
+      }
       if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
       const anchor = getBossSpawnAnchorForConfig(bossDef.id, cfg) ?? bossDef.spawnAnchor;
       if (!anchor) continue;
@@ -658,7 +906,11 @@ export class OnlineCombatSystem {
     for (let i = this.drops.length - 1; i >= 0; i--) {
       const d = this.drops[i];
       d.age += dt;
-      if (d.age >= ONLINE_DROP_LIFETIME_SEC) { this.drops.splice(i, 1); continue; }
+      const important = isImportantDrop(d.itemId, d);
+      if (!important && d.age >= ONLINE_DROP_LIFETIME_SEC) {
+        this.drops.splice(i, 1);
+        continue;
+      }
       const nextDropX = d.x + d.vx * dt;
       const nextDropY = d.y + d.vy * dt;
       const cellX = this.host.getLoadedTileFast(Math.floor(nextDropX), Math.floor(d.y));
@@ -707,8 +959,14 @@ export class OnlineCombatSystem {
         }
         if (rem <= 0) {
           this.drops.splice(i, 1);
-        } else {
+          if (important) {
+            this.host.onDeleteImportantDrop?.(d.id);
+          }
+        } else if (pickedCount > 0) {
           d.count = rem;
+          if (important) {
+            this.host.onSaveImportantDrop?.(d);
+          }
         }
       }
     }
@@ -846,18 +1104,31 @@ export class OnlineCombatSystem {
       e.state = 'dying'; e.dyingTimer = 0.35;
       const def = getEnemyDef(e.defId);
       if (def) {
-        if (def.isBoss && !this.defeatedBossIds.has(def.id)) {
-          this.defeatedBossIds.add(def.id);
-          this.host.onDefeatedBossChanged();
+        const wasAlreadyDefeated = def.isBoss && this.defeatedBossIds.has(def.id);
+        if (def.isBoss) {
+          this.lastBossKillSimSec.set(def.id, this.host.getSimTimeSec());
+          if (!wasAlreadyDefeated) {
+            this.defeatedBossIds.add(def.id);
+            this.host.onDefeatedBossChanged();
+          }
         }
-        const drops = rollEnemyDrops(def, Boolean(this.host.getWorldConfig().hardMode));
-        drops.push({ itemId: 'ancient_coin', count: def.isBoss ? 120 : 8 + Math.floor(Math.random() * 14) });
-        const foodId = e.defId.includes('slime') || e.defId === 'cavern_brute' ? 'slime_meat' : 'cave_berry';
-        if (def.isBoss || Math.random() < 0.45) {
-          drops.push({ itemId: foodId, count: def.isBoss ? 2 : 1 });
-        }
-        for (const d of drops) {
-          this.spawnWorldDrop(e.x, e.y, d.itemId, d.count);
+        if (wasAlreadyDefeated && def.arc === 1) {
+          const coreIds = getBossCoreItemIds(def);
+          for (const coreId of coreIds) {
+            if (!(this.host.isCoreSocketed?.(coreId) ?? false)) {
+              this.spawnWorldDrop(e.x, e.y, coreId, 1);
+            }
+          }
+        } else {
+          const drops = rollEnemyDrops(def, Boolean(this.host.getWorldConfig().hardMode));
+          drops.push({ itemId: 'ancient_coin', count: def.isBoss ? 120 : 8 + Math.floor(Math.random() * 14) });
+          const foodId = e.defId.includes('slime') || e.defId === 'cavern_brute' ? 'slime_meat' : 'cave_berry';
+          if (def.isBoss || Math.random() < 0.45) {
+            drops.push({ itemId: foodId, count: def.isBoss ? 2 : 1 });
+          }
+          for (const d of drops) {
+            this.spawnWorldDrop(e.x, e.y, d.itemId, d.count);
+          }
         }
         this.host.broadcastEventAt(e.x, e.y, {
           type: 'combat_event', kind: 'enemy_die', x: e.x, y: e.y,

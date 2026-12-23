@@ -47,8 +47,10 @@ export const ONLINE_REGULAR_MOB_SPAWN_RADIUS = 56;
 export const ONLINE_REGULAR_MOB_DESPAWN_RADIUS = 68;
 export const ONLINE_MAX_ATTACK_TOKENS = 6;
 export const ONLINE_DROP_MAX_COUNT = 240;
+export const ONLINE_IMPORTANT_DROP_MAX_COUNT = 1024;
 export const ONLINE_DROP_LIFETIME_SEC = 300;
 export const ONLINE_PROJECTILE_MAX_COUNT = 180;
+export const ARC1_BOSS_RESPAWN_COOLDOWN_SEC = 600;
 
 // Online chat & Sanctuary warp-home
 export const ONLINE_CHAT_MAX_LENGTH = 160;

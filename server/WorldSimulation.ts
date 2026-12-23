@@ -560,6 +560,7 @@ export class WorldSimulation {
         getLoadedTileFast: (tx, ty) => this.getLoadedTileFast(tx, ty),
         getDefeatedBossCount: () => this.combat.getDefeatedBossIds().length,
         getOnlinePlayerCount: () => this.players.size,
+        isCoreSocketed: (coreItemId) => this.socketedCoreIds.has(coreItemId),
         onPlayerDamaged: (playerId) => {
           const rt = this.players.get(playerId);
           if (rt && rt.record.hp <= 0) {
@@ -656,6 +657,26 @@ export class WorldSimulation {
         onDefeatedBossChanged: () => {
           this.dirtyMeta = true;
         },
+        onSaveImportantDrop: (drop) => {
+          const meta: OnlineDropSlotMeta = {};
+          if (drop.durability !== undefined) meta.durability = drop.durability;
+          if (drop.maxDurability !== undefined) meta.maxDurability = drop.maxDurability;
+          if (drop.reinforced !== undefined) meta.reinforced = drop.reinforced;
+          if (drop.cookedData !== undefined) meta.cookedData = drop.cookedData;
+          if (drop.priority !== undefined) meta.priority = drop.priority;
+          this.repo.upsertWorldDrop({
+            id: drop.id,
+            itemId: drop.itemId,
+            count: drop.count,
+            x: drop.x,
+            y: drop.y,
+            metaJson: JSON.stringify(meta),
+            createdAt: Date.now(),
+          });
+        },
+        onDeleteImportantDrop: (dropId) => {
+          this.repo.deleteWorldDrop(dropId);
+        },
         broadcastEventAt: (x, y, event) => {
           this.broadcastCombatEventAt(x, y, event);
         },
@@ -666,6 +687,7 @@ export class WorldSimulation {
       },
       initialDefeatedBossIds,
     );
+    this.combat.restoreImportantDrops(this.repo.loadWorldDrops());
   }
 
   private refreshPlayerDerivedCache(rt: OnlinePlayerRuntime): void {
