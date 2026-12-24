@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { getItemDef } from '../data/registry';
 import { HudSnapshot } from '../types/entity';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface CoreModalProps {
   hud: HudSnapshot;
@@ -27,6 +28,8 @@ export const CoreModal: React.FC<CoreModalProps> = ({
   onToggleSoul,
   onTeleportBoss,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const [activeArc, setActiveArc] = useState<number>(1);
 
   const heldCoreIds = useMemo(() => {
@@ -61,6 +64,8 @@ export const CoreModal: React.FC<CoreModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
       role="dialog"

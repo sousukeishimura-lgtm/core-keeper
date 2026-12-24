@@ -12,6 +12,7 @@ import {
 import { HudSnapshot } from '../types/entity';
 import { EquipSlotKey, InventorySlot, PouchKind } from '../types/item';
 import { isSlotBroken, summarizeChestSlots } from './uiGuards';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface InventoryModalProps {
   hud: HudSnapshot;
@@ -68,6 +69,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   onUpgradePouch,
   onCraftAllIngots,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const [selectedRef, setSelectedRef] = useState<SlotLocationRef | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<InventorySlot | null>(null);
 
@@ -278,6 +281,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
       aria-modal="true"
       aria-labelledby="inv-modal-title"
       data-testid="inventory-modal"
+      ref={dialogRef}
+      tabIndex={-1}
     >
       <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[94dvh] overflow-y-auto">
         {/* Header */}

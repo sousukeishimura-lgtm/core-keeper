@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { HudSnapshot } from '../types/entity';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 export type TouchControlMode = 'auto' | 'on' | 'off';
 
@@ -35,10 +36,14 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onReturnTitle,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onResume);
   const [confirmReset, setConfirmReset] = useState(false);
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.78)' }}
       role="dialog"

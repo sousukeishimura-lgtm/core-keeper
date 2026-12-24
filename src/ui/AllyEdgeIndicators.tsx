@@ -1,5 +1,6 @@
 import React from 'react';
 import type { AllyMapMarker } from '../../shared/protocol';
+import { projectOffscreenEdgeIndicator } from './uiPerfA11y';
 
 interface AllyEdgeIndicatorsProps {
   allies: AllyMapMarker[];
@@ -7,7 +8,7 @@ interface AllyEdgeIndicatorsProps {
   selfY: number;
 }
 
-export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = ({
+export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = React.memo(({
   allies,
   selfX,
   selfY,
@@ -20,7 +21,7 @@ export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = ({
       const dx = ally.x - selfX;
       const dy = ally.y - selfY;
       const dist = Math.hypot(dx, dy);
-      return { ally, dx, dy, dist, angle: Math.atan2(dy, dx) };
+      return { ally, dx, dy, dist };
     })
     .filter((entry) => entry.dist > VIEW_RADIUS_TILES);
 
@@ -31,14 +32,8 @@ export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = ({
       className="fixed inset-0 z-10 pointer-events-none overflow-hidden"
       aria-label="画面外の味方位置"
     >
-      {offscreen.map(({ ally, dx, dy, dist, angle }) => {
-        const absX = Math.max(0.001, Math.abs(dx));
-        const absY = Math.max(0.001, Math.abs(dy));
-        const maxExtent = 42;
-        const scale = Math.min(maxExtent / absX, maxExtent / absY);
-        const leftPct = 50 + dx * scale;
-        const topPct = 50 + dy * scale;
-        const deg = (angle * 180) / Math.PI;
+      {offscreen.map(({ ally, dx, dy, dist }) => {
+        const { leftPct, topPct, angleDeg } = projectOffscreenEdgeIndicator(dx, dy);
         const color = ally.dead ? '#ef4444' : ally.color || '#38bdf8';
 
         return (
@@ -57,7 +52,7 @@ export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = ({
             <svg
               viewBox="0 0 12 12"
               className="w-3 h-3 shrink-0"
-              style={{ transform: `rotate(${deg}deg)` }}
+              style={{ transform: `rotate(${angleDeg}deg)` }}
               aria-hidden="true"
             >
               <polygon points="11,6 2,1.5 4.2,6 2,10.5" fill={color} />
@@ -71,4 +66,4 @@ export const AllyEdgeIndicators: React.FC<AllyEdgeIndicatorsProps> = ({
       })}
     </div>
   );
-};
+});

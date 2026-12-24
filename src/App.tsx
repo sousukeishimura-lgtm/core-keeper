@@ -169,14 +169,39 @@ export default function App() {
   const showTouchControls =
     touchMode === 'on' ? true : touchMode === 'off' ? false : isAutoTouch;
 
+  const touchModeMountedRef = useRef(false);
   const handleCycleTouchMode = useCallback(() => {
-    setTouchMode((prev) => {
-      const next: TouchControlMode =
-        prev === 'auto' ? 'on' : prev === 'on' ? 'off' : 'auto';
-      safeLocalStorageSet(TOUCH_MODE_STORAGE_KEY, next);
-      return next;
-    });
+    setTouchMode((prev) =>
+      prev === 'auto' ? 'on' : prev === 'on' ? 'off' : 'auto',
+    );
   }, []);
+
+  useEffect(() => {
+    if (!touchModeMountedRef.current) {
+      touchModeMountedRef.current = true;
+      return;
+    }
+    safeLocalStorageSet(TOUCH_MODE_STORAGE_KEY, touchMode);
+  }, [touchMode]);
+
+  const handleCloseModal = useCallback(() => engineRef.current?.setActiveModal('none'), []);
+  const handleSendChat = useCallback((text: string) => engineRef.current?.sendChat(text), []);
+  const handleToggleInventory = useCallback(() => engineRef.current?.toggleModal('inventory'), []);
+  const handleToggleCrafting = useCallback(() => engineRef.current?.openHandOrNearbyCrafting(), []);
+  const handleToggleCoreModal = useCallback(() => engineRef.current?.toggleModal('core'), []);
+  const handleToggleSkills = useCallback(() => engineRef.current?.toggleModal('skills'), []);
+  const handleToggleCooking = useCallback(() => engineRef.current?.toggleModal('cooking'), []);
+  const handleToggleWorldMap = useCallback(() => engineRef.current?.toggleModal('worldmap'), []);
+  const handleToggleAutomation = useCallback(() => engineRef.current?.toggleModal('automation'), []);
+  const handleToggleRanch = useCallback(() => engineRef.current?.toggleModal('ranch'), []);
+  const handleToggleGuide = useCallback(() => engineRef.current?.toggleModal('guide'), []);
+  const handleTogglePause = useCallback(() => engineRef.current?.togglePause(), []);
+  const handleToggleMute = useCallback(() => engineRef.current?.toggleMute(), []);
+  const handleQuickSave = useCallback(() => void engineRef.current?.saveAll(true), []);
+  const handleSelectHotbar = useCallback((idx: number) => engineRef.current?.selectHotbar(idx), []);
+  const handleRespawn = useCallback(() => engineRef.current?.respawnAtCore(), []);
+  const handleWarpHome = useCallback(() => engineRef.current?.warpToHome(), []);
+  const handleWarpAlly = useCallback((playerId: string) => engineRef.current?.warpToAlly(playerId), []);
 
   useEffect(() => {
     setLocalStorageErrorHandler((msg) => {
@@ -295,21 +320,21 @@ export default function App() {
           hud={hud}
           iconUrls={iconUrls}
           isTouchActive={showTouchControls}
-          onSelectHotbar={(idx) => engineRef.current?.selectHotbar(idx)}
-          onToggleInventory={() => engineRef.current?.toggleModal('inventory')}
-          onToggleCrafting={() => engineRef.current?.openHandOrNearbyCrafting()}
-          onToggleCoreModal={() => engineRef.current?.toggleModal('core')}
-          onToggleSkills={() => engineRef.current?.toggleModal('skills')}
-          onToggleCooking={() => engineRef.current?.toggleModal('cooking')}
-          onToggleWorldMap={() => engineRef.current?.toggleModal('worldmap')}
-          onToggleAutomation={() => engineRef.current?.toggleModal('automation')}
-          onToggleRanch={() => engineRef.current?.toggleModal('ranch')}
-          onToggleGuide={() => engineRef.current?.toggleModal('guide')}
-          onToggleMute={() => engineRef.current?.toggleMute()}
-          onTogglePause={() => engineRef.current?.togglePause()}
-          onQuickSave={() => void engineRef.current?.saveAll(true)}
-          onWarpHome={() => engineRef.current?.warpToHome()}
-          onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
+          onSelectHotbar={handleSelectHotbar}
+          onToggleInventory={handleToggleInventory}
+          onToggleCrafting={handleToggleCrafting}
+          onToggleCoreModal={handleToggleCoreModal}
+          onToggleSkills={handleToggleSkills}
+          onToggleCooking={handleToggleCooking}
+          onToggleWorldMap={handleToggleWorldMap}
+          onToggleAutomation={handleToggleAutomation}
+          onToggleRanch={handleToggleRanch}
+          onToggleGuide={handleToggleGuide}
+          onToggleMute={handleToggleMute}
+          onTogglePause={handleTogglePause}
+          onQuickSave={handleQuickSave}
+          onWarpHome={handleWarpHome}
+          onWarpAlly={handleWarpAlly}
           onMinimapCanvasRef={handleMinimapRef}
         />
       )}
@@ -325,7 +350,7 @@ export default function App() {
             messages={hud.chatMessages ?? []}
             openSignal={hud.chatOpenSignal ?? 0}
             isTouchActive={showTouchControls}
-            onSend={(text) => engineRef.current?.sendChat(text)}
+            onSend={handleSendChat}
           />
         </>
       )}
@@ -349,7 +374,7 @@ export default function App() {
         <InventoryModal
           hud={hud}
           iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
+          onClose={handleCloseModal}
           onSwitchLoadout={(idx) => engineRef.current?.switchLoadout(idx)}
           onSwapSlots={(a, b) => engineRef.current?.swapSlots(a, b)}
           onQuickAction={(ref) => engineRef.current?.quickEquipOrTransfer(ref)}
@@ -530,7 +555,7 @@ export default function App() {
               data-start="true"
               data-testid="gameover-respawn-btn"
               disabled={hud.playMode === 'online' && hud.onlineStatus !== 'connected'}
-              onClick={() => engineRef.current?.respawnAtCore()}
+              onClick={handleRespawn}
               className={`w-full min-h-[44px] py-2.5 px-4 text-sm font-bold rounded-md transition-colors ${
                 hud.playMode === 'online' && hud.onlineStatus !== 'connected'
                   ? 'bg-[#2a2f3a] text-[#8f8778] cursor-not-allowed'

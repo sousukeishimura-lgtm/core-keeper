@@ -5,6 +5,7 @@ import { getBiomeAt } from '../simulation/WorldGenerator';
 import { BossStatusSummary, WorldMapMarker } from '../types/entity';
 import { CHUNK_SIZE, WorldConfig } from '../types/world';
 import { computeMapCanvasMetrics, mapClientToWorldTile } from './uiGuards';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 export interface WorldMapExploredChunk {
   cx: number;
@@ -81,6 +82,8 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
   onWarpAlly,
   onClose,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chunkBitmapCacheRef = useRef<Map<string, CachedChunkBitmap>>(new Map());
   const dataRef = useRef<WorldMapData | null>(null);
@@ -617,6 +620,8 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.82)' }}
       role="dialog"

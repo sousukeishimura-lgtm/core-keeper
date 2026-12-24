@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { evaluateBeginnerGuide } from '../simulation/BeginnerGuide';
 import { ActiveModal, HudSnapshot } from '../types/entity';
 import { isOnlineModalSupported } from './uiGuards';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 export type GuideTabId = 'steps' | 'controls' | 'systems' | 'automation';
 
@@ -29,12 +30,16 @@ export const GuideModal: React.FC<GuideModalProps> = ({
   onOpenModal,
   onBuildDemoFactory,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const [activeTab, setActiveTab] = useState<GuideTabId>(initialTab);
   const [controlView, setControlView] = useState<'pc' | 'touch'>(isTouchActive ? 'touch' : 'pc');
   const guide = evaluateBeginnerGuide(hud);
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.8)' }}
       role="dialog"

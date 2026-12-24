@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ALL_ITEMS, SKILL_CONFIG, getItemDef } from '../data/registry';
 import { countAvailableMaterials, findNearbyEligibleChests } from '../simulation/InventorySystem';
 import { computeSkillBonuses, synthesizeCookedDish } from '../simulation/SurvivalSystem';
 import { HudSnapshot } from '../types/entity';
 import { CookedDishData, FoodQuality, ItemDef } from '../types/item';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface CookingModalProps {
   hud: HudSnapshot;
@@ -40,6 +41,8 @@ export const CookingModal: React.FC<CookingModalProps> = ({
   onCook,
   onTakeOutput,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const [tab, setTab] = useState<'pot' | 'codex'>('pot');
   const [activeSlot, setActiveSlot] = useState<1 | 2>(1);
   const [previewQuality, setPreviewQuality] = useState<FoodQuality>('normal');
@@ -96,6 +99,8 @@ export const CookingModal: React.FC<CookingModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
       role="dialog"

@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { getItemDef } from '../data/registry';
 import { DIR_LABELS } from '../simulation/AutomationSystem';
 import { HudSnapshot } from '../types/entity';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface AutomationModalProps {
   hud: HudSnapshot;
@@ -40,10 +41,14 @@ export const AutomationModal: React.FC<AutomationModalProps> = ({
   onGrantAutomationKit,
   onRotatePlacement,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const auto = hud.automationSummary;
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.8)' }}
       role="dialog"

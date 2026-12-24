@@ -18,6 +18,7 @@ import {
 } from '../data/registry';
 import { SceneRenderer } from '../renderer/SceneRenderer';
 import { isOnlineActionBlocked, isOnlineModalSupported } from '../ui/uiGuards';
+import { reuseVersionedSnapshot, type VersionedSnapshot } from '../ui/uiPerfA11y';
 import {
   AutomationSystem,
   AutomationTickContext,
@@ -622,6 +623,10 @@ export class GameEngine {
   private cachedStatsHeldReinf = false;
   private cachedStatsLoadoutRef: EquipmentLoadout | null = null;
   private cachedStatsEquipDurKey = '';
+  private hudInventoryVersion = 1;
+  private cachedHudHotbar: VersionedSnapshot<(InventorySlot | null)[]> | null = null;
+  private cachedHudInventory: VersionedSnapshot<(InventorySlot | null)[]> | null = null;
+  private cachedHudLoadouts: VersionedSnapshot<[EquipmentLoadout, EquipmentLoadout, EquipmentLoadout]> | null = null;
   private cachedStatsEq0: InventorySlot | null = null;
   private cachedStatsEq1: InventorySlot | null = null;
   private cachedStatsEq2: InventorySlot | null = null;
@@ -3441,6 +3446,7 @@ export class GameEngine {
     this.chests.get(`chest_${tx}_${ty}`)?.label;
 
   private invalidateHeavyHudCache(): void {
+    this.hudInventoryVersion++;
     this.cachedBossSummaries = null;
     this.cachedChestsSnapshot = null;
     this.cachedSkillsSnapshot = null;
@@ -4419,6 +4425,7 @@ export class GameEngine {
 
   private markMetaDirty(): void {
     this.saveVersion++;
+    this.hudInventoryVersion++;
     this.hasUnsavedChanges = true;
   }
 
@@ -7286,13 +7293,25 @@ export class GameEngine {
       hardMode: Boolean(this.worldConfig.hardMode),
       selectedHotbarIndex: this.player.selectedHotbarIndex,
       activeLoadoutIndex: this.player.activeLoadoutIndex,
-      loadouts: [
-        { ...this.player.loadouts[0] },
-        { ...this.player.loadouts[1] },
-        { ...this.player.loadouts[2] },
-      ],
-      hotbar: this.player.hotbar.map((s) => (s ? { ...s } : null)),
-      inventory: this.player.inventory.map((s) => (s ? { ...s } : null)),
+      loadouts: (this.cachedHudLoadouts = reuseVersionedSnapshot(
+        this.cachedHudLoadouts,
+        this.hudInventoryVersion,
+        () => [
+          { ...this.player.loadouts[0] },
+          { ...this.player.loadouts[1] },
+          { ...this.player.loadouts[2] },
+        ],
+      )).value,
+      hotbar: (this.cachedHudHotbar = reuseVersionedSnapshot(
+        this.cachedHudHotbar,
+        this.hudInventoryVersion,
+        () => this.player.hotbar.map((s) => (s ? { ...s } : null)),
+      )).value,
+      inventory: (this.cachedHudInventory = reuseVersionedSnapshot(
+        this.cachedHudInventory,
+        this.hudInventoryVersion,
+        () => this.player.inventory.map((s) => (s ? { ...s } : null)),
+      )).value,
       pouches: this.cachedPouchesSnapshot,
       chests: this.cachedChestsSnapshot,
       cattle: this.cachedCattleSnapshot,

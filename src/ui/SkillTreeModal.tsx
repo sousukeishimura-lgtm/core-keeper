@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ALL_SKILLS, SKILL_CONFIG, getSkillDef } from '../data/registry';
 import {
   getAvailableTalentPoints,
@@ -6,6 +6,7 @@ import {
   getTotalTalentPoints,
 } from '../simulation/SurvivalSystem';
 import { HudSnapshot, SkillId } from '../types/entity';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface SkillTreeModalProps {
   hud: HudSnapshot;
@@ -31,6 +32,8 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
   onAllocateTalent,
   onResetSkillTalents,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const [selectedSkillId, setSelectedSkillId] = useState<SkillId>('mining');
 
   const selectedDef = getSkillDef(selectedSkillId);
@@ -47,6 +50,8 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
       role="dialog"

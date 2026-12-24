@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 import {
   ALL_CATTLE_SPECIES,
   CATTLE_CONFIG,
@@ -6,6 +6,7 @@ import {
   getItemDef,
 } from '../data/registry';
 import { CattleColorGene, CattleFeedType, HudSnapshot } from '../types/entity';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface RanchModalProps {
   hud: HudSnapshot;
@@ -43,6 +44,8 @@ export const RanchModal: React.FC<RanchModalProps> = ({
   onStockTrough,
   onGrantPhase5Kit,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const speciesCoverage = useMemo(() => {
     const owned = new Set(hud.cattle.map((c) => c.speciesId));
     return owned;
@@ -56,6 +59,8 @@ export const RanchModal: React.FC<RanchModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       className="fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
       role="dialog"

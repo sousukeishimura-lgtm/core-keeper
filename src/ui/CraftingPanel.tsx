@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ALL_RECIPES, MINING_CONFIG, getItemDef } from '../data/registry';
 import { SlotLocationRef } from '../engine/GameEngine';
 import {
@@ -12,6 +12,8 @@ import {
 } from '../simulation/InventorySystem';
 import { HudSnapshot } from '../types/entity';
 import { InventorySlot } from '../types/item';
+import { CRAFT_CATEGORY_FILTERS, matchesCraftCategoryFilter } from './uiPerfA11y';
+import { useModalFocusTrap } from './useModalFocusTrap';
 
 interface CraftingPanelProps {
   hud: HudSnapshot;
@@ -49,6 +51,8 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
   onCraftAllIngots,
   onReinforce,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef, onClose);
   const canReinforceHere = Boolean(hud.nearbyHasReinforce);
   const canSmeltHere = Boolean(hud.nearbyHasFurnace);
   const [tab, setTab] = useState<'craft' | 'reinforce'>(
@@ -92,18 +96,9 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
       hud.craftStationTier,
     );
     if (categoryFilter === 'all') return base;
-    if (categoryFilter === 'ranch') {
-      return base.filter(
-        (r) => r.category === 'ranch' || getItemDef(r.outputItemId)?.category === 'bomb',
-      );
-    }
-    if (categoryFilter === 'build') {
-      return base.filter(
-        (r) =>
-          r.category === 'build' || r.outputItemId === 'slime_potion' || r.category === 'material',
-      );
-    }
-    return base.filter((r) => r.category === categoryFilter);
+    return base.filter((r) =>
+      matchesCraftCategoryFilter(r, categoryFilter, getItemDef(r.outputItemId)?.category),
+    );
   }, [hud.craftStationKind, hud.craftStationTier, categoryFilter]);
 
   // Collect all reinforceable gear across active loadout, hotbar, and main inventory
@@ -142,6 +137,8 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
       role="dialog"
       aria-modal="true"
       aria-labelledby="craft-modal-title"
+      ref={dialogRef}
+      tabIndex={-1}
     >
       <div className="abyss-panel rounded-lg w-full max-w-4xl p-5 space-y-4 max-h-[90vh] flex flex-col">
         {/* Header */}
@@ -233,16 +230,7 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
 
           {tab === 'craft' && hud.craftStationKind !== 'furnace' && (
             <div className="flex flex-wrap gap-1">
-              {[
-                ['all', '全て'],
-                ['station', '設備'],
-                ['automation', '電力・自動化'],
-                ['ranch', '牧場・爆弾'],
-                ['tool', 'ツール'],
-                ['weapon', '武器'],
-                ['armor', '防具・盾'],
-                ['build', '建築・回復・素材'],
-              ].map(([key, label]) => (
+              {CRAFT_CATEGORY_FILTERS.map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
