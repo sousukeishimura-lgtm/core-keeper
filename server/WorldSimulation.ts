@@ -55,7 +55,8 @@ import {
   finiteOr,
   sanitizeChatText,
   sanitizeChestLabel,
-  sanitizeCookedDishData,
+  sanitizeEquipmentLoadoutShared,
+  sanitizeInventorySlotShared,
   sanitizeStringArray,
 } from '../shared/protocol';
 import {
@@ -207,39 +208,6 @@ function createDefaultOnlineInventoryState(): OnlinePlayerInventoryState {
   };
 }
 
-function sanitizeInventorySlot(raw: unknown): InventorySlot | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as Partial<InventorySlot>;
-  if (typeof candidate.itemId !== 'string' || candidate.itemId.length === 0) return null;
-  const def = getItemDef(candidate.itemId);
-  const sanitizedCooked =
-    candidate.cookedData !== undefined ? sanitizeCookedDishData(candidate.cookedData) : null;
-  if (!def && !sanitizedCooked) return null;
-  const maxStack = def ? def.maxStack : 99;
-  const count =
-    typeof candidate.count === 'number' && Number.isFinite(candidate.count)
-      ? Math.max(1, Math.min(maxStack, Math.floor(candidate.count)))
-      : 1;
-  const slot: InventorySlot = { itemId: def ? def.id : candidate.itemId, count };
-  if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
-    const reinforced = Boolean(candidate.reinforced);
-    const cap = Math.round(def.maxDurability * MINING_CONFIG.reinforceDurabilityMultiplier);
-    const maxCap = reinforced ? cap : def.maxDurability;
-    slot.maxDurability = def.maxDurability;
-    slot.durability =
-      typeof candidate.durability === 'number' && Number.isFinite(candidate.durability)
-        ? Math.max(0, Math.min(maxCap, Math.floor(candidate.durability)))
-        : def.maxDurability;
-    if (reinforced && slot.durability > slot.maxDurability) {
-      slot.reinforced = true;
-    }
-  }
-  if (sanitizedCooked) {
-    slot.cookedData = sanitizedCooked;
-  }
-  return slot;
-}
-
 const CHEST_ID_REGEX = /^chest_(-?\d+)_(-?\d+)$/;
 
 function parseChestCoords(chestId: string): { tx: number; ty: number } | null {
@@ -273,31 +241,14 @@ function hydrateChestFromRecord(rec: StoredContainerRecord): ChestEntity | null 
     chest.label = sanitizeChestLabel(parsed?.label);
     if (parsed?.locked) chest.locked = true;
     if (Array.isArray(parsed?.slots)) {
-      chest.slots = Array.from({ length: 18 }, (_, i) => sanitizeInventorySlot(parsed.slots?.[i]));
+      chest.slots = Array.from({ length: 18 }, (_, i) =>
+        sanitizeInventorySlotShared(parsed.slots?.[i]),
+      );
     }
   } catch {
     // Fallback to empty chest on corrupt JSON
   }
   return chest;
-}
-
-function sanitizeLoadout(raw: unknown): EquipmentLoadout {
-  const out = createEmptyLoadout();
-  if (!raw || typeof raw !== 'object') return out;
-  const rec = raw as Partial<Record<EquipSlotKey, unknown>>;
-  for (const k of EQUIP_KEYS) {
-    const slot = sanitizeInventorySlot(rec[k]);
-    if (!slot) continue;
-    const def = getItemDef(slot.itemId);
-    if (!def?.equipSlot) continue;
-    const matchesSlot =
-      def.equipSlot === k ||
-      ((def.equipSlot === 'ring1' || def.equipSlot === 'ring2') && (k === 'ring1' || k === 'ring2'));
-    if (matchesSlot) {
-      out[k] = slot;
-    }
-  }
-  return out;
 }
 
 export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventoryState | null {
@@ -306,16 +257,16 @@ export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventor
   if (!Array.isArray(obj.hotbar) || !Array.isArray(obj.inventory)) return null;
 
   const hotbar: (InventorySlot | null)[] = Array.from({ length: 10 }, (_, i) =>
-    sanitizeInventorySlot(obj.hotbar?.[i]),
+    sanitizeInventorySlotShared(obj.hotbar?.[i]),
   );
   const inventory: (InventorySlot | null)[] = Array.from({ length: 30 }, (_, i) =>
-    sanitizeInventorySlot(obj.inventory?.[i]),
+    sanitizeInventorySlotShared(obj.inventory?.[i]),
   );
   const rawLoadouts = Array.isArray(obj.loadouts) ? obj.loadouts : [];
   const loadouts: [EquipmentLoadout, EquipmentLoadout, EquipmentLoadout] = [
-    sanitizeLoadout(rawLoadouts[0]),
-    sanitizeLoadout(rawLoadouts[1]),
-    sanitizeLoadout(rawLoadouts[2]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[0]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[1]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[2]),
   ];
   const activeLoadoutIndex =
     typeof obj.activeLoadoutIndex === 'number' && Number.isInteger(obj.activeLoadoutIndex)

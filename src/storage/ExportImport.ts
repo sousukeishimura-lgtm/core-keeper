@@ -1,17 +1,25 @@
 import {
   VALID_FOOD_QUALITIES,
   finiteOr,
+  sanitizeChestLabel,
   sanitizeCookedDishData,
+  sanitizeEquipmentLoadoutShared,
   sanitizeFoodBuffSpec,
+  sanitizeInventorySlotShared,
   sanitizeStringArray,
 } from '../../shared/protocol';
-import { getItemDef } from '../data/registry';
+import { CATTLE_CONFIG, CATTLE_SPECIES_DEFS, getItemDef } from '../data/registry';
+import { normalizePouches } from '../simulation/InventorySystem';
 import { ActiveFoodBuff, CookingCodexEntry, WorldMapMarker } from '../types/entity';
 import { FoodQuality } from '../types/item';
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
 
 const EXPECTED_CHUNK_BYTE_LENGTH = CHUNK_TILE_COUNT * 4;
+const MAX_IMPORT_RAW_BYTES = 16 * 1024 * 1024;
+const MAX_IMPORT_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORT_CHUNKS = 2048;
+const CURRENT_SAVE_VERSION = 3;
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -66,8 +74,14 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
   meta: SavedWorldMeta;
   chunks: { cx: number; cy: number; buffer: ArrayBuffer }[];
 }> {
+  if (file.size > MAX_IMPORT_RAW_BYTES) {
+    throw new Error('セーブファイルサイズが上限(16MB)を超えています');
+  }
   const raw = await file.arrayBuffer();
   const bytes = new Uint8Array(raw);
+  if (bytes.byteLength > MAX_IMPORT_RAW_BYTES) {
+    throw new Error('セーブファイルサイズが上限(16MB)を超えています');
+  }
   let text: string;
 
   // Detect gzip magic header (0x1f, 0x8b)
@@ -77,7 +91,30 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
       throw new Error('このブラウザは圧縮セーブデータ（gzip）の読み込みに対応していません');
     }
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const decompressed = await new Response(stream).arrayBuffer();
+    const reader = stream.getReader();
+    const parts: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_IMPORT_DECOMPRESSED_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('解凍後のセーブデータサイズが上限(32MB)を超えています');
+        }
+        parts.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const decompressed = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of parts) {
+      decompressed.set(part, offset);
+      offset += part.byteLength;
+    }
     text = new TextDecoder().decode(decompressed);
   } else {
     text = new TextDecoder().decode(bytes);
@@ -99,6 +136,18 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
     !Array.isArray(parsed.chunks)
   ) {
     throw new Error('無効なセーブデータ形式です');
+  }
+
+  if (
+    !Number.isInteger(parsed.meta.version) ||
+    parsed.meta.version < 1 ||
+    parsed.meta.version > CURRENT_SAVE_VERSION
+  ) {
+    throw new Error('未対応のセーブデータバージョンです');
+  }
+
+  if (parsed.chunks.length > MAX_IMPORT_CHUNKS) {
+    throw new Error('チャンク数が上限を超えています');
   }
 
   const seed = parsed.meta.config?.seed;
@@ -146,7 +195,6 @@ export async function parseImportedSaveFile(file: Blob): Promise<{
   };
 }
 
-const EQUIP_KEYS = ['helmet', 'chest', 'legs', 'offhand', 'ring1', 'ring2'] as const;
 const VALID_MARKER_KINDS = new Set<WorldMapMarker['kind']>([
   'chest',
   'station',
@@ -205,66 +253,15 @@ function sanitizeCookingCodex(raw: unknown): CookingCodexEntry[] {
   return out;
 }
 
-function sanitizeSlot(raw: unknown): SavedWorldMeta['player']['hotbar'][number] {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.itemId !== 'string' || obj.itemId.length === 0) return null;
-  const sanitizedCooked =
-    obj.cookedData !== undefined ? sanitizeCookedDishData(obj.cookedData) : null;
-  const def = getItemDef(obj.itemId);
-  if (!sanitizedCooked && !def) return null;
-  const count =
-    typeof obj.count === 'number' && Number.isFinite(obj.count)
-      ? Math.max(1, Math.floor(obj.count))
-      : 1;
-  const slot: NonNullable<SavedWorldMeta['player']['hotbar'][number]> = {
-    itemId: obj.itemId,
-    count,
-  };
-  if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
-    const reinforced = obj.reinforced === true;
-    const cap = reinforced ? def.maxDurability * 2 : def.maxDurability;
-    slot.maxDurability = cap;
-    slot.durability =
-      typeof obj.durability === 'number' && Number.isFinite(obj.durability)
-        ? Math.max(0, Math.min(cap, Math.round(obj.durability)))
-        : cap;
-    if (reinforced) {
-      slot.reinforced = true;
-    }
-  }
-  if (sanitizedCooked) {
-    slot.cookedData = sanitizedCooked;
-  }
-  return slot;
-}
-
 function normalizeSlotArray(raw: unknown, exactLength: number): SavedWorldMeta['player']['hotbar'] {
   const src = Array.isArray(raw) ? raw : [];
   const out: SavedWorldMeta['player']['hotbar'] = new Array(exactLength).fill(null);
   const limit = Math.min(src.length, exactLength);
   for (let i = 0; i < limit; i++) {
-    out[i] = sanitizeSlot(src[i]);
+    out[i] = sanitizeInventorySlotShared(src[i]);
   }
   return out;
 }
-
-function createNormalizedLoadout(raw: unknown): NonNullable<SavedWorldMeta['player']['loadouts']>[number] {
-  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const loadout: NonNullable<SavedWorldMeta['player']['loadouts']>[number] = {
-    helmet: null,
-    chest: null,
-    legs: null,
-    offhand: null,
-    ring1: null,
-    ring2: null,
-  };
-  for (const key of EQUIP_KEYS) {
-    loadout[key] = sanitizeSlot(src[key]);
-  }
-  return loadout;
-}
-
 
 /**
  * Pure defensive normalizer for imported or loaded SavedWorldMeta:
@@ -274,6 +271,18 @@ function createNormalizedLoadout(raw: unknown): NonNullable<SavedWorldMeta['play
  * - Preserves chest.locked, drops malformed chests, and normalizes optional arrays & automation/cattle sub-arrays
  */
 export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
+  const rawConfig = meta.config && typeof meta.config === 'object' ? meta.config : undefined;
+  const rawSeed = rawConfig?.seed;
+  const normalizedSeed =
+    typeof rawSeed === 'number' && Number.isInteger(rawSeed) && rawSeed > 0 ? rawSeed : 20260417;
+  const normalizedConfig: SavedWorldMeta['config'] = {
+    seed: normalizedSeed,
+    biomeChaos: finiteOr(rawConfig?.biomeChaos, 0.75, 0, 2),
+    oreDensity: finiteOr(rawConfig?.oreDensity, 1.0, 0, 5),
+    cavernDensity: finiteOr(rawConfig?.cavernDensity, 1.0, 0, 3),
+    hardMode: Boolean(rawConfig?.hardMode),
+  };
+
   const p = meta.player;
   const rawMaxHp = typeof p.maxHp === 'number' && Number.isFinite(p.maxHp) && p.maxHp >= 1 ? p.maxHp : 100;
   const maxHp = Math.round(finiteOr(rawMaxHp, 100, 1, 100000));
@@ -286,13 +295,13 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
 
   const rawLoadouts = Array.isArray(p.loadouts) ? p.loadouts : [];
   const loadouts: [
-    ReturnType<typeof createNormalizedLoadout>,
-    ReturnType<typeof createNormalizedLoadout>,
-    ReturnType<typeof createNormalizedLoadout>,
+    ReturnType<typeof sanitizeEquipmentLoadoutShared>,
+    ReturnType<typeof sanitizeEquipmentLoadoutShared>,
+    ReturnType<typeof sanitizeEquipmentLoadoutShared>,
   ] = [
-    createNormalizedLoadout(rawLoadouts[0]),
-    createNormalizedLoadout(rawLoadouts[1]),
-    createNormalizedLoadout(rawLoadouts[2]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[0]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[1]),
+    sanitizeEquipmentLoadoutShared(rawLoadouts[2]),
   ];
 
   const normalizedPlayer: SavedWorldMeta['player'] = {
@@ -315,6 +324,7 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     loadouts,
     hotbar: normalizeSlotArray(p.hotbar, 10),
     inventory: normalizeSlotArray(p.inventory, 30),
+    ...(p.pouches !== undefined ? { pouches: normalizePouches(p.pouches) } : {}),
     tilesMined: Math.round(finiteOr(p.tilesMined, 0, 0)),
     blocksPlaced: Math.round(finiteOr(p.blocksPlaced, 0, 0)),
     enemiesDefeated: Math.round(finiteOr(p.enemiesDefeated, 0, 0)),
@@ -322,16 +332,23 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
 
   const rawChests = Array.isArray(meta.chests) ? meta.chests : [];
   const normalizedChests: NonNullable<SavedWorldMeta['chests']> = [];
+  const seenChestIds = new Set<string>();
+  const seenChestCoords = new Set<string>();
   for (const c of rawChests) {
     if (!c || typeof c !== 'object') continue;
     const tx = finiteOr(c.tx, NaN);
     const ty = finiteOr(c.ty, NaN);
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) continue;
+    const id = typeof c.id === 'string' && c.id.length > 0 ? c.id : `chest_${tx}_${ty}`;
+    const coordKey = `${tx},${ty}`;
+    if (seenChestIds.has(id) || seenChestCoords.has(coordKey)) continue;
+    seenChestIds.add(id);
+    seenChestCoords.add(coordKey);
     const chest: NonNullable<SavedWorldMeta['chests']>[number] = {
-      id: typeof c.id === 'string' && c.id.length > 0 ? c.id : `chest_${tx}_${ty}`,
+      id,
       tx,
       ty,
-      label: typeof c.label === 'string' && c.label.length > 0 ? c.label : '木製チェスト',
+      label: sanitizeChestLabel(c.label),
       slots: normalizeSlotArray(c.slots, 18),
     };
     if (typeof c.locked === 'boolean') {
@@ -418,16 +435,20 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
                   typeof c === 'object' &&
                   typeof c.id === 'string' &&
                   typeof c.speciesId === 'string' &&
+                  CATTLE_SPECIES_DEFS.has(c.speciesId) &&
                   typeof c.x === 'number' &&
                   Number.isFinite(c.x) &&
                   typeof c.y === 'number' &&
                   Number.isFinite(c.y),
               ),
           )
+          .slice(0, CATTLE_CONFIG.maxCattleCount)
           .map((c) => ({
             ...c,
             homeX: finiteOr(c.homeX, c.x),
             homeY: finiteOr(c.homeY, c.y),
+            isBaby: Boolean(c.isBaby),
+            breedingEnabled: Boolean(c.breedingEnabled),
             hungerMeals: Math.max(0, Math.round(finiteOr(c.hungerMeals, 0, 0, 100))),
             digestTimerSec: finiteOr(c.digestTimerSec, 0, 0, 3600),
             babyMealsDigested: Math.max(0, Math.round(finiteOr(c.babyMealsDigested, 0, 0, 100))),
@@ -507,37 +528,60 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     normalizedCookingPot = undefined;
   }
 
-  const normalizedExploredChunks = Array.isArray(meta.exploredMapChunks)
-    ? meta.exploredMapChunks.filter(
-        (c): c is NonNullable<SavedWorldMeta['exploredMapChunks']>[number] =>
-          Boolean(
-            c &&
-              typeof c === 'object' &&
-              Number.isInteger(c.cx) &&
-              Number.isInteger(c.cy) &&
-              typeof c.base64 === 'string' &&
-              c.base64.length > 0,
-          ),
-      )
-    : undefined;
+  let normalizedExploredChunks: SavedWorldMeta['exploredMapChunks'] = undefined;
+  if (Array.isArray(meta.exploredMapChunks)) {
+    normalizedExploredChunks = [];
+    const seenExploredCoords = new Set<string>();
+    for (const c of meta.exploredMapChunks) {
+      if (normalizedExploredChunks.length >= MAX_IMPORT_CHUNKS) break;
+      if (
+        !c ||
+        typeof c !== 'object' ||
+        !Number.isInteger(c.cx) ||
+        !Number.isInteger(c.cy) ||
+        typeof c.base64 !== 'string' ||
+        c.base64.length === 0
+      ) {
+        continue;
+      }
+      const key = `${c.cx},${c.cy}`;
+      if (seenExploredCoords.has(key)) continue;
+      let decodedByteLength = 0;
+      try {
+        decodedByteLength = base64ToArrayBuffer(c.base64).byteLength;
+      } catch {
+        continue;
+      }
+      if (decodedByteLength !== EXPECTED_CHUNK_BYTE_LENGTH) continue;
+      seenExploredCoords.add(key);
+      normalizedExploredChunks.push({ cx: c.cx, cy: c.cy, base64: c.base64 });
+    }
+  }
 
   const normalizedMapMarkers = Array.isArray(meta.mapMarkers)
-    ? meta.mapMarkers.filter(
-        (m): m is WorldMapMarker =>
-          Boolean(
-            m &&
-              typeof m === 'object' &&
-              Number.isInteger(m.tx) &&
-              Number.isInteger(m.ty) &&
-              VALID_MARKER_KINDS.has(m.kind) &&
-              typeof m.label === 'string',
-          ),
-      )
+    ? meta.mapMarkers
+        .filter(
+          (m): m is WorldMapMarker =>
+            Boolean(
+              m &&
+                typeof m === 'object' &&
+                Number.isInteger(m.tx) &&
+                Number.isInteger(m.ty) &&
+                VALID_MARKER_KINDS.has(m.kind) &&
+                typeof m.label === 'string',
+            ),
+        )
+        .map((m) => ({
+          ...m,
+          label: m.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40),
+        }))
     : undefined;
 
   return {
     ...meta,
+    version: CURRENT_SAVE_VERSION,
     worldId: 'default',
+    config: normalizedConfig,
     playTimeSec: finiteOr(meta.playTimeSec, 0, 0),
     savedAt: finiteOr(meta.savedAt, Date.now(), 0),
     player: normalizedPlayer,

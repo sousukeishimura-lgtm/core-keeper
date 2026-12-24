@@ -446,6 +446,73 @@ const COMBAT_EQUIP_KEYS: readonly EquipSlotKey[] = [
   'ring2',
 ];
 
+export function sanitizeInventorySlotShared(raw: unknown): InventorySlot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Partial<InventorySlot>;
+  if (
+    typeof candidate.itemId !== 'string' ||
+    candidate.itemId.length === 0 ||
+    candidate.itemId.length > 64
+  ) {
+    return null;
+  }
+  const def = getItemDef(candidate.itemId);
+  const sanitizedCooked =
+    candidate.cookedData !== undefined ? sanitizeCookedDishData(candidate.cookedData) : null;
+  if (!def && !sanitizedCooked) return null;
+  const maxStack = def ? def.maxStack : 99;
+  const count =
+    typeof candidate.count === 'number' && Number.isFinite(candidate.count)
+      ? Math.max(1, Math.min(maxStack, Math.floor(candidate.count)))
+      : 1;
+  const slot: InventorySlot = { itemId: def ? def.id : candidate.itemId, count };
+  if (def && typeof def.maxDurability === 'number' && def.maxDurability > 0) {
+    slot.maxDurability = def.maxDurability;
+    const reinforced = candidate.reinforced === true;
+    const cap = reinforced
+      ? Math.round(def.maxDurability * MINING_CONFIG.reinforceDurabilityMultiplier)
+      : def.maxDurability;
+    slot.durability =
+      typeof candidate.durability === 'number' && Number.isFinite(candidate.durability)
+        ? Math.max(0, Math.min(cap, Math.floor(candidate.durability)))
+        : def.maxDurability;
+    if (reinforced && slot.durability > slot.maxDurability) {
+      slot.reinforced = true;
+    }
+  }
+  if (sanitizedCooked) {
+    slot.cookedData = sanitizedCooked;
+  }
+  return slot;
+}
+
+export function sanitizeEquipmentLoadoutShared(raw: unknown): EquipmentLoadout {
+  const out: EquipmentLoadout = {
+    helmet: null,
+    chest: null,
+    legs: null,
+    offhand: null,
+    ring1: null,
+    ring2: null,
+  };
+  if (!raw || typeof raw !== 'object') return out;
+  const rec = raw as Partial<Record<EquipSlotKey, unknown>>;
+  for (const k of COMBAT_EQUIP_KEYS) {
+    const slot = sanitizeInventorySlotShared(rec[k]);
+    if (!slot) continue;
+    const def = getItemDef(slot.itemId);
+    if (!def?.equipSlot) continue;
+    const matchesSlot =
+      def.equipSlot === k ||
+      ((def.equipSlot === 'ring1' || def.equipSlot === 'ring2') &&
+        (k === 'ring1' || k === 'ring2'));
+    if (matchesSlot) {
+      out[k] = slot;
+    }
+  }
+  return out;
+}
+
 export function computeOnlinePlayerCombatStats(
   invState: OnlinePlayerInventoryState,
   baseMaxHp = ONLINE_PLAYER_MAX_HP,

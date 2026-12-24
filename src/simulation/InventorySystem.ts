@@ -1,3 +1,4 @@
+import { sanitizeInventorySlotShared } from '../../shared/protocol';
 import { ALL_RECIPES, MINING_CONFIG, SOUL_BOSS_DEFS, getItemDef, getSkillDef } from '../data/registry';
 import { PlayerState } from '../types/entity';
 import {
@@ -48,16 +49,19 @@ export function createInitialPouches(tier: PouchTier = 'small'): PlayerPouchesSt
 
 export function normalizePouches(saved?: Partial<PlayerPouchesState> | null): PlayerPouchesState {
   const base = createInitialPouches('small');
-  if (!saved) return base;
+  if (!saved || typeof saved !== 'object') return base;
   for (const kind of POUCH_KINDS) {
     const entry = saved[kind];
-    if (!entry) continue;
+    if (!entry || typeof entry !== 'object') continue;
     const tier: PouchTier =
       entry.tier === 'large' ? 'large' : entry.tier === 'medium' ? 'medium' : 'small';
     const cap = POUCH_TIER_CAPACITIES[tier];
-    const slots: (InventorySlot | null)[] = Array.from({ length: cap }, (_, i) =>
-      entry.slots?.[i] ? { ...entry.slots[i]! } : null,
-    );
+    const srcSlots = Array.isArray(entry.slots) ? entry.slots : [];
+    const slots: (InventorySlot | null)[] = Array.from({ length: cap }, (_, i) => {
+      const sanitized = sanitizeInventorySlotShared(srcSlots[i]);
+      if (!sanitized) return null;
+      return classifyItemToPouch(sanitized.itemId) === kind ? sanitized : null;
+    });
     base[kind] = { kind, tier, slots };
   }
   return base;
