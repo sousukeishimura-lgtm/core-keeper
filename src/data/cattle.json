@@ -43,7 +43,7 @@
       "rareMutationChance": 0.1,
       "primaryHex": "#f5f5f4",
       "accentHex": "#92400e",
-      "biomeId": "clay_caves",
+      "biomeId": "red_clay",
       "description": "ふかふかの羊毛を持つ草食家畜。上質なウールを2つずつ産出する。"
     },
     {
@@ -58,7 +58,7 @@
       "rareMutationChance": 0.1,
       "primaryHex": "#84cc16",
       "accentHex": "#365314",
-      "biomeId": "wilderness",
+      "biomeId": "jade_forest",
       "description": "苔むした甲羅を持つおとなしい甲虫。スライムジェルを豊富に分泌する。"
     },
     {
@@ -73,7 +73,7 @@
       "rareMutationChance": 0.12,
       "primaryHex": "#fbbf24",
       "accentHex": "#ea580c",
-      "biomeId": "molten_quarry",
+      "biomeId": "scorching_desert",
       "description": "虫を好んで食べる俊足の鳥。硬化樹液のそばで育てると黄金ベリーを産出する。"
     },
     {
@@ -88,7 +88,7 @@
       "rareMutationChance": 0.12,
       "primaryHex": "#a78bfa",
       "accentHex": "#5b21b6",
-      "biomeId": "clay_caves",
+      "biomeId": "red_clay",
       "description": "琥珀色の殻を背負う食虫性の大巻貝。光るキノコを殻に育てて落とす。"
     },
     {
@@ -103,7 +103,7 @@
       "rareMutationChance": 0.18,
       "primaryHex": "#e879f9",
       "accentHex": "#38bdf8",
-      "biomeId": "shimmering_frontier",
+      "biomeId": "starlight_frontier",
       "isV13New": true,
       "description": "七色に輝く希少な大蛾。虫を餌に古代の結晶片を紡ぎ出す。"
     },

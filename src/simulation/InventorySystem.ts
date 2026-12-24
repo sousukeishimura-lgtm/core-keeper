@@ -24,6 +24,15 @@ export const EQUIP_SLOT_KEYS: EquipSlotKey[] = [
   'ring2',
 ];
 
+export function canEquipItemInSlot(itemId: string, slotKey: EquipSlotKey): boolean {
+  const def = getItemDef(itemId);
+  if (!def?.equipSlot) return false;
+  if (def.equipSlot === slotKey) return true;
+  const isRing =
+    def.category === 'ring' || def.equipSlot === 'ring1' || def.equipSlot === 'ring2';
+  return isRing && (slotKey === 'ring1' || slotKey === 'ring2');
+}
+
 export const POUCH_KINDS: PouchKind[] = ['ore', 'seed', 'fish', 'valuable'];
 export const POUCH_TIER_CAPACITIES: Record<PouchTier, number> = {
   small: 5,

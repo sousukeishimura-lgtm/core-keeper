@@ -1,4 +1,6 @@
 import {
+  ALL_BOSSES,
+  ALL_CATTLE_SPECIES,
   BOUNDARY_WAVE_AMPLITUDE,
   SPAWN_SAFE_RADIUS,
   WORLD_RADIUS_LIMIT,
@@ -265,16 +267,51 @@ export interface BossArenaPlacement {
   ground: GroundId;
 }
 
-export const VOID_REACH_CHAMBERS: { x: number; y: number; radius: number; ground: GroundId; bossId?: string }[] = [
-  // Void Reach Central Chamber + 6 surrounding Sub-Chambers (Section 4.3)
-  { bossId: 'boss_abyssal_eclipse', x: 1410, y: 120, radius: 16, ground: GroundId.VoidRift },
-  { bossId: 'boss_void_sentinel', x: 1380, y: 0, radius: 11, ground: GroundId.VoidRift },
-  { x: 1445, y: 80, radius: 9, ground: GroundId.VoidRift },
-  { x: 1445, y: 160, radius: 9, ground: GroundId.VoidRift },
-  { x: 1370, y: 165, radius: 9, ground: GroundId.VoidRift },
-  { x: 1370, y: 75, radius: 9, ground: GroundId.VoidRift },
-  { bossId: 'boss_omega_automaton', x: 0, y: -1390, radius: 13, ground: GroundId.VoidRift },
-];
+const VOID_BOSS_RADIUS: Record<string, number> = {
+  boss_abyssal_eclipse: 16,
+  boss_nimruza: 13,
+  boss_oblidra: 14,
+};
+
+function buildVoidReachChambers(): {
+  x: number;
+  y: number;
+  radius: number;
+  ground: GroundId;
+  bossId?: string;
+}[] {
+  const voidBosses = ALL_BOSSES.filter((b) => b.biomeId === 'void_reach' && b.spawnAnchor);
+  const eclipse = voidBosses.find((b) => b.id === 'boss_abyssal_eclipse');
+  const others = voidBosses.filter((b) => b.id !== 'boss_abyssal_eclipse');
+  const ordered = eclipse ? [eclipse, ...others] : voidBosses;
+
+  const chambers: {
+    x: number;
+    y: number;
+    radius: number;
+    ground: GroundId;
+    bossId?: string;
+  }[] = ordered.map((b) => ({
+    bossId: b.id,
+    x: b.spawnAnchor!.x,
+    y: b.spawnAnchor!.y,
+    radius: VOID_BOSS_RADIUS[b.id] ?? 13,
+    ground: GroundId.VoidRift,
+  }));
+
+  const cx = eclipse?.spawnAnchor?.x ?? 0;
+  const cy = eclipse?.spawnAnchor?.y ?? 1750;
+  chambers.push(
+    { x: cx + 35, y: cy - 40, radius: 9, ground: GroundId.VoidRift },
+    { x: cx + 35, y: cy + 40, radius: 9, ground: GroundId.VoidRift },
+    { x: cx - 35, y: cy + 40, radius: 9, ground: GroundId.VoidRift },
+    { x: cx - 35, y: cy - 40, radius: 9, ground: GroundId.VoidRift },
+  );
+  return chambers;
+}
+
+export const VOID_REACH_CHAMBERS: { x: number; y: number; radius: number; ground: GroundId; bossId?: string }[] =
+  buildVoidReachChambers();
 
 interface BossArenaSpec {
   bossId: string;
@@ -582,6 +619,34 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
             overlayId = OverlayId.GlowMushroom;
           }
         }
+
+        // Deterministic natural giant ore boulders in open caverns (outside sanctuary & arenas)
+        if (
+          overlayId === OverlayId.None &&
+          groundId === biome.groundId &&
+          dist > SPAWN_SAFE_RADIUS + 4 &&
+          (tx & 7) === 3 &&
+          (ty & 7) === 3 &&
+          hash2D(tx, ty, config.seed + 13107) < 0.08
+        ) {
+          if (biome.id === 'primordial_dirt') {
+            overlayId = OverlayId.OreBoulderCopper;
+          } else if (biome.id === 'red_clay') {
+            overlayId = OverlayId.OreBoulderTin;
+          } else if (biome.id === 'ancient_stone') {
+            overlayId = OverlayId.OreBoulderIron;
+          } else if (biome.id === 'jade_forest') {
+            overlayId = OverlayId.OreBoulderCrimson;
+          } else if (
+            biome.id === 'sunken_sea' ||
+            biome.id === 'scorching_desert' ||
+            biome.id === 'starlight_frontier' ||
+            biome.id === 'fossil_passage' ||
+            biome.id === 'void_reach'
+          ) {
+            overlayId = OverlayId.OreBoulderGold;
+          }
+        }
       } else {
         // Solid wall with embedded ore veins
         wallId = biome.wallId;
@@ -610,6 +675,51 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
   }
 
   return cells;
+}
+
+/**
+ * Computes deterministic wild cattle spawns for a newly generated chunk,
+ * ensuring every cattle species (including Wool Bambuck for ranch_wool) is
+ * reachable in normal exploration without demo kits.
+ */
+export function getWildCattleSpawnsInChunk(
+  cx: number,
+  cy: number,
+  cells: Uint32Array,
+  config: WorldConfig,
+): { speciesId: string; x: number; y: number }[] {
+  if (hash2D(cx, cy, config.seed + 17713) >= 0.55) return [];
+
+  const startX = cx * CHUNK_SIZE;
+  const startY = cy * CHUNK_SIZE;
+  const allArenas = getBossArenasForConfig(config);
+
+  for (let ly = 4; ly < CHUNK_SIZE - 4; ly += 4) {
+    for (let lx = 4; lx < CHUNK_SIZE - 4; lx += 4) {
+      const tx = startX + lx;
+      const ty = startY + ly;
+      if (Math.hypot(tx, ty) <= SPAWN_SAFE_RADIUS + 4) continue;
+
+      const cell = cells[localIndex(lx, ly)];
+      if (!isTileWalkable(cell)) continue;
+      if (getOverlayId(cell) !== OverlayId.None) continue;
+
+      const inArena = allArenas.some((a) => {
+        const dx = tx - a.x;
+        const dy = ty - a.y;
+        return dx * dx + dy * dy <= (a.radius + 2) * (a.radius + 2);
+      });
+      if (inArena) continue;
+
+      const biomeId = getBiomeIdAt(tx, ty, config);
+      const matching = ALL_CATTLE_SPECIES.filter((s) => s.biomeId === biomeId);
+      if (matching.length === 0) continue;
+
+      const pickIdx = Math.floor(hash2D(tx, ty, config.seed + 19333) * matching.length) % matching.length;
+      return [{ speciesId: matching[pickIdx].id, x: tx + 0.5, y: ty + 0.5 }];
+    }
+  }
+  return [];
 }
 
 export const DEFAULT_WORLD_CONFIG: WorldConfig = {

@@ -2,6 +2,7 @@ import {
   CATTLE_CONFIG,
   DASH_CONFIG,
   MINING_CONFIG,
+  PHASE5_KIT_ITEMS,
   RECIPE_DEFS,
   SKILL_CONFIG,
   SOUL_BOSS_DEFS,
@@ -20,6 +21,7 @@ import {
   AutomationSystem,
   AutomationTickContext,
   DIR_LABELS,
+  boulderOverlayToOre,
   extractPlainItemFromChest,
   getLampLightFactor,
   hasItemMetadata,
@@ -29,6 +31,7 @@ import {
   tileKey,
 } from '../simulation/AutomationSystem';
 import {
+  createCattleEntity,
   createDemoRanchState,
   feedCattle,
   stepCattleSimulation,
@@ -51,6 +54,7 @@ import {
   addItemToPlayerRemaining,
   addItemToPouches,
   addItemToSlots,
+  canEquipItemInSlot,
   canMergeSlots,
   classifyItemToPouch,
   computePlayerStats,
@@ -113,6 +117,7 @@ import {
   doesTileBlockLight,
   generateChunkCells,
   getBiomeAt,
+  getWildCattleSpawnsInChunk,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
 import { normalizeSavedWorldMeta, triggerFileDownload } from '../storage/ExportImport';
@@ -270,6 +275,7 @@ export class GameEngine {
   private worldConfig: WorldConfig = { ...DEFAULT_WORLD_CONFIG, hardMode: false };
   private chunks = new Map<string, ChunkData>();
   private depletedBoulderTiles = new Set<string>();
+  private wildCattleSpawnedChunks = new Set<string>();
   private wallDamage = new Map<string, ActiveWallDamage>();
   private chests = new Map<string, ChestEntity>();
   private droppedItems: DroppedItem[] = [];
@@ -1069,6 +1075,7 @@ export class GameEngine {
         this.automation.deserialize(saved.automation);
       }
       this.depletedBoulderTiles = new Set(saved.depletedBoulderTiles ?? []);
+      this.wildCattleSpawnedChunks.clear();
       this.worldMap.restorePersisted(
         saved,
         this.chests.values(),
@@ -1228,6 +1235,39 @@ export class GameEngine {
       generatedAt: performance.now(),
     };
     this.applyDepletedBouldersToChunk(chunk);
+    if (this.playMode === 'local' && !awaitingPersistedLoad) {
+      for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+          const ovId = getOverlayId(chunk.cells[ly * CHUNK_SIZE + lx]);
+          if (ovId === OverlayId.None) continue;
+          const ovDef = getOverlayDef(ovId);
+          if (!ovDef?.isBoulder) continue;
+          const oreId = boulderOverlayToOre(ovId);
+          if (!oreId) continue;
+          const tx = cx * CHUNK_SIZE + lx;
+          const ty = cy * CHUNK_SIZE + ly;
+          if (!this.automation.getBoulder(tx, ty) && !this.depletedBoulderTiles.has(tileKey(tx, ty))) {
+            this.automation.addBoulder(tx, ty, oreId);
+          }
+        }
+      }
+      if (
+        !this.wildCattleSpawnedChunks.has(key) &&
+        this.cattleData.cattle.length < CATTLE_CONFIG.maxCattleCount
+      ) {
+        this.wildCattleSpawnedChunks.add(key);
+        const spawns = getWildCattleSpawnsInChunk(cx, cy, chunk.cells, this.worldConfig);
+        for (const sp of spawns) {
+          if (this.cattleData.cattle.length >= CATTLE_CONFIG.maxCattleCount) break;
+          const tooClose = this.cattleData.cattle.some(
+            (c) => Math.hypot(c.x - sp.x, c.y - sp.y) < 6,
+          );
+          if (!tooClose) {
+            this.cattleData.cattle.push(createCattleEntity(sp.speciesId, sp.x, sp.y));
+          }
+        }
+      }
+    }
     this.chunks.set(key, chunk);
     this.worldMap.syncChunk(chunk, this.resolveChestLabel);
     this.renderer.syncChunk(chunk);
@@ -1493,6 +1533,7 @@ export class GameEngine {
     this.droppedItems = [];
     this.automation.clear();
     this.cattleData = { cattle: [], troughs: [], saps: [] };
+    this.wildCattleSpawnedChunks.clear();
     this.combat.reset();
     this.dashState = createInitialDashState();
     this.predictionBuffer.reset();
@@ -2480,6 +2521,7 @@ export class GameEngine {
 
     this.chunks.clear();
     this.depletedBoulderTiles.clear();
+    this.wildCattleSpawnedChunks.clear();
     this.worldMap.clear();
     this.invalidateHeavyHudCache();
     this.pendingChunks.clear();
@@ -2830,15 +2872,13 @@ export class GameEngine {
 
     // Validate equipment slot compatibility
     if (b.container === 'equip' && slotA) {
-      const def = getItemDef(slotA.itemId);
-      if (!def?.equipSlot || (def.equipSlot !== b.slotKey && !(def.category === 'ring' && (b.slotKey === 'ring1' || b.slotKey === 'ring2')))) {
+      if (!canEquipItemInSlot(slotA.itemId, b.slotKey)) {
         this.showToast('その部位には装備できません');
         return;
       }
     }
     if (a.container === 'equip' && slotB) {
-      const def = getItemDef(slotB.itemId);
-      if (!def?.equipSlot || (def.equipSlot !== a.slotKey && !(def.category === 'ring' && (a.slotKey === 'ring1' || a.slotKey === 'ring2')))) {
+      if (!canEquipItemInSlot(slotB.itemId, a.slotKey)) {
         this.showToast('その部位には装備できません');
         return;
       }
@@ -2965,7 +3005,11 @@ export class GameEngine {
       }
       const loadout = getActiveLoadout(this.player);
       let targetKey: EquipSlotKey = def.equipSlot;
-      if (def.category === 'ring' && loadout.ring1 && !loadout.ring2) {
+      if (
+        (def.category === 'ring' || def.equipSlot === 'ring1' || def.equipSlot === 'ring2') &&
+        loadout.ring1 &&
+        !loadout.ring2
+      ) {
         targetKey = 'ring2';
       }
       const prev = loadout[targetKey];
@@ -3843,18 +3887,9 @@ export class GameEngine {
   }
 
   public grantPhase5Kit(): void {
-    addItemToPlayer(this.player, 'bomb_basic', 8);
-    addItemToPlayer(this.player, 'bomb_large', 4);
-    addItemToPlayer(this.player, 'bomb_void', 2);
-    addItemToPlayer(this.player, 'feeding_trough', 2);
-    addItemToPlayer(this.player, 'hardened_sap', 2);
-    addItemToPlayer(this.player, 'live_bug', 12);
-    addItemToPlayer(this.player, 'glow_kelp', 12);
-    addItemToPlayer(this.player, 'cave_berry_seed', 6);
-    addItemToPlayer(this.player, 'glow_kelp_seed', 6);
-    addItemToPlayer(this.player, 'abyssal_fish', 3);
-    addItemToPlayer(this.player, 'ancient_gem', 4);
-    addItemToPlayer(this.player, 'ranch_wool', 6);
+    for (const entry of PHASE5_KIT_ITEMS) {
+      addItemToPlayer(this.player, entry.itemId, entry.count);
+    }
     this.markMetaDirty();
     this.audio.playCraftChime();
     this.showToast('Phase 5 牧場・爆弾・ポーチ収納アイテム一式を付与しました!');
@@ -4381,6 +4416,7 @@ export class GameEngine {
       this.cookingPot = nextCookingPot;
       this.automation = nextAutomation;
       this.depletedBoulderTiles = nextDepletedBoulderTiles;
+      this.wildCattleSpawnedChunks.clear();
       this.combat.reset();
       this.dashState = createInitialDashState();
       this.playTimeSec = meta.playTimeSec ?? 0;

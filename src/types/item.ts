@@ -100,6 +100,7 @@ export interface ItemDef {
   cookPrefix?: string;
   cookSuffix?: string;
   // Phase 5 bomb, pouch & ranch feed fields
+  bombDamage?: number;
   bombRadius?: number;
   bombWallDamage?: number;
   bombEntityDamage?: number;

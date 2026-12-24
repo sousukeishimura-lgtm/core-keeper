@@ -173,11 +173,11 @@ test('Logic Circuit exact-2 rule, signal-amplifying repeater relay, Cross Circui
   assert.equal(sys.getDevice(31, 20)?.power, 10);
 });
 
-test('Ore Boulder 1800 reserve, Drill exact diminishing returns (27/h -> 15/h, 15h depletion) & wall resistance bypass', () => {
+test('Ore Boulder 1800 reserve, Drill exact diminishing returns (27/h -> 21.85/h at max 4 drills, 87.4/h) & wall resistance bypass', () => {
   assert.equal(getDrillHourlyRate(1), 27);
-  assert.equal(getDrillHourlyRate(8), 15);
-  assert.equal(getDrillHourlyRate(8) * 8, 120);
-  assert.equal(1800 / (getDrillHourlyRate(8) * 8), 15);
+  assert.equal(getDrillHourlyRate(4), 21.85);
+  assert.equal(Math.round(getDrillHourlyRate(4) * 4 * 10) / 10, 87.4);
+  assert.equal(getDrillHourlyRate(8), getDrillHourlyRate(4));
 
   // Verify wall resistance bypass except Obsidian
   const sys = new AutomationSystem();

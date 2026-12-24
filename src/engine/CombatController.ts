@@ -126,6 +126,15 @@ export interface CombatHostBridge {
   rng?: () => number;
 }
 
+export function resolveBombDamage(
+  item: Pick<ItemDef, 'bombDamage' | 'bombWallDamage' | 'bombEntityDamage'>,
+): { wallDamage: number; entityDamage: number } {
+  return {
+    wallDamage: item.bombWallDamage ?? item.bombDamage ?? 240,
+    entityDamage: item.bombEntityDamage ?? item.bombDamage ?? 85,
+  };
+}
+
 /**
  * Owns all runtime combat entities and loops:
  * enemies, boss spawning/leashing/summaries, 16x16 loaded-chunk-safe mob spawns,
@@ -718,6 +727,7 @@ export class CombatController {
 
   public deployBomb(item: ItemDef, x: number, y: number): void {
     if (!item.bombRadius) return;
+    const { wallDamage, entityDamage } = resolveBombDamage(item);
     this.activeBombs.push({
       uid: this.nextBombUid++,
       itemId: item.id,
@@ -726,8 +736,8 @@ export class CombatController {
       fuseRemainingSec: item.bombFuseSec ?? 1.4,
       maxFuseSec: item.bombFuseSec ?? 1.4,
       radius: item.bombRadius,
-      wallDamage: item.bombWallDamage ?? 240,
-      entityDamage: item.bombEntityDamage ?? 85,
+      wallDamage,
+      entityDamage,
       colorHex: item.accentHex,
     });
     this.host.onStateMutated();

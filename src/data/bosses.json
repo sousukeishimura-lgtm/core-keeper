@@ -20,7 +20,8 @@
       "drops": [
         { "itemId": "slime_gel", "min": 1, "max": 2, "chance": 0.9 },
         { "itemId": "wood_log", "min": 1, "max": 2, "chance": 0.4 },
-        { "itemId": "cave_berry", "min": 1, "max": 1, "chance": 0.3 }
+        { "itemId": "cave_berry", "min": 1, "max": 1, "chance": 0.3 },
+        { "itemId": "cave_berry_seed", "min": 1, "max": 2, "chance": 0.35 }
       ]
     },
     {
@@ -64,7 +65,8 @@
       "accentHex": "#fdba74",
       "drops": [
         { "itemId": "tin_ore", "min": 1, "max": 2, "chance": 0.55 },
-        { "itemId": "slime_meat", "min": 1, "max": 2, "chance": 0.5 }
+        { "itemId": "slime_meat", "min": 1, "max": 2, "chance": 0.5 },
+        { "itemId": "live_bug", "min": 1, "max": 2, "chance": 0.55 }
       ]
     },
     {
@@ -86,7 +88,8 @@
       "accentHex": "#fed7aa",
       "drops": [
         { "itemId": "tin_ore", "min": 1, "max": 2, "chance": 0.5 },
-        { "itemId": "slime_gel", "min": 1, "max": 2, "chance": 0.6 }
+        { "itemId": "slime_gel", "min": 1, "max": 2, "chance": 0.6 },
+        { "itemId": "live_bug", "min": 1, "max": 2, "chance": 0.45 }
       ]
     },
     {
@@ -130,7 +133,8 @@
       "accentHex": "#86efac",
       "drops": [
         { "itemId": "crimson_ore", "min": 1, "max": 2, "chance": 0.6 },
-        { "itemId": "wood_log", "min": 2, "max": 4, "chance": 0.65 }
+        { "itemId": "wood_log", "min": 2, "max": 4, "chance": 0.65 },
+        { "itemId": "cave_berry_seed", "min": 1, "max": 2, "chance": 0.4 }
       ]
     },
     {
@@ -152,7 +156,8 @@
       "accentHex": "#7dd3fc",
       "drops": [
         { "itemId": "azure_ore", "min": 1, "max": 2, "chance": 0.65 },
-        { "itemId": "cave_fish", "min": 1, "max": 2, "chance": 0.5 }
+        { "itemId": "cave_fish", "min": 1, "max": 2, "chance": 0.5 },
+        { "itemId": "glow_kelp", "min": 1, "max": 2, "chance": 0.6 }
       ]
     },
     {
@@ -263,6 +268,7 @@
       "primaryHex": "#f97316",
       "accentHex": "#fef08a",
       "spawnAnchor": { "x": 0, "y": -64 },
+      "soulDescription": "第1幕の試練。グラーチのコアを聖域台座に奉納し大障壁を解く鍵となる。",
       "drops": [
         { "itemId": "core_slime", "min": 1, "max": 1, "chance": 1.0, "guaranteed": true },
         { "itemId": "copper_ingot", "min": 6, "max": 10, "chance": 1.0 },
@@ -289,6 +295,7 @@
       "primaryHex": "#d97706",
       "accentHex": "#fde68a",
       "spawnAnchor": { "x": 0, "y": 230 },
+      "soulDescription": "第1幕の試練。ゴームのコアと琥珀の幼虫をもたらす赤粘土の覇者。",
       "drops": [
         { "itemId": "core_worm", "min": 1, "max": 1, "chance": 1.0, "guaranteed": true },
         { "itemId": "tin_ore", "min": 10, "max": 18, "chance": 1.0 },
@@ -314,6 +321,7 @@
       "primaryHex": "#6366f1",
       "accentHex": "#a5b4fc",
       "spawnAnchor": { "x": 0, "y": -265 },
+      "soulDescription": "第1幕の試練。マルガズのコアを宿す石遺跡の堕落魔導師。",
       "drops": [
         { "itemId": "core_mage", "min": 1, "max": 1, "chance": 1.0, "guaranteed": true },
         { "itemId": "iron_ore", "min": 12, "max": 20, "chance": 1.0 },
@@ -341,6 +349,7 @@
       "spawnAnchor": { "x": 277, "y": 481 },
       "soulId": "soul_jade_titan",
       "soulName": "翡翠巨神の雷魂",
+      "soulDescription": "攻撃力 +12% / クリティカル率 +6% を授ける翡翠の巨神魂。",
       "soulBuffs": { "damagePct": 0.12, "critPct": 0.06 },
       "drops": [
         { "itemId": "crimson_ore", "min": 14, "max": 24, "chance": 1.0 },
@@ -368,6 +377,7 @@
       "spawnAnchor": { "x": -570, "y": 0 },
       "soulId": "soul_sea_titan",
       "soulName": "蒼海巨神の潮魂",
+      "soulDescription": "防御力 +18 / 最大HP +40 を授ける蒼海の巨神魂。",
       "soulBuffs": { "armorFlat": 18, "maxHpBonus": 40 },
       "drops": [
         { "itemId": "azure_ore", "min": 16, "max": 26, "chance": 1.0 },
@@ -395,6 +405,7 @@
       "spawnAnchor": { "x": 292, "y": -507 },
       "soulId": "soul_desert_titan",
       "soulName": "灼熱巨神の砂魂",
+      "soulDescription": "防御力 +24 / 移動速度 +10% を授ける灼熱の巨神魂。",
       "soulBuffs": { "armorFlat": 24, "moveSpeedPct": 0.1 },
       "drops": [
         { "itemId": "stardust_ore", "min": 16, "max": 26, "chance": 1.0 },
@@ -422,6 +433,7 @@
       "spawnAnchor": { "x": 79, "y": 756 },
       "soulId": "soul_hydra_wood",
       "soulName": "翠龍の再生魂",
+      "soulDescription": "採掘力 +15% / 移動速度 +8% を授ける密林ヒドラの龍魂。",
       "soulBuffs": { "miningPct": 0.15, "moveSpeedPct": 0.08 },
       "drops": [
         { "itemId": "crimson_ore", "min": 18, "max": 28, "chance": 1.0 }
@@ -448,6 +460,7 @@
       "spawnAnchor": { "x": -810, "y": 0 },
       "soulId": "soul_hydra_frost",
       "soulName": "氷龍の霜魂",
+      "soulDescription": "最大HP +50 / HP自然回復 +2/秒 を授ける氷海ヒドラの龍魂。",
       "soulBuffs": { "maxHpBonus": 50, "hpRegenPerSec": 2 },
       "drops": [
         { "itemId": "azure_ore", "min": 20, "max": 30, "chance": 1.0 }
@@ -474,6 +487,7 @@
       "spawnAnchor": { "x": -897, "y": -628 },
       "soulId": "soul_hydra_flame",
       "soulName": "炎龍の熾魂",
+      "soulDescription": "攻撃力 +18% / 採掘力 +12% を授ける灼熱ヒドラの龍魂。",
       "soulBuffs": { "damagePct": 0.18, "miningPct": 0.12 },
       "drops": [
         { "itemId": "solar_ore", "min": 22, "max": 34, "chance": 1.0 },
@@ -501,6 +515,7 @@
       "spawnAnchor": { "x": 901, "y": 631 },
       "soulId": "soul_core_commander",
       "soulName": "星核司令の覇魂",
+      "soulDescription": "攻撃力 +20% / 防御力 +30 / 最大HP +60 を授ける星核司令の覇魂。",
       "soulBuffs": { "damagePct": 0.2, "armorFlat": 30, "maxHpBonus": 60 },
       "drops": [
         { "itemId": "solar_ore", "min": 28, "max": 40, "chance": 1.0 },
@@ -526,9 +541,11 @@
       "primaryHex": "#be123c",
       "accentHex": "#fda4af",
       "spawnAnchor": { "x": 215, "y": 215 },
+      "soulDescription": "赤粘土の巣を統べる女王。黄金ベリーと生きた虫を豊富にもたらす。",
       "drops": [
         { "itemId": "tin_ore", "min": 10, "max": 16, "chance": 1.0 },
-        { "itemId": "golden_berry", "min": 2, "max": 3, "chance": 1.0 }
+        { "itemId": "golden_berry", "min": 2, "max": 3, "chance": 1.0 },
+        { "itemId": "live_bug", "min": 4, "max": 8, "chance": 1.0 }
       ]
     },
     {
@@ -550,6 +567,7 @@
       "primaryHex": "#84cc16",
       "accentHex": "#d9f99d",
       "spawnAnchor": { "x": 530, "y": 358 },
+      "soulDescription": "翡翠の密林に潜む猛毒スライム。真紅鉱石と大量のスライムジェルを落とす。",
       "drops": [
         { "itemId": "crimson_ore", "min": 14, "max": 22, "chance": 1.0 },
         { "itemId": "slime_gel", "min": 18, "max": 28, "chance": 1.0 }
@@ -574,8 +592,10 @@
       "primaryHex": "#38bdf8",
       "accentHex": "#e0f2fe",
       "spawnAnchor": { "x": -558, "y": 322 },
+      "soulDescription": "沈没した蒼海の巨大水塊。蒼海鉱石と光るケルプをもたらす。",
       "drops": [
-        { "itemId": "azure_ore", "min": 16, "max": 24, "chance": 1.0 }
+        { "itemId": "azure_ore", "min": 16, "max": 24, "chance": 1.0 },
+        { "itemId": "glow_kelp", "min": 4, "max": 8, "chance": 1.0 }
       ]
     },
     {
@@ -597,6 +617,7 @@
       "primaryHex": "#ef4444",
       "accentHex": "#fde047",
       "spawnAnchor": { "x": 48, "y": -688 },
+      "soulDescription": "灼熱砂漠の溶岩を纏うスライム。星屑鉱石を豊富に宿す。",
       "drops": [
         { "itemId": "stardust_ore", "min": 18, "max": 26, "chance": 1.0 }
       ]
@@ -620,6 +641,7 @@
       "primaryHex": "#06b6d4",
       "accentHex": "#a5f3fc",
       "spawnAnchor": { "x": -619, "y": -357 },
+      "soulDescription": "深海を穿つ古の大海蛇。蒼海鉱石と星屑鉱石をもたらす。",
       "drops": [
         { "itemId": "azure_ore", "min": 20, "max": 30, "chance": 1.0 },
         { "itemId": "stardust_ore", "min": 12, "max": 18, "chance": 1.0 }
@@ -644,6 +666,7 @@
       "primaryHex": "#a855f7",
       "accentHex": "#f3e8ff",
       "spawnAnchor": { "x": 948, "y": -547 },
+      "soulDescription": "星光結晶の境界を守る守護機。太陽鉱石と古代ジェムを落とす。",
       "drops": [
         { "itemId": "solar_ore", "min": 20, "max": 32, "chance": 1.0 },
         { "itemId": "ancient_gem", "min": 4, "max": 8, "chance": 1.0 }
@@ -668,6 +691,7 @@
       "primaryHex": "#a16207",
       "accentHex": "#fde047",
       "spawnAnchor": { "x": -1184, "y": 431 },
+      "soulDescription": "化石回廊の奥底に眠る巨獣。太陽鉱石と虚淵鉱石を秘める。",
       "drops": [
         { "itemId": "solar_ore", "min": 24, "max": 36, "chance": 1.0 },
         { "itemId": "void_ore", "min": 12, "max": 20, "chance": 1.0 }
@@ -692,6 +716,7 @@
       "primaryHex": "#ec4899",
       "accentHex": "#fbcfe8",
       "spawnAnchor": { "x": 1500, "y": 0 },
+      "soulDescription": "虚淵の星域東端を支配する女王。高純度の虚淵鉱石を落とす。",
       "drops": [
         { "itemId": "void_ore", "min": 22, "max": 32, "chance": 1.0 }
       ]
@@ -715,6 +740,7 @@
       "primaryHex": "#8b5cf6",
       "accentHex": "#ddd6fe",
       "spawnAnchor": { "x": -1600, "y": 0 },
+      "soulDescription": "虚淵の星域西端を翔る虚無龍。膨大な虚淵鉱石を擁する。",
       "drops": [
         { "itemId": "void_ore", "min": 26, "max": 38, "chance": 1.0 }
       ]
@@ -740,6 +766,7 @@
       "spawnAnchor": { "x": 0, "y": 1750 },
       "soulId": "soul_abyssal_eclipse",
       "soulName": "深淵蝕の王魂",
+      "soulDescription": "攻撃力 +25% / 採掘力 +25% / 最大HP +100 を授ける終極の王魂。",
       "soulBuffs": { "damagePct": 0.25, "miningPct": 0.25, "maxHpBonus": 100 },
       "drops": [
         { "itemId": "void_ore", "min": 40, "max": 60, "chance": 1.0 },

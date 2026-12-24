@@ -133,7 +133,7 @@
     { "id": "solar_chest", "name": "太陽の胸当て", "category": "armor", "roleHint": "防御 +74 / HP +160", "maxStack": 1, "equipSlot": "chest", "armor": 74, "maxHpBonus": 160, "maxDurability": 640, "reinforceMaterialId": "solar_ingot", "reinforceCost": 6, "iconTile": 181, "accentHex": "#fde047" },
     { "id": "solar_legs", "name": "太陽の脚当て", "category": "armor", "roleHint": "防御 +56 / HP +100", "maxStack": 1, "equipSlot": "legs", "armor": 56, "maxHpBonus": 100, "maxDurability": 600, "reinforceMaterialId": "solar_ingot", "reinforceCost": 5, "iconTile": 182, "accentHex": "#fde047" },
 
-    { "id": "mining_ring", "name": "採掘者の指輪", "category": "armor", "roleHint": "採掘力 +10 / 防御 +3", "maxStack": 1, "equipSlot": "ring1", "miningFlatBonus": 10, "armor": 3, "maxDurability": 260, "reinforceMaterialId": "copper_ingot", "reinforceCost": 3, "iconTile": 108, "accentHex": "#facc15" },
+    { "id": "mining_ring", "name": "採掘者の指輪", "category": "ring", "roleHint": "採掘力 +10 / 防御 +3", "maxStack": 1, "equipSlot": "ring1", "miningFlatBonus": 10, "armor": 3, "maxDurability": 260, "reinforceMaterialId": "copper_ingot", "reinforceCost": 3, "iconTile": 108, "accentHex": "#facc15" },
 
     { "id": "slime_potion", "name": "回復ポーション", "category": "consumable", "roleHint": "HPを45回復", "maxStack": 99, "hpRestore": 45, "iconTile": 110, "accentHex": "#4ade80" },
     { "id": "cooked_meal", "name": "特製洞窟料理", "category": "consumable", "roleHint": "調理鍋で作られた栄養満点の料理", "maxStack": 99, "hpRestore": 24, "hungerRestore": 35, "iconTile": 124, "accentHex": "#fb923c" },

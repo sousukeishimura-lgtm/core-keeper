@@ -11,9 +11,9 @@
   },
   "boulder": {
     "maxReserve": 1800,
-    "maxDrillsPerBoulder": 8,
+    "maxDrillsPerBoulder": 4,
     "drillSingleRatePerHour": 27,
-    "drillEightRatePerHour": 15,
+    "drillMaxRatePerHour": 21.85,
     "drillWallDamagePerSec": 60
   },
   "logistics": {
@@ -24,9 +24,8 @@
     "fishTrapCatchIntervalSec": 22.0,
     "fishTrapMaxStorage": 12,
     "fishTrapPool": [
-      { "itemId": "cave_guppy", "weight": 55 },
-      { "itemId": "azure_salmon", "weight": 30 },
-      { "itemId": "golden_carp", "weight": 15 }
+      { "itemId": "cave_fish", "weight": 85 },
+      { "itemId": "abyssal_fish", "weight": 15 }
     ]
   },
   "boulderOreMap": {

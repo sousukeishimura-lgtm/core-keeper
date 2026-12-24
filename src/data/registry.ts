@@ -145,3 +145,15 @@ export function createStarterInventory(): (InventorySlot | null)[] {
   slots[1] = { itemId: 'glow_mushroom', count: 4 };
   return slots;
 }
+
+export const PHASE5_KIT_ITEMS: ReadonlyArray<{ itemId: string; count: number }> = [
+  { itemId: 'bomb_basic', count: 12 },
+  { itemId: 'feeding_trough', count: 2 },
+  { itemId: 'hardened_sap', count: 2 },
+  { itemId: 'live_bug', count: 12 },
+  { itemId: 'glow_kelp', count: 12 },
+  { itemId: 'cave_berry_seed', count: 10 },
+  { itemId: 'abyssal_fish', count: 3 },
+  { itemId: 'ancient_gem', count: 4 },
+  { itemId: 'ranch_wool', count: 6 },
+];

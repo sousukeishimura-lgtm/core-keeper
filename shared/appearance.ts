@@ -184,77 +184,115 @@ export function getSlashArcStyle(kind: HeldVisualKind = 'sword'): SlashArcStyle 
   }
 }
 
+export const BIOME_AMBIENT_PROFILES: Record<import('../src/types/world').BiomeId, AmbientParticleProfile> = {
+  primordial_dirt: {
+    colorHex: '#93c5fd',
+    secondaryHex: '#fde68a',
+    speedY: 0.09,
+    driftSpeed: 0.24,
+    scale: 0.052,
+    opacity: 0.48,
+  },
+  inner_chasm: {
+    colorHex: '#64748b',
+    secondaryHex: '#94a3b8',
+    speedY: 0.07,
+    driftSpeed: 0.2,
+    scale: 0.05,
+    opacity: 0.45,
+  },
+  red_clay: {
+    colorHex: '#e7a977',
+    secondaryHex: '#c084fc',
+    speedY: 0.12,
+    driftSpeed: 0.35,
+    scale: 0.055,
+    opacity: 0.55,
+  },
+  ancient_stone: {
+    colorHex: '#7dd3fc',
+    secondaryHex: '#cbd5e1',
+    speedY: 0.15,
+    driftSpeed: 0.26,
+    scale: 0.056,
+    opacity: 0.56,
+  },
+  great_barrier: {
+    colorHex: '#60a5fa',
+    secondaryHex: '#e2e8f0',
+    speedY: 0.11,
+    driftSpeed: 0.22,
+    scale: 0.054,
+    opacity: 0.52,
+  },
+  jade_forest: {
+    colorHex: '#4ade80',
+    secondaryHex: '#bef264',
+    speedY: 0.14,
+    driftSpeed: 0.32,
+    scale: 0.058,
+    opacity: 0.58,
+  },
+  sunken_sea: {
+    colorHex: '#38bdf8',
+    secondaryHex: '#7dd3fc',
+    speedY: 0.18,
+    driftSpeed: 0.28,
+    scale: 0.06,
+    opacity: 0.62,
+  },
+  scorching_desert: {
+    colorHex: '#fb923c',
+    secondaryHex: '#fde047',
+    speedY: 0.42,
+    driftSpeed: 0.45,
+    scale: 0.062,
+    opacity: 0.72,
+  },
+  starlight_frontier: {
+    colorHex: '#e879f9',
+    secondaryHex: '#38bdf8',
+    speedY: 0.2,
+    driftSpeed: 0.3,
+    scale: 0.06,
+    opacity: 0.66,
+  },
+  fossil_passage: {
+    colorHex: '#d6b98c',
+    secondaryHex: '#f59e0b',
+    speedY: 0.13,
+    driftSpeed: 0.29,
+    scale: 0.057,
+    opacity: 0.57,
+  },
+  void_reach: {
+    colorHex: '#a78bfa',
+    secondaryHex: '#f472b6',
+    speedY: 0.16,
+    driftSpeed: 0.38,
+    scale: 0.058,
+    opacity: 0.6,
+  },
+};
+
+const LEGACY_BIOME_ALIASES: Record<string, import('../src/types/world').BiomeId> = {
+  dirt_cavern: 'primordial_dirt',
+  clay_caves: 'red_clay',
+  forgotten_ruins: 'sunken_sea',
+  wilderness: 'jade_forest',
+  desert: 'scorching_desert',
+  magma_core: 'scorching_desert',
+  crystal_frontier: 'starlight_frontier',
+  shimmering_frontier: 'starlight_frontier',
+  passage: 'fossil_passage',
+};
+
 export function getAmbientParticleProfile(biomeId: string): AmbientParticleProfile {
-  switch (biomeId) {
-    case 'clay_caves':
-      return {
-        colorHex: '#e7a977',
-        secondaryHex: '#c084fc',
-        speedY: 0.12,
-        driftSpeed: 0.35,
-        scale: 0.055,
-        opacity: 0.55,
-      };
-    case 'forgotten_ruins':
-    case 'sunken_sea':
-      return {
-        colorHex: '#38bdf8',
-        secondaryHex: '#7dd3fc',
-        speedY: 0.18,
-        driftSpeed: 0.28,
-        scale: 0.06,
-        opacity: 0.62,
-      };
-    case 'wilderness':
-      return {
-        colorHex: '#4ade80',
-        secondaryHex: '#bef264',
-        speedY: 0.14,
-        driftSpeed: 0.32,
-        scale: 0.058,
-        opacity: 0.58,
-      };
-    case 'desert':
-    case 'magma_core':
-      return {
-        colorHex: '#fb923c',
-        secondaryHex: '#fde047',
-        speedY: 0.42,
-        driftSpeed: 0.45,
-        scale: 0.062,
-        opacity: 0.72,
-      };
-    case 'crystal_frontier':
-    case 'shimmering_frontier':
-      return {
-        colorHex: '#e879f9',
-        secondaryHex: '#38bdf8',
-        speedY: 0.2,
-        driftSpeed: 0.3,
-        scale: 0.06,
-        opacity: 0.66,
-      };
-    case 'void_reach':
-    case 'passage':
-      return {
-        colorHex: '#a78bfa',
-        secondaryHex: '#f472b6',
-        speedY: 0.16,
-        driftSpeed: 0.38,
-        scale: 0.058,
-        opacity: 0.6,
-      };
-    case 'dirt_cavern':
-    default:
-      return {
-        colorHex: '#93c5fd',
-        secondaryHex: '#fde68a',
-        speedY: 0.09,
-        driftSpeed: 0.24,
-        scale: 0.052,
-        opacity: 0.48,
-      };
-  }
+  const canonical =
+    (biomeId in BIOME_AMBIENT_PROFILES
+      ? (biomeId as import('../src/types/world').BiomeId)
+      : LEGACY_BIOME_ALIASES[biomeId]) ?? 'primordial_dirt';
+  return BIOME_AMBIENT_PROFILES[canonical];
 }
 
 export function wrapAmbientCoord(worldCoord: number, focusCoord: number, span: number): number {

@@ -142,14 +142,14 @@ export function getSmeltedIngotId(oreItemId: string): string | null {
 
 /**
  * Exact Drill diminishing returns formula:
- * 1 drill = 27/h, 8 drills = 15/h each (total 120/h -> 1,800 reserve depleted in 15.0h).
- * r(n) = 27 - (12 / 7) * (n - 1)
+ * 1 drill = 27/h, 4 drills = 21.85/h each (total 87.4/h -> 1,800 reserve depleted in ~20.6h).
  */
 export function getDrillHourlyRate(drillCount: number): number {
   const maxN = AUTOMATION_CONFIG.boulder.maxDrillsPerBoulder;
   const r1 = AUTOMATION_CONFIG.boulder.drillSingleRatePerHour;
-  const rMax = AUTOMATION_CONFIG.boulder.drillEightRatePerHour;
+  const rMax = AUTOMATION_CONFIG.boulder.drillMaxRatePerHour;
   const n = Math.max(1, Math.min(maxN, Math.floor(drillCount)));
+  if (maxN <= 1) return r1;
   return r1 - ((r1 - rMax) / (maxN - 1)) * (n - 1);
 }
 
@@ -1019,6 +1019,7 @@ export class AutomationSystem {
     const targetChest = chestByTile.get(qKey);
 
     const canAcceptAtDest = (itemId: string): boolean => {
+      if (!getItemDef(itemId)) return false;
       if (targetFurnace) {
         const ingotId = getSmeltedIngotId(itemId);
         if (!ingotId) return false;

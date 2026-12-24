@@ -98,7 +98,7 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
       title: '壁を掘って資源を集める',
       shortTask: `周囲の壁を5マス採掘する (${Math.min(5, hud.tilesMined)}/5)`,
       pcHint:
-        '1番の銅のツルハシを選び、近くの土壁を左クリック長押しで採掘しましょう。松明(3番)を右クリック/Eで置くと視界が広がります。',
+        '1番の銅のツルハシを選び、近くの土壁を左クリック長押しで採掘しましょう。松明(2番)を右クリック/Eで置くと視界が広がります。',
       touchHint:
         'ホットバー1番を選び、左スティックで壁に近づいて右の「採掘」ボタン長押し（または壁を直接長押し）で掘れます。',
       completed: minedDone,
@@ -107,12 +107,12 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
     {
       id: 'gather_ore',
       order: 2,
-      title: 'チェストや作業台を床に置く',
-      shortTask: '8番の木製チェストや9番の作業台・松明を床に設置する',
+      title: '松明や橋・設備を床に置く',
+      shortTask: '2番の松明・3番の木の橋・4番の土ブロック（またはCキーで製作した作業台・チェスト）を設置する',
       pcHint:
-        '8番の木製チェスト・9番の作業台・0番の精錬炉を選び、空いている床を右クリック（またはEキー）で設置できます。',
+        '2番の松明・3番の木の橋・4番の土ブロック（またはCキーで製作した作業台・チェスト）を選び、空いている床を右クリック（またはEキー）で設置できます。',
       touchHint:
-        '8番の木製チェストや9番の作業台を選び、サブボタン「設置」（または空いている床を直接タップ）で設置できます。',
+        '2番の松明や3番の木の橋・製作した作業台を選び、サブボタン「設置」（または空いている床を直接タップ）で設置できます。',
       completed: oreCollectedDone,
       progressText: oreCollectedDone ? '達成' : `設置 ${hud.blocksPlaced}/1`,
     },
@@ -150,9 +150,9 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
       title: '戦闘とスキル育成を試す',
       shortTask: '敵を2体倒すか、いずれかのスキルをLv.2にする',
       pcHint:
-        '2番の剣で攻撃し、Spaceキー長押し（盾装備時）で360°ガードできます。Kキーで12種のスキルとタレントを確認できます。',
+        '製作した武器（または1番のツルハシ）で攻撃し、Spaceキー長押し（盾装備時）で360°ガードできます。Kキーで12種のスキルとタレントを確認できます。',
       touchHint:
-        '2番の剣で攻撃し、「ガード」ボタンで防御できます。右上メニューの「K スキル」で成長状況を確認できます。',
+        '製作した武器（または1番のツルハシ）で攻撃し、「ガード」ボタンで防御できます。右上メニューの「K スキル」で成長状況を確認できます。',
       completed: skillDone,
       progressText: skillDone ? '達成' : `討伐 ${Math.min(2, hud.enemiesDefeated)}/2`,
       targetModal: 'skills',

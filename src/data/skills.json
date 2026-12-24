@@ -33,8 +33,8 @@
       "xpBase": 25,
       "xpPerLevel": 8,
       "talents": [
-        { "id": "mining_power", "name": "強打採掘", "description": "採掘ダメージ +4% / ランク", "maxRank": 5, "effectKey": "miningDamagePct", "valuePerRank": 0.04 },
-        { "id": "mining_extra_ore", "name": "鉱脈発見", "description": "追加鉱石ドロップ率 +3% / ランク", "maxRank": 5, "effectKey": "extraOreChance", "valuePerRank": 0.03 }
+        { "id": "mining_power", "name": "強打採掘", "description": "採掘ダメージ +2% / ランク", "maxRank": 10, "effectKey": "miningDamagePct", "valuePerRank": 0.02 },
+        { "id": "mining_extra_ore", "name": "鉱脈発見", "description": "追加鉱石ドロップ率 +1.5% / ランク", "maxRank": 10, "effectKey": "extraOreChance", "valuePerRank": 0.015 }
       ]
     },
     {
@@ -48,8 +48,8 @@
       "xpBase": 30,
       "xpPerLevel": 10,
       "talents": [
-        { "id": "running_speed", "name": "健脚", "description": "移動速度 +2% / ランク", "maxRank": 5, "effectKey": "moveSpeedPct", "valuePerRank": 0.02 },
-        { "id": "running_stride", "name": "省エネ歩行", "description": "満腹消費距離 +3タイル / ランク", "maxRank": 5, "effectKey": "hungerStrideBonus", "valuePerRank": 3 }
+        { "id": "running_speed", "name": "健脚", "description": "移動速度 +1% / ランク", "maxRank": 10, "effectKey": "moveSpeedPct", "valuePerRank": 0.01 },
+        { "id": "running_stride", "name": "省エネ歩行", "description": "満腹消費距離 +1.5タイル / ランク", "maxRank": 10, "effectKey": "hungerStrideBonus", "valuePerRank": 1.5 }
       ]
     },
     {
@@ -63,8 +63,8 @@
       "xpBase": 30,
       "xpPerLevel": 10,
       "talents": [
-        { "id": "melee_power", "name": "剛剣", "description": "近接ダメージ +4% / ランク", "maxRank": 5, "effectKey": "meleeDamagePct", "valuePerRank": 0.04 },
-        { "id": "melee_crit", "name": "急所突き", "description": "クリティカル率 +2% / ランク", "maxRank": 5, "effectKey": "critChance", "valuePerRank": 0.02 }
+        { "id": "melee_power", "name": "剛剣", "description": "近接ダメージ +2% / ランク", "maxRank": 10, "effectKey": "meleeDamagePct", "valuePerRank": 0.02 },
+        { "id": "melee_crit", "name": "急所突き", "description": "クリティカル率 +1% / ランク", "maxRank": 10, "effectKey": "critChance", "valuePerRank": 0.01 }
       ]
     },
     {
@@ -78,8 +78,8 @@
       "xpBase": 35,
       "xpPerLevel": 12,
       "talents": [
-        { "id": "vitality_hp", "name": "頑強な体躯", "description": "最大HP +10 / ランク", "maxRank": 5, "effectKey": "maxHpFlat", "valuePerRank": 10 },
-        { "id": "vitality_regen", "name": "自然治癒", "description": "HP自然回復 +0.4/秒 / ランク", "maxRank": 5, "effectKey": "hpRegenPerSec", "valuePerRank": 0.4 }
+        { "id": "vitality_hp", "name": "頑強な体躯", "description": "最大HP +5 / ランク", "maxRank": 10, "effectKey": "maxHpFlat", "valuePerRank": 5 },
+        { "id": "vitality_regen", "name": "自然治癒", "description": "HP自然回復 +0.2/秒 / ランク", "maxRank": 10, "effectKey": "hpRegenPerSec", "valuePerRank": 0.2 }
       ]
     },
     {
@@ -93,8 +93,8 @@
       "xpBase": 25,
       "xpPerLevel": 8,
       "talents": [
-        { "id": "crafting_armor", "name": "鍛造の心得", "description": "防御力 +3 / ランク", "maxRank": 5, "effectKey": "armorFlat", "valuePerRank": 3 },
-        { "id": "crafting_block", "name": "堅牢な盾", "description": "ガード軽減 +3% / ランク", "maxRank": 5, "effectKey": "blockBonusPct", "valuePerRank": 0.03 }
+        { "id": "crafting_armor", "name": "鍛造の心得", "description": "防御力 +1.5 / ランク", "maxRank": 10, "effectKey": "armorFlat", "valuePerRank": 1.5 },
+        { "id": "crafting_block", "name": "堅牢な盾", "description": "ガード軽減 +1.5% / ランク", "maxRank": 10, "effectKey": "blockBonusPct", "valuePerRank": 0.015 }
       ]
     },
     {
@@ -108,8 +108,8 @@
       "xpBase": 30,
       "xpPerLevel": 10,
       "talents": [
-        { "id": "ranged_power", "name": "精密射撃", "description": "遠距離ダメージ +4% / ランク", "maxRank": 5, "effectKey": "rangedDamagePct", "valuePerRank": 0.04 },
-        { "id": "ranged_crit", "name": "狙撃眼", "description": "クリティカル率 +2% / ランク", "maxRank": 5, "effectKey": "critChance", "valuePerRank": 0.02 }
+        { "id": "ranged_power", "name": "精密射撃", "description": "遠距離ダメージ +2% / ランク", "maxRank": 10, "effectKey": "rangedDamagePct", "valuePerRank": 0.02 },
+        { "id": "ranged_crit", "name": "狙撃眼", "description": "クリティカル率 +1% / ランク", "maxRank": 10, "effectKey": "critChance", "valuePerRank": 0.01 }
       ]
     },
     {
@@ -123,8 +123,8 @@
       "xpBase": 20,
       "xpPerLevel": 7,
       "talents": [
-        { "id": "farming_yield", "name": "豊作", "description": "追加収穫率 +5% / ランク", "maxRank": 5, "effectKey": "extraHarvestChance", "valuePerRank": 0.05 },
-        { "id": "farming_golden", "name": "黄金の芽", "description": "黄金作物率 +3% / ランク", "maxRank": 5, "effectKey": "rareHarvestChance", "valuePerRank": 0.03 }
+        { "id": "farming_yield", "name": "豊作", "description": "追加収穫率 +2.5% / ランク", "maxRank": 10, "effectKey": "extraHarvestChance", "valuePerRank": 0.025 },
+        { "id": "farming_golden", "name": "黄金の芽", "description": "黄金作物率 +1.5% / ランク", "maxRank": 10, "effectKey": "rareHarvestChance", "valuePerRank": 0.015 }
       ]
     },
     {
@@ -138,8 +138,8 @@
       "xpBase": 20,
       "xpPerLevel": 7,
       "talents": [
-        { "id": "fishing_rare", "name": "大物狙い", "description": "希少魚獲得率 +4% / ランク", "maxRank": 5, "effectKey": "rareFishChance", "valuePerRank": 0.04 },
-        { "id": "fishing_all_dmg", "name": "海の恵み", "description": "全攻撃力 +2% / ランク", "maxRank": 5, "effectKey": "allDamagePct", "valuePerRank": 0.02 }
+        { "id": "fishing_rare", "name": "大物狙い", "description": "希少魚獲得率 +2% / ランク", "maxRank": 10, "effectKey": "rareFishChance", "valuePerRank": 0.02 },
+        { "id": "fishing_all_dmg", "name": "海の恵み", "description": "全攻撃力 +1% / ランク", "maxRank": 10, "effectKey": "allDamagePct", "valuePerRank": 0.01 }
       ]
     },
     {
@@ -171,8 +171,8 @@
       "xpBase": 30,
       "xpPerLevel": 10,
       "talents": [
-        { "id": "magic_power", "name": "魔力増幅", "description": "魔法ダメージ +4% / ランク", "maxRank": 5, "effectKey": "magicDamagePct", "valuePerRank": 0.04 },
-        { "id": "magic_all", "name": "秘術共鳴", "description": "全ダメージ +2% / ランク", "maxRank": 5, "effectKey": "allDamagePct", "valuePerRank": 0.02 }
+        { "id": "magic_power", "name": "魔力増幅", "description": "魔法ダメージ +2% / ランク", "maxRank": 10, "effectKey": "magicDamagePct", "valuePerRank": 0.02 },
+        { "id": "magic_all", "name": "秘術共鳴", "description": "全ダメージ +1% / ランク", "maxRank": 10, "effectKey": "allDamagePct", "valuePerRank": 0.01 }
       ]
     },
     {
@@ -186,8 +186,8 @@
       "xpBase": 30,
       "xpPerLevel": 10,
       "talents": [
-        { "id": "summon_power", "name": "使役強化", "description": "召喚効果 +5% / ランク", "maxRank": 5, "effectKey": "summonBonusPct", "valuePerRank": 0.05 },
-        { "id": "summon_armor", "name": "霊体の護り", "description": "防御力 +3 / ランク", "maxRank": 5, "effectKey": "armorFlat", "valuePerRank": 3 }
+        { "id": "summon_power", "name": "使役強化", "description": "召喚効果 +2.5% / ランク", "maxRank": 10, "effectKey": "summonBonusPct", "valuePerRank": 0.025 },
+        { "id": "summon_armor", "name": "霊体の護り", "description": "防御力 +1.5 / ランク", "maxRank": 10, "effectKey": "armorFlat", "valuePerRank": 1.5 }
       ]
     },
     {
@@ -201,8 +201,8 @@
       "xpBase": 25,
       "xpPerLevel": 9,
       "talents": [
-        { "id": "explosives_power", "name": "火薬調合", "description": "爆発ダメージ +6% / ランク", "maxRank": 5, "effectKey": "explosiveDamagePct", "valuePerRank": 0.06 },
-        { "id": "explosives_mining", "name": "発破採掘", "description": "採掘ダメージ +3% / ランク", "maxRank": 5, "effectKey": "miningDamagePct", "valuePerRank": 0.03 }
+        { "id": "explosives_power", "name": "火薬調合", "description": "爆発ダメージ +3% / ランク", "maxRank": 10, "effectKey": "explosiveDamagePct", "valuePerRank": 0.03 },
+        { "id": "explosives_mining", "name": "発破採掘", "description": "採掘ダメージ +1.5% / ランク", "maxRank": 10, "effectKey": "miningDamagePct", "valuePerRank": 0.015 }
       ]
     }
   ]

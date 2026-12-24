@@ -451,8 +451,8 @@ test('[H-2] computePlayerStats handles broken weapon, magic vs ranged separation
   });
   assert.equal(dmgNoTalent, 30); // 20 + 0 + 10
 
-  // Allocate mining_power (effectKey: miningDamagePct, valuePerRank: 0.04) and equip mining_ring (+10 miningFlatBonus)
-  player.skills.mining.talents['mining_power'] = 2; // +8%
+  // Allocate mining_power (effectKey: miningDamagePct, valuePerRank: 0.02) and equip mining_ring (+10 miningFlatBonus)
+  player.skills.mining.talents['mining_power'] = 4; // +8%
   player.loadouts[0].ring2 = createInventorySlot('mining_ring', 1);
   const statsWithTalentAndRing = computePlayerStats(player);
   assert.ok(statsWithTalentAndRing.miningFlatBonus > 0, 'Equipment miningFlatBonus must be applied without double-counting level');

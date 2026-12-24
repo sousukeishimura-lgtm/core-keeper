@@ -148,7 +148,7 @@ export const AutomationModal: React.FC<AutomationModalProps> = ({
                 巨大鉱石塊 &amp; ドリル採掘状況 ({auto.boulders.length})
               </h3>
               <span className="text-[11px] text-[#9e9684]">
-                1台=27/h · 8台=各15/h (計120/h · 15時間で1,800枯渇)
+                1台=27/h · 最大4台=各21.85/h (計87.4/h · 約20.6時間で1,800枯渇)
               </span>
             </div>
             {auto.boulders.length === 0 ? (
