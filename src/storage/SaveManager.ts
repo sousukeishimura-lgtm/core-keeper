@@ -1,10 +1,23 @@
 import { SavedWorldMeta } from '../types/save';
+import { CHUNK_TILE_COUNT } from '../types/world';
 
 const DB_NAME = 'abyssal_core_db';
 const DB_VERSION = 1;
 const STORE_META = 'world_meta';
 const STORE_CHUNKS = 'chunk_fallback';
 const SETTINGS_KEY = 'abyssal_core_settings_v1';
+const EXPECTED_CHUNK_BYTE_LENGTH = CHUNK_TILE_COUNT * 4;
+
+function isReconnectableDbError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name =
+    err instanceof Error
+      ? err.name
+      : typeof (err as { name?: unknown }).name === 'string'
+        ? (err as { name: string }).name
+        : '';
+  return name === 'InvalidStateError' || name === 'VersionError' || name === 'AbortError';
+}
 
 export interface LocalSettings {
   muted: boolean;
@@ -36,12 +49,40 @@ function openDb(): Promise<IDBDatabase> {
 export class SaveManager {
   private dbPromise: Promise<IDBDatabase> | null = null;
 
+  private resetDbOnError(err: unknown): void {
+    if (isReconnectableDbError(err)) {
+      this.dbPromise = null;
+    }
+  }
+
   private getDb(): Promise<IDBDatabase> {
     if (!this.dbPromise) {
-      this.dbPromise = openDb().catch((err) => {
-        this.dbPromise = null;
-        throw err;
-      });
+      const pending = openDb()
+        .then((db) => {
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch {
+              // Ignore close error
+            }
+            if (this.dbPromise === pending) {
+              this.dbPromise = null;
+            }
+          };
+          db.onclose = () => {
+            if (this.dbPromise === pending) {
+              this.dbPromise = null;
+            }
+          };
+          return db;
+        })
+        .catch((err) => {
+          if (this.dbPromise === pending) {
+            this.dbPromise = null;
+          }
+          throw err;
+        });
+      this.dbPromise = pending;
     }
     return this.dbPromise;
   }
@@ -82,7 +123,12 @@ export class SaveManager {
         const parsed = JSON.parse(raw) as Partial<LocalSettings>;
         return {
           muted: Boolean(parsed.muted),
-          lastSeed: typeof parsed.lastSeed === 'number' ? parsed.lastSeed : 20260417,
+          lastSeed:
+            typeof parsed.lastSeed === 'number' &&
+            Number.isInteger(parsed.lastSeed) &&
+            parsed.lastSeed > 0
+              ? parsed.lastSeed
+              : 20260417,
         };
       }
     } catch {
@@ -111,6 +157,7 @@ export class SaveManager {
       });
       return true;
     } catch (err) {
+      this.resetDbOnError(err);
       console.warn('[SaveManager] saveWorldMeta failed:', err);
       return false;
     }
@@ -126,7 +173,8 @@ export class SaveManager {
         req.onerror = () => reject(req.error);
         tx.onabort = () => reject(tx.error ?? new Error('Load world metadata transaction aborted'));
       });
-    } catch {
+    } catch (err) {
+      this.resetDbOnError(err);
       return null;
     }
   }
@@ -145,6 +193,7 @@ export class SaveManager {
       });
       return true;
     } catch (err) {
+      this.resetDbOnError(err);
       console.warn('[SaveManager] saveChunkFallback failed:', err);
       return false;
     }
@@ -158,8 +207,8 @@ export class SaveManager {
         const tx = db.transaction(STORE_CHUNKS, 'readonly');
         const req = tx.objectStore(STORE_CHUNKS).get(key);
         req.onsuccess = () => {
-          const bytes = req.result as Uint8Array | undefined;
-          if (!bytes) {
+          const bytes = req.result as unknown;
+          if (!(bytes instanceof Uint8Array) || bytes.byteLength !== EXPECTED_CHUNK_BYTE_LENGTH) {
             resolve(null);
             return;
           }
@@ -168,7 +217,8 @@ export class SaveManager {
         req.onerror = () => reject(req.error);
         tx.onabort = () => reject(tx.error ?? new Error('Load chunk fallback transaction aborted'));
       });
-    } catch {
+    } catch (err) {
+      this.resetDbOnError(err);
       return null;
     }
   }
@@ -192,19 +242,29 @@ export class SaveManager {
           const k = String(cursor.key);
           if (k.startsWith(prefix)) {
             const coords = k.slice(prefix.length).split(',');
-            const bytes = cursor.value as Uint8Array;
-            out.push({
-              cx: Number(coords[0]),
-              cy: Number(coords[1]),
-              buffer: bytes.slice().buffer,
-            });
+            const cx = coords.length === 2 && coords[0].length > 0 ? Number(coords[0]) : Number.NaN;
+            const cy = coords.length === 2 && coords[1].length > 0 ? Number(coords[1]) : Number.NaN;
+            const bytes = cursor.value as unknown;
+            if (
+              Number.isInteger(cx) &&
+              Number.isInteger(cy) &&
+              bytes instanceof Uint8Array &&
+              bytes.byteLength === EXPECTED_CHUNK_BYTE_LENGTH
+            ) {
+              out.push({
+                cx,
+                cy,
+                buffer: bytes.slice().buffer,
+              });
+            }
           }
           cursor.continue();
         };
         req.onerror = () => reject(req.error);
         tx.onabort = () => reject(tx.error ?? new Error('List fallback chunks transaction aborted'));
       });
-    } catch {
+    } catch (err) {
+      this.resetDbOnError(err);
       return [];
     }
   }
@@ -229,7 +289,8 @@ export class SaveManager {
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('Clear world transaction aborted'));
       });
-    } catch {
+    } catch (err) {
+      this.resetDbOnError(err);
       // Ignore
     }
   }

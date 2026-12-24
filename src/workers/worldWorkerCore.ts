@@ -137,6 +137,13 @@ export class WorldWorkerRuntime {
             access.truncate(CHUNK_BYTE_LENGTH);
             access.write(new Uint8Array(buffer), { at: 0 });
             access.flush();
+          } catch (writeErr) {
+            try {
+              access.truncate(0);
+            } catch {
+              // Ignore cleanup truncate error
+            }
+            throw writeErr;
           } finally {
             access.close();
           }
@@ -157,6 +164,11 @@ export class WorldWorkerRuntime {
         }
       } catch {
         // Degrade to fallback in-memory cache when OPFS write fails
+      }
+      try {
+        await this.opfsDir.removeEntry(fileName);
+      } catch {
+        // Ignore stale/corrupted OPFS file removal failure
       }
     }
     this.memoryChunks.set(fileName, new Uint8Array(buffer.slice(0)));
@@ -274,7 +286,13 @@ export class WorldWorkerRuntime {
 
       if (msg.type === 'SAVE_CHUNK') {
         const persistedToOpfs = await this.writeChunk(msg.cx, msg.cy, msg.buffer);
-        this.deps.postResponse({ type: 'CHUNK_SAVED', cx: msg.cx, cy: msg.cy, persistedToOpfs });
+        this.deps.postResponse({
+          type: 'CHUNK_SAVED',
+          cx: msg.cx,
+          cy: msg.cy,
+          persistedToOpfs,
+          ...(msg.saveSeq !== undefined ? { saveSeq: msg.saveSeq } : {}),
+        });
         return;
       }
 

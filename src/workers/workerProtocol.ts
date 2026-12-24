@@ -17,6 +17,7 @@ export type WorkerRequest =
       cx: number;
       cy: number;
       buffer: ArrayBuffer;
+      saveSeq?: number;
     }
   | {
       type: 'EXPORT_ALL_CHUNKS';
@@ -51,6 +52,7 @@ export type WorkerResponse =
       cx: number;
       cy: number;
       persistedToOpfs: boolean;
+      saveSeq?: number;
     }
   | {
       type: 'ALL_CHUNKS_EXPORTED';

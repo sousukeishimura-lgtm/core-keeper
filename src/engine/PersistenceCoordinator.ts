@@ -51,6 +51,7 @@ interface InFlightOpfsSave {
   cells: Uint32Array;
   chunk?: ChunkData;
   timer: ReturnType<typeof setTimeout>;
+  saveSeq: number;
 }
 
 const OPFS_SAVE_TIMEOUT_MS = 15_000;
@@ -60,6 +61,7 @@ export class PersistenceCoordinator {
   private readonly inFlightChunkFallbacks = new Map<string, Promise<Uint32Array | null>>();
   private readonly inFlightPersistedLoads = new Map<string, Promise<Uint32Array | null>>();
   private readonly inFlightOpfsSaves = new Map<string, InFlightOpfsSave>();
+  private opfsSaveSeq = 0;
 
   constructor(saveManager: SaveManagerLike = new SaveManager()) {
     this.saveManager = saveManager;
@@ -179,6 +181,13 @@ export class PersistenceCoordinator {
     return this.inFlightOpfsSaves.size;
   }
 
+  public dispose(): void {
+    for (const entry of this.inFlightOpfsSaves.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.inFlightOpfsSaves.clear();
+  }
+
   /**
    * Rescues all pending in-flight OPFS saves (e.g., when the Web Worker crashes or terminates)
    * into IndexedDB fallback storage, restoring `dirtySave = true` if fallback also fails.
@@ -224,9 +233,13 @@ export class PersistenceCoordinator {
     cy: number,
     persistedToOpfs: boolean,
     activeChunk?: ChunkData,
+    saveSeq?: number,
   ): Promise<boolean> {
     const key = `${worldId}:${chunkKey(cx, cy)}`;
     const entry = this.inFlightOpfsSaves.get(key);
+    if (saveSeq !== undefined && entry && entry.saveSeq !== saveSeq) {
+      return true;
+    }
     if (entry) {
       clearTimeout(entry.timer);
       this.inFlightOpfsSaves.delete(key);
@@ -311,6 +324,7 @@ export class PersistenceCoordinator {
       if (existing) {
         clearTimeout(existing.timer);
       }
+      const saveSeq = ++this.opfsSaveSeq;
       const rescueCopy = chunk.cells.slice();
       const workerCopy = chunk.cells.slice();
       const timer = setTimeout(() => {
@@ -339,6 +353,7 @@ export class PersistenceCoordinator {
         cells: rescueCopy,
         chunk,
         timer,
+        saveSeq,
       });
       bridge.postWorker(
         {
@@ -346,6 +361,7 @@ export class PersistenceCoordinator {
           cx: chunk.cx,
           cy: chunk.cy,
           buffer: workerCopy.buffer as ArrayBuffer,
+          saveSeq,
         },
         [workerCopy.buffer as ArrayBuffer],
       );

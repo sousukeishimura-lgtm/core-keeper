@@ -678,6 +678,7 @@ export class GameEngine {
             msg.cy,
             msg.persistedToOpfs,
             activeChunk,
+            msg.saveSeq,
           );
           if (!msg.persistedToOpfs) {
             const nowMs = performance.now();
@@ -6948,6 +6949,7 @@ export class GameEngine {
       }
       this.pendingGlSync = null;
     }
+    this.persistence.dispose();
     this.input.dispose();
     this.audio.dispose();
     this.renderer.dispose();
