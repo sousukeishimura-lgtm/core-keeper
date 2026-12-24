@@ -391,10 +391,24 @@ export interface PlacementResult {
 }
 
 /**
+ * Returns true if standing on `cell` inflicts lava hazard damage (lava ground without a bridge overlay).
+ */
+export function isLavaHazardCell(cell: number): boolean {
+  if (cell === 0) return false;
+  const groundDef = getGroundDef(getGroundId(cell));
+  if (!groundDef.isLava) return false;
+  const ovId = getOverlayId(cell);
+  if (ovId !== OverlayId.None && getOverlayDef(ovId)?.isBridge) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Exact dual placement rules from Section 5.1 + Phase 2 stations & chests:
  * 1. Block item on Void/Chasm (or water fill) -> forms Ground
- * 2. Block item on existing Ground (no wall, player not overlapping) -> builds Wall
- * 3. Bridge item on Chasm or Water -> places Bridge overlay without erasing water
+ * 2. Block item on existing Ground (no wall, player not overlapping, not Lava) -> builds Wall
+ * 3. Bridge item on Chasm, Water, or Lava -> places Bridge overlay without erasing underlying ground
  * 4. Light/Prop/Station/Chest item on walkable Ground -> places Overlay
  */
 export function tryPlaceItemAt(
@@ -414,12 +428,12 @@ export function tryPlaceItemAt(
   const placedFlags = flags | CELL_FLAG_PLAYER_PLACED;
   const groundFlags = flags & ~CELL_FLAG_PLAYER_PLACED;
 
-  // Bridge placement: allowed on Void/Chasm or Water, preserves underlying groundId
+  // Bridge placement: allowed on Void/Chasm, Water, or Lava; preserves underlying groundId
   if (item.category === 'bridge' && item.placeOverlayId) {
     if (
       wallId === WallId.None &&
       overlayId === OverlayId.None &&
-      (groundDef.isChasm || groundDef.isWater)
+      (groundDef.isChasm || groundDef.isWater || groundDef.isLava)
     ) {
       return {
         placed: true,
@@ -427,7 +441,7 @@ export function tryPlaceItemAt(
         kind: 'bridge',
       };
     }
-    return { placed: false, newCell: cell, kind: 'none', reason: '渓谷または水上に設置できます' };
+    return { placed: false, newCell: cell, kind: 'none', reason: '渓谷・水上・溶岩上に設置できます' };
   }
 
   // Station or Chest placement
@@ -499,6 +513,14 @@ export function tryPlaceItemAt(
         placed: true,
         newCell: packCell(item.placeGroundId, WallId.None, OverlayId.None, 0, groundFlags),
         kind: 'ground',
+      };
+    }
+    if (groundDef.isLava) {
+      return {
+        placed: false,
+        newCell: cell,
+        kind: 'none',
+        reason: '溶岩の上には壁を置けません（橋を使用してください）',
       };
     }
     if (groundDef.walkable) {

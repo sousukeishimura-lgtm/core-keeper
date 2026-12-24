@@ -240,3 +240,22 @@ export function rescaleEnemyForHardMode(
   enemy.damage = scaled.damage;
 }
 
+export const DEFAULT_RANGED_PROJECTILE_SPEED = 13.5;
+
+export function getWeaponProjectileSpeed(item?: { projectileSpeed?: number } | null): number {
+  if (
+    item &&
+    typeof item.projectileSpeed === 'number' &&
+    Number.isFinite(item.projectileSpeed) &&
+    item.projectileSpeed > 0
+  ) {
+    return item.projectileSpeed;
+  }
+  return DEFAULT_RANGED_PROJECTILE_SPEED;
+}
+
+export function computeEnemyContactDamage(enemyDamage: number, contactDmgMult = 0.75): number {
+  return Math.max(1, Math.round(enemyDamage * contactDmgMult));
+}
+
+

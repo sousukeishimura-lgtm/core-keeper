@@ -8,9 +8,12 @@ import {
   getWallDef,
 } from '../data/registry';
 import {
+  computeEnemyContactDamage,
   computeIncomingDamage,
   computeOutgoingDamage,
+  computeStagedEnemyMultipliers,
   getScaledEnemyStats,
+  getWeaponProjectileSpeed,
   rescaleEnemyForHardMode,
   rollEnemyDrops,
   shouldBossLeash,
@@ -175,13 +178,28 @@ export class CombatController {
     this.enemies = this.enemies.filter((e) => e.isBoss || Math.hypot(e.x, e.y) > 14);
   }
 
+  private getStageMultipliers(
+    x: number,
+    y: number,
+    hardMode = Boolean(this.host.getWorldConfig().hardMode),
+  ) {
+    return computeStagedEnemyMultipliers({
+      distFromCore: Math.hypot(x, y),
+      defeatedBossCount: this.host.getDefeatedBossIds().size,
+      hardMode,
+      onlinePlayerCount: 1,
+    });
+  }
+
   public rescaleForHardMode(isHard: boolean): void {
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (e.state === 'dying') continue;
       const def = getEnemyDef(e.defId);
       if (def) {
-        rescaleEnemyForHardMode(e, def, isHard);
+        const stageMult = this.getStageMultipliers(e.x, e.y, isHard);
+        rescaleEnemyForHardMode(e, def, isHard, stageMult);
+        e.speed = def.speed * stageMult.speedMult;
       }
     }
   }
@@ -241,7 +259,8 @@ export class CombatController {
   }
 
   public spawnEnemy(def: EnemyDef, x: number, y: number): EnemyInstance {
-    const scaled = getScaledEnemyStats(def, Boolean(this.host.getWorldConfig().hardMode));
+    const stageMult = this.getStageMultipliers(x, y);
+    const scaled = getScaledEnemyStats(def, Boolean(this.host.getWorldConfig().hardMode), stageMult);
     const inst: EnemyInstance = {
       uid: this.nextEnemyUid++,
       defId: def.id,
@@ -258,7 +277,7 @@ export class CombatController {
       maxHp: scaled.maxHp,
       damage: scaled.damage,
       armor: def.armor,
-      speed: def.speed,
+      speed: def.speed * stageMult.speedMult,
       radius: def.radius,
       state: 'idle',
       stateTimer: 0,
@@ -408,7 +427,8 @@ export class CombatController {
         if (e.stateTimer <= 0) {
           e.state = 'recover';
           e.stateTimer = 0.35;
-          e.cooldownTimer = def.attackCooldownSec;
+          const stageMult = this.getStageMultipliers(e.x, e.y);
+          e.cooldownTimer = def.attackCooldownSec * stageMult.cooldownMult;
         }
         continue;
       }
@@ -511,7 +531,12 @@ export class CombatController {
 
         // Contact damage if colliding closely
         if (dist <= e.radius + PLAYER_RADIUS + 0.12 && player.invulnTimer <= 0) {
-          this.applyDamageToPlayer(Math.round(e.damage * 0.75), false, e.isBoss);
+          const stageMult = this.getStageMultipliers(e.x, e.y);
+          this.applyDamageToPlayer(
+            computeEnemyContactDamage(e.damage, stageMult.contactDmgMult),
+            false,
+            e.isBoss,
+          );
         }
       } else {
         e.state = 'idle';
@@ -707,7 +732,7 @@ export class CombatController {
         let hit = false;
         for (let j = 0; j < this.enemies.length; j++) {
           const e = this.enemies[j];
-          if (e.state === 'dying') continue;
+          if (e.hp <= 0 || e.state === 'dying') continue;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
             this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy);
             this.host.grantSkillXp(p.skillId ?? 'ranged', 2);
@@ -717,7 +742,7 @@ export class CombatController {
         }
         if (hit) this.projectiles.splice(i, 1);
       } else {
-        if (Math.hypot(player.x - p.x, player.y - p.y) <= PLAYER_RADIUS + p.radius) {
+        if (player.hp > 0 && Math.hypot(player.x - p.x, player.y - p.y) <= PLAYER_RADIUS + p.radius) {
           this.applyDamageToPlayer(p.damage, Boolean(p.armorIgnoring), true);
           this.projectiles.splice(i, 1);
         }
@@ -856,13 +881,15 @@ export class CombatController {
     _isBossSource: boolean,
   ): void {
     const player = this.host.getPlayer();
+    if (player.hp <= 0) return;
     if (player.invulnTimer > 0 && !armorIgnoring) return;
     const stats = this.host.getPlayerStats();
+    const canBlock = player.blocking && stats.hasShield;
     const res = computeIncomingDamage({
       rawDamage,
       armor: stats.armor,
-      isBlocking: player.blocking,
-      shieldBlockReduction: stats.blockReduction,
+      isBlocking: canBlock,
+      shieldBlockReduction: canBlock ? stats.blockReduction : 0,
       bossDamageReduction: 0,
       armorIgnoring,
     });
@@ -924,6 +951,7 @@ export class CombatController {
     dirX: number,
     dirY: number,
   ): void {
+    if (e.hp <= 0 || e.state === 'dying') return;
     const player = this.host.getPlayer();
     const mitigation = computeIncomingDamage({ rawDamage: rawDmg, armor: e.armor });
     e.hp = Math.max(0, e.hp - mitigation.finalDamage);
@@ -951,7 +979,7 @@ export class CombatController {
     );
     this.host.renderer.addCameraTrauma(isCrit ? 0.25 : 0.12);
 
-    if (e.hp <= 0 && e.state !== 'dying') {
+    if (e.hp <= 0) {
       e.state = 'dying';
       e.dyingTimer = 0.35;
       player.enemiesDefeated += 1;
@@ -1077,15 +1105,16 @@ export class CombatController {
         item.damageType === 'magic' ||
         (!item.damageType &&
           (item.id.includes('staff') || item.id.includes('wand') || item.id.includes('arcane')));
+      const projSpeed = getWeaponProjectileSpeed(item);
       this.spawnProjectile(
         true,
         player.x + nx * 0.5,
         player.y + ny * 0.5,
-        nx * 13.5,
-        ny * 13.5,
+        nx * projSpeed,
+        ny * projSpeed,
         roll.damage,
         0.26,
-        item.accentHex,
+        item.projectileColor ?? item.accentHex,
         roll.isCrit,
         isMagicWeapon ? 'magic' : 'ranged',
       );

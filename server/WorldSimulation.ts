@@ -19,6 +19,7 @@ import {
   ONLINE_CHAT_MAX_LENGTH,
   ONLINE_DASH_COOLDOWN_SEC,
   ONLINE_DASH_DURATION_SEC,
+  ONLINE_DASH_INVULN_SEC,
   ONLINE_DASH_SPEED_MULTIPLIER,
   ONLINE_DEFAULT_MINE_COOLDOWN_MS,
   ONLINE_LAVA_DAMAGE,
@@ -88,6 +89,7 @@ import {
   applyMiningHit,
   computeMiningDamage,
   isBridgeBlockedByPlayers,
+  isLavaHazardCell,
   tickWallRegeneration,
   tryPlaceItemAt,
 } from '../src/simulation/MiningSystem';
@@ -387,7 +389,9 @@ export interface OnlinePlayerRuntime {
   dashDirY: number;
   swingUntilMs: number;
   mineCooldownUntilMs: number;
+  mineCooldownDurationMs: number;
   placeCooldownUntilMs: number;
+  placeCooldownDurationMs: number;
   lavaDamageCooldownSec: number;
   needsAlliesSync: boolean;
   vx: number;
@@ -395,6 +399,7 @@ export interface OnlinePlayerRuntime {
   invulnSec: number;
   blocking: boolean;
   attackCooldownUntilMs: number;
+  attackCooldownDurationMs: number;
   lastChatAtMs: number;
   lastWarpAtMs: number;
   lastRenameAtMs: number;
@@ -441,6 +446,16 @@ function parseDirContainerCoords(id: string): { tx: number; ty: number } | null 
   return { tx, ty };
 }
 
+function isElapsedCooldownActive(nowMs: number, lastAtMs: number, cooldownMs: number): boolean {
+  return lastAtMs > 0 && nowMs >= lastAtMs && nowMs - lastAtMs < cooldownMs;
+}
+
+function isUntilCooldownActive(nowMs: number, untilMs: number, durationMs: number): boolean {
+  if (untilMs <= 0) return false;
+  const remaining = untilMs - nowMs;
+  return remaining > 0 && remaining <= Math.max(durationMs, 1);
+}
+
 /**
  * Authoritative 20Hz world simulation managing chunk streaming, collision-verified
  * player movement, mining/placement mutations, wall regeneration, dirty-set autosave,
@@ -467,14 +482,31 @@ export class WorldSimulation {
   private readonly socketedCoreIds = new Set<string>();
   private readonly combatViewsBuf: OnlineCombatPlayerView[] = [];
 
+  private readonly clockOriginWallMs = Date.now();
+  private readonly clockOriginPerfMs = performance.now();
+  private lastMonotonicNowMs = this.clockOriginWallMs;
+
   private worldTick: number;
   private greatBarrierUnlocked: boolean;
   private simTimeSec = 0;
   private dirtyMeta = false;
   private lastAlliesOnlineCount = -1;
-  private lastAutoSaveMs = Date.now();
+  private lastAutoSaveMs = this.clockOriginWallMs;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private consecutiveTickErrors = 0;
+
+  /**
+   * Returns a per-instance monotonic epoch-like timestamp in milliseconds.
+   * Immune to OS wall-clock rollbacks and isolated per WorldSimulation instance.
+   */
+  public getMonotonicNowMs(): number {
+    const elapsed = Math.max(0, performance.now() - this.clockOriginPerfMs);
+    const candidate = Math.round(this.clockOriginWallMs + elapsed);
+    if (candidate > this.lastMonotonicNowMs) {
+      this.lastMonotonicNowMs = candidate;
+    }
+    return this.lastMonotonicNowMs;
+  }
 
   constructor(repo: WorldRepository, defaultSeed = DEFAULT_ONLINE_SEED) {
     this.repo = repo;
@@ -757,6 +789,7 @@ export class WorldSimulation {
       hasShield: false,
       blockReduction: 0,
       attackCooldownUntilMs: rt.attackCooldownUntilMs,
+      attackCooldownDurationMs: rt.attackCooldownDurationMs,
       swingUntilMs: rt.swingUntilMs,
     };
   }
@@ -776,6 +809,7 @@ export class WorldSimulation {
     v.hasShield = stats.hasShield;
     v.blockReduction = stats.blockReduction;
     v.attackCooldownUntilMs = rt.attackCooldownUntilMs;
+    v.attackCooldownDurationMs = rt.attackCooldownDurationMs;
     v.swingUntilMs = rt.swingUntilMs;
     v.foodDamagePct = Math.max(0, Math.min(2.0, rt.activeFoodBuff?.buffs.damagePct ?? 0));
     v.foodCritPct = Math.max(0, Math.min(0.85, rt.activeFoodBuff?.buffs.critPct ?? 0));
@@ -804,13 +838,13 @@ export class WorldSimulation {
 
   public start(): void {
     if (this.tickTimer) return;
-    this.lastAutoSaveMs = Date.now();
+    this.lastAutoSaveMs = this.getMonotonicNowMs();
     this.tickTimer = setInterval(() => {
-      this.stepTickSafe(Date.now());
+      this.stepTickSafe(this.getMonotonicNowMs());
     }, SERVER_TICK_MS);
   }
 
-  public stepTickSafe(nowMs = Date.now()): boolean {
+  public stepTickSafe(nowMs = this.getMonotonicNowMs()): boolean {
     try {
       this.stepTick(nowMs);
       this.consecutiveTickErrors = 0;
@@ -944,7 +978,8 @@ export class WorldSimulation {
       runtime.record.nickname = nickname;
       this.dirtyPlayers.add(playerId);
     }
-    runtime.record.lastSeenAt = Date.now();
+    const nowMs = this.getMonotonicNowMs();
+    runtime.record.lastSeenAt = nowMs;
     // Reset seq tracking because the reconnecting client resets PredictionBuffer to seq=1
     runtime.lastProcessedSeq = 0;
     runtime.teleportEpoch += 1;
@@ -977,7 +1012,7 @@ export class WorldSimulation {
     });
 
     // Force resend all 5x5 AOI chunks so reconnecting client starts with exact server terrain
-    this.syncPlayerAoi(runtime, Date.now(), true);
+    this.syncPlayerAoi(runtime, nowMs, true);
     return runtime;
   }
 
@@ -985,7 +1020,7 @@ export class WorldSimulation {
     playerId: string,
     nickname: string,
     rawToken: string,
-    nowMs = Date.now(),
+    nowMs = this.getMonotonicNowMs(),
   ): { ok: boolean; remainSec?: number } {
     const runtime = this.players.get(playerId);
     if (!runtime) return { ok: false };
@@ -993,8 +1028,7 @@ export class WorldSimulation {
       return { ok: false };
     }
     if (
-      runtime.lastRenameAtMs > 0 &&
-      nowMs - runtime.lastRenameAtMs < ONLINE_NICKNAME_CHANGE_COOLDOWN_MS
+      isElapsedCooldownActive(nowMs, runtime.lastRenameAtMs, ONLINE_NICKNAME_CHANGE_COOLDOWN_MS)
     ) {
       const remainSec = Math.ceil(
         (ONLINE_NICKNAME_CHANGE_COOLDOWN_MS - (nowMs - runtime.lastRenameAtMs)) / 1000,
@@ -1066,7 +1100,7 @@ export class WorldSimulation {
         y: safeY,
         hp: clampedHp,
         inventoryJson: JSON.stringify(inventoryState),
-        lastSeenAt: Date.now(),
+        lastSeenAt: this.getMonotonicNowMs(),
       },
       inventoryState,
       cachedCombatStats: stats,
@@ -1084,7 +1118,9 @@ export class WorldSimulation {
       dashDirY: 1,
       swingUntilMs: 0,
       mineCooldownUntilMs: 0,
+      mineCooldownDurationMs: 0,
       placeCooldownUntilMs: 0,
+      placeCooldownDurationMs: 0,
       lavaDamageCooldownSec: 0,
       needsAlliesSync: true,
       vx: 0,
@@ -1092,6 +1128,7 @@ export class WorldSimulation {
       invulnSec: 0,
       blocking: false,
       attackCooldownUntilMs: 0,
+      attackCooldownDurationMs: 0,
       lastChatAtMs: 0,
       lastWarpAtMs: 0,
       lastRenameAtMs: 0,
@@ -1127,12 +1164,12 @@ export class WorldSimulation {
     });
 
     // Stream initial 5x5 AOI chunks around player
-    this.syncPlayerAoi(runtime, Date.now(), false);
+    this.syncPlayerAoi(runtime, this.getMonotonicNowMs(), false);
     this.combat.ensureInitialCavernSlimes();
     return runtime;
   }
 
-  public detachPlayer(playerId: string, nowMs = Date.now()): void {
+  public detachPlayer(playerId: string, nowMs = this.getMonotonicNowMs()): void {
     const runtime = this.players.get(playerId);
     if (!runtime) return;
 
@@ -1623,7 +1660,7 @@ export class WorldSimulation {
     return true;
   }
 
-  public handleSocketCore(playerId: string, coreItemId: string, nowMs = Date.now()): boolean {
+  public handleSocketCore(playerId: string, coreItemId: string, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
     if (!isValidArc1BossCoreId(coreItemId)) {
@@ -1719,14 +1756,22 @@ export class WorldSimulation {
     ty: number,
     requestedPower = 42,
     bareHand = false,
-    nowMs = Date.now(),
+    nowMs = this.getMonotonicNowMs(),
   ): boolean {
     const runtime = this.players.get(playerId);
     if (!runtime || runtime.record.hp <= 0) return false;
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
 
-    // C-3: Server-authoritative mining cooldown enforcement
-    if (nowMs < runtime.mineCooldownUntilMs) return false;
+    // C-3: Server-authoritative mining cooldown enforcement (rollback-safe)
+    if (
+      isUntilCooldownActive(
+        nowMs,
+        runtime.mineCooldownUntilMs,
+        runtime.mineCooldownDurationMs || ONLINE_DEFAULT_MINE_COOLDOWN_MS,
+      )
+    ) {
+      return false;
+    }
 
     const dist = Math.hypot(tx + 0.5 - runtime.record.x, ty + 0.5 - runtime.record.y);
     if (dist > ONLINE_MAX_INTERACT_REACH) return false;
@@ -1803,6 +1848,7 @@ export class WorldSimulation {
         ? Math.max(ONLINE_MIN_MINE_COOLDOWN_MS, selDef.attackCooldownMs)
         : ONLINE_DEFAULT_MINE_COOLDOWN_MS;
     runtime.mineCooldownUntilMs = nowMs + mineCooldownMs;
+    runtime.mineCooldownDurationMs = mineCooldownMs;
 
     if (result.newCell !== cell) {
       this.setTile(tx, ty, result.newCell);
@@ -1904,15 +1950,23 @@ export class WorldSimulation {
     ty: number,
     itemId: string,
     dir: Direction = 1,
-    nowMs = Date.now(),
+    nowMs = this.getMonotonicNowMs(),
   ): boolean {
     const runtime = this.players.get(playerId);
     if (!runtime || runtime.record.hp <= 0) return false;
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
     if (typeof itemId !== 'string' || itemId.length === 0 || itemId.length > 64) return false;
 
-    // C-3: Server-authoritative placement cooldown enforcement
-    if (nowMs < runtime.placeCooldownUntilMs) return false;
+    // C-3: Server-authoritative placement cooldown enforcement (rollback-safe)
+    if (
+      isUntilCooldownActive(
+        nowMs,
+        runtime.placeCooldownUntilMs,
+        runtime.placeCooldownDurationMs || ONLINE_PLACE_COOLDOWN_MS,
+      )
+    ) {
+      return false;
+    }
 
     const dist = Math.hypot(tx + 0.5 - runtime.record.x, ty + 0.5 - runtime.record.y);
     if (dist > ONLINE_MAX_INTERACT_REACH) return false;
@@ -1966,6 +2020,7 @@ export class WorldSimulation {
     }
 
     runtime.placeCooldownUntilMs = nowMs + ONLINE_PLACE_COOLDOWN_MS;
+    runtime.placeCooldownDurationMs = ONLINE_PLACE_COOLDOWN_MS;
     runtime.inventoryState.blocksPlaced += 1;
     this.commitPlayerInventory(runtime, false);
     runtime.swingUntilMs = nowMs + 160;
@@ -2262,7 +2317,7 @@ export class WorldSimulation {
     aimX: number,
     aimY: number,
     requestedItemId: string | undefined,
-    nowMs = Date.now(),
+    nowMs = this.getMonotonicNowMs(),
   ): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
@@ -2280,6 +2335,7 @@ export class WorldSimulation {
       rt.facingX = view.facingX;
       rt.facingY = view.facingY;
       rt.attackCooldownUntilMs = view.attackCooldownUntilMs;
+      rt.attackCooldownDurationMs = view.attackCooldownDurationMs ?? rt.attackCooldownDurationMs;
       rt.swingUntilMs = view.swingUntilMs;
     }
     return attacked;
@@ -2302,7 +2358,7 @@ export class WorldSimulation {
     rt.blocking = hasLiveShield;
   }
 
-  public handleRespawn(playerId: string, nowMs = Date.now()): boolean {
+  public handleRespawn(playerId: string, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp > 0) return false;
     const stats = rt.cachedCombatStats;
@@ -2326,10 +2382,10 @@ export class WorldSimulation {
     return true;
   }
 
-  public handleChat(playerId: string, rawText: unknown, nowMs = Date.now()): boolean {
+  public handleChat(playerId: string, rawText: unknown, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt) return false;
-    if (nowMs - rt.lastChatAtMs < ONLINE_CHAT_COOLDOWN_MS) return false;
+    if (isElapsedCooldownActive(nowMs, rt.lastChatAtMs, ONLINE_CHAT_COOLDOWN_MS)) return false;
 
     const text = sanitizeChatText(rawText, ONLINE_CHAT_MAX_LENGTH);
     if (!text) return false;
@@ -2382,7 +2438,7 @@ export class WorldSimulation {
     systemMessage: string,
     invulnSec = 1.0,
   ): boolean {
-    if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
+    if (isElapsedCooldownActive(nowMs, rt.lastWarpAtMs, ONLINE_WARP_HOME_COOLDOWN_MS)) {
       const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
       rt.send({
         type: 'error',
@@ -2421,7 +2477,7 @@ export class WorldSimulation {
     return true;
   }
 
-  public handleWarpHome(playerId: string, nowMs = Date.now()): boolean {
+  public handleWarpHome(playerId: string, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
     return this.performPlayerWarp(
@@ -2440,7 +2496,7 @@ export class WorldSimulation {
     return !INNER_BARRIER_BIOMES.has(biomeId);
   }
 
-  public handleWarpArena(playerId: string, bossId: string, nowMs = Date.now()): boolean {
+  public handleWarpArena(playerId: string, bossId: string, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
     if (typeof bossId !== 'string' || bossId.length === 0) return false;
@@ -2470,7 +2526,7 @@ export class WorldSimulation {
       });
       return false;
     }
-    if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
+    if (isElapsedCooldownActive(nowMs, rt.lastWarpAtMs, ONLINE_WARP_HOME_COOLDOWN_MS)) {
       const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
       rt.send({
         type: 'error',
@@ -2491,7 +2547,7 @@ export class WorldSimulation {
     );
   }
 
-  public handleWarpAlly(playerId: string, targetPlayerId: string, nowMs = Date.now()): boolean {
+  public handleWarpAlly(playerId: string, targetPlayerId: string, nowMs = this.getMonotonicNowMs()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
     if (typeof targetPlayerId !== 'string' || targetPlayerId.length === 0 || targetPlayerId === playerId) {
@@ -2514,7 +2570,7 @@ export class WorldSimulation {
       });
       return false;
     }
-    if (nowMs - rt.lastWarpAtMs < ONLINE_WARP_HOME_COOLDOWN_MS) {
+    if (isElapsedCooldownActive(nowMs, rt.lastWarpAtMs, ONLINE_WARP_HOME_COOLDOWN_MS)) {
       const remainSec = Math.ceil((ONLINE_WARP_HOME_COOLDOWN_MS - (nowMs - rt.lastWarpAtMs)) / 1000);
       rt.send({
         type: 'error',
@@ -2549,7 +2605,7 @@ export class WorldSimulation {
     }
   }
 
-  public stepTick(nowMs = Date.now()): void {
+  public stepTick(nowMs = this.getMonotonicNowMs()): void {
     const hasActiveWorld = this.players.size > 0 || this.wallDamage.size > 0;
     if (hasActiveWorld) {
       this.worldTick++;
@@ -2634,6 +2690,7 @@ export class WorldSimulation {
             runtime.dashDirY = dy / mag;
             runtime.dashActiveSec = ONLINE_DASH_DURATION_SEC;
             runtime.dashCooldownSec = ONLINE_DASH_COOLDOWN_SEC;
+            runtime.invulnSec = Math.max(runtime.invulnSec, ONLINE_DASH_INVULN_SEC);
           }
 
           if (Math.hypot(inp.facingX, inp.facingY) > 0.05) {
@@ -2718,17 +2775,13 @@ export class WorldSimulation {
       }
       if (!this.players.has(runtime.record.playerId)) continue;
 
-      // H-1: Online environmental lava hazard damage (mitigated by armor; bridged lava is safe)
+      // H-1: Online environmental lava hazard damage (armor-ignoring; bridged lava is safe)
       if (runtime.record.hp > 0 && runtime.lavaDamageCooldownSec <= 0 && runtime.invulnSec <= 0) {
         const footCell = this.getLoadedTileFast(
           Math.floor(runtime.record.x),
           Math.floor(runtime.record.y),
         );
-        if (
-          footCell !== 0 &&
-          getGroundId(footCell) === GroundId.Lava &&
-          getOverlayId(footCell) !== OverlayId.WoodBridge
-        ) {
+        if (isLavaHazardCell(footCell)) {
           const dmgRes = computeIncomingDamage({
             rawDamage: ONLINE_LAVA_DAMAGE,
             armor: runtime.cachedCombatStats.armor,
@@ -2898,6 +2951,9 @@ export class WorldSimulation {
     }
 
     // 4. Periodic 30-second dirty batch autosave (sliced chunks to avoid tick spikes) + idle chunk unload
+    if (nowMs < this.lastAutoSaveMs) {
+      this.lastAutoSaveMs = nowMs;
+    }
     if (nowMs - this.lastAutoSaveMs >= AUTOSAVE_INTERVAL_MS) {
       this.flushDirty(nowMs, ONLINE_AUTOSAVE_CHUNK_SLICE);
       this.unloadIdleChunks(nowMs, false);
@@ -3024,7 +3080,7 @@ export class WorldSimulation {
    * Flushes dirty chunks (optionally bounded by maxChunks slice), players, containers,
    * and world_meta in a single SQLite transaction.
    */
-  public flushDirty(nowMs = Date.now(), maxChunks?: number): number {
+  public flushDirty(nowMs = this.getMonotonicNowMs(), maxChunks?: number): number {
     if (
       this.dirtyChunks.size === 0 &&
       this.dirtyPlayers.size === 0 &&
@@ -3138,7 +3194,7 @@ export class WorldSimulation {
   /**
    * Flushes any dirty idle chunks and frees memory for chunks unreferenced beyond the grace period.
    */
-  public unloadIdleChunks(nowMs = Date.now(), forceAll = false): number {
+  public unloadIdleChunks(nowMs = this.getMonotonicNowMs(), forceAll = false): number {
     // M-2: Release transient enemies, projectiles & drops when the empty world unloads
     if (forceAll && this.players.size === 0) {
       this.combat.clearTransientEntities();
@@ -3147,6 +3203,9 @@ export class WorldSimulation {
     const candidates: LoadedChunkEntry[] = [];
     for (const chunk of this.chunks.values()) {
       if (this.projector.hasSubscribers(chunk.key)) continue;
+      if (chunk.lastUnreferencedAt !== null && nowMs < chunk.lastUnreferencedAt) {
+        chunk.lastUnreferencedAt = nowMs;
+      }
       if (
         forceAll ||
         (chunk.lastUnreferencedAt !== null &&
@@ -3252,7 +3311,7 @@ export class WorldSimulation {
    * Forces a complete synchronous flush of all connected players, dirty chunks,
    * and metadata — invoked on SIGINT/SIGTERM graceful shutdown.
    */
-  public flushAllSync(nowMs = Date.now()): number {
+  public flushAllSync(nowMs = this.getMonotonicNowMs()): number {
     // M-1: Clear any in-progress wall damage stages before shutdown flush so cracks never persist
     for (const [dmgKey, dmg] of this.wallDamage.entries()) {
       const cKey = serverChunkKey(serverChunkCoord(dmg.tx), serverChunkCoord(dmg.ty));

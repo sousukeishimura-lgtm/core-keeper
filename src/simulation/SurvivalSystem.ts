@@ -122,7 +122,7 @@ export function addSkillXp(
   skillId: SkillId,
   amount: number,
 ): { leveledUp: boolean; levelsGained: number; newLevel: number; newTalentPoints: number } {
-  if (amount <= 0) {
+  if (!Number.isFinite(amount) || amount <= 0) {
     return { leveledUp: false, levelsGained: 0, newLevel: skills[skillId].level, newTalentPoints: 0 };
   }
   const prog = skills[skillId];

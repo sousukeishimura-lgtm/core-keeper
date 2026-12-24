@@ -25,10 +25,12 @@ import {
   BOSS_LEASH_HOME_DIST,
   BOSS_LEASH_PLAYER_DIST,
   type StagedEnemyMultipliers,
+  computeEnemyContactDamage,
   computeIncomingDamage,
   computeOutgoingDamage,
   computeStagedEnemyMultipliers,
   getScaledEnemyStats,
+  getWeaponProjectileSpeed,
   rollEnemyDrops,
 } from '../src/simulation/CombatSystem';
 import { MobSpawnSystem } from '../src/simulation/MobSpawnSystem';
@@ -62,6 +64,7 @@ export interface OnlineCombatPlayerView {
   hasShield: boolean;
   blockReduction: number;
   attackCooldownUntilMs: number;
+  attackCooldownDurationMs?: number;
   swingUntilMs: number;
   foodDamagePct?: number;
   foodCritPct?: number;
@@ -796,9 +799,9 @@ export class OnlineCombatSystem {
         }
 
         for (const p of alivePlayers) {
-          if (p.invulnSec > 0) continue;
+          if (p.dead || p.hp <= 0 || p.invulnSec > 0) continue;
           if (Math.hypot(p.x - e.x, p.y - e.y) <= e.radius + ONLINE_PLAYER_RADIUS + 0.12) {
-            this.applyDamageToPlayer(p, Math.max(1, Math.round(e.damage * stageMult.contactDmgMult)), false);
+            this.applyDamageToPlayer(p, computeEnemyContactDamage(e.damage, stageMult.contactDmgMult), false);
           }
         }
       } else {
@@ -893,7 +896,7 @@ export class OnlineCombatSystem {
       if (p.fromPlayer) {
         let hit = false;
         for (const e of this.enemies) {
-          if (e.state === 'dying') continue;
+          if (e.hp <= 0 || e.state === 'dying') continue;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
             this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy, p.ownerPlayerId);
             hit = true; break;
@@ -902,7 +905,7 @@ export class OnlineCombatSystem {
         if (hit) this.projectiles.splice(i, 1);
       } else {
         for (const pl of alivePlayers) {
-          if (pl.invulnSec > 0) continue;
+          if (pl.dead || pl.hp <= 0 || pl.invulnSec > 0) continue;
           if (Math.hypot(pl.x - p.x, pl.y - p.y) <= ONLINE_PLAYER_RADIUS + p.radius) {
             this.applyDamageToPlayer(pl, p.damage, Boolean(p.armorIgnoring));
             this.projectiles.splice(i, 1);
@@ -991,8 +994,14 @@ export class OnlineCombatSystem {
     nowMs: number,
     opts?: { broken?: boolean; reinforced?: boolean },
   ): boolean {
-    if (player.dead || player.hp <= 0 || nowMs < player.attackCooldownUntilMs) return false;
+    if (player.dead || player.hp <= 0) return false;
     const item = !opts?.broken && itemId ? getItemDef(itemId) : undefined;
+    const cooldownMs = Math.max(160, item?.attackCooldownMs ?? 320);
+    const attackRemaining = player.attackCooldownUntilMs - nowMs;
+    const maxWindow = player.attackCooldownDurationMs ?? Math.max(cooldownMs, 1500);
+    if (player.attackCooldownUntilMs > 0 && attackRemaining > 0 && attackRemaining <= maxWindow) {
+      return false;
+    }
     const isWeapon = item?.category === 'weapon';
     const baseDamage = isWeapon && item?.attackDamage ? Math.min(450, item.attackDamage) : 6;
     const critChance = Math.min(
@@ -1002,7 +1011,6 @@ export class OnlineCombatSystem {
     );
     const percentBonus = Math.max(0, Math.min(2.0, player.foodDamagePct ?? 0));
     const applyReinforced = isWeapon && Boolean(opts?.reinforced);
-    const cooldownMs = Math.max(160, item?.attackCooldownMs ?? 320);
 
     const len = Math.hypot(aimX - player.x, aimY - player.y);
     const nx = len > 0.01 ? (aimX - player.x) / len : player.facingX || 0;
@@ -1011,6 +1019,7 @@ export class OnlineCombatSystem {
 
     if (isWeapon && item?.isRanged) {
       player.attackCooldownUntilMs = nowMs + cooldownMs;
+      player.attackCooldownDurationMs = cooldownMs;
       player.swingUntilMs = nowMs + Math.round(cooldownMs * 0.75);
       const roll = computeOutgoingDamage({
         baseDamage,
@@ -1018,15 +1027,16 @@ export class OnlineCombatSystem {
         critChance,
         reinforced: applyReinforced,
       });
+      const projSpeed = getWeaponProjectileSpeed(item);
       this.spawnProjectile(
         true,
         player.x + nx * 0.5,
         player.y + ny * 0.5,
-        nx * 13.5,
-        ny * 13.5,
+        nx * projSpeed,
+        ny * projSpeed,
         roll.damage,
         0.26,
-        item.accentHex,
+        item.projectileColor ?? item.accentHex,
         roll.isCrit,
         player.playerId,
       );
@@ -1040,7 +1050,7 @@ export class OnlineCombatSystem {
 
     const reach = item?.attackRange ?? 2.15;
     const targets = this.enemies.filter((e) => {
-      if (e.state === 'dying') return false;
+      if (e.hp <= 0 || e.state === 'dying') return false;
       const d = Math.hypot(e.x - player.x, e.y - player.y);
       if (d > reach + e.radius) return false;
       return ((e.x - player.x) * nx + (e.y - player.y) * ny) / Math.max(0.01, d) >= 0.15 || d < 1.3;
@@ -1048,6 +1058,7 @@ export class OnlineCombatSystem {
     if (targets.length === 0 && !isWeapon) return false;
 
     player.attackCooldownUntilMs = nowMs + cooldownMs;
+    player.attackCooldownDurationMs = cooldownMs;
     player.swingUntilMs = nowMs + Math.round(cooldownMs * 0.8);
     this.host.broadcastEventAt(player.x, player.y, {
       type: 'combat_event', kind: 'player_slash', x: player.x + nx * 0.55, y: player.y + ny * 0.55,
@@ -1099,6 +1110,7 @@ export class OnlineCombatSystem {
   }
 
   private damageEnemy(e: EnemyInstance, rawDmg: number, isCrit: boolean, dirX: number, dirY: number, actorId?: string): void {
+    if (e.hp <= 0 || e.state === 'dying') return;
     const mitigation = computeIncomingDamage({ rawDamage: rawDmg, armor: e.armor });
     e.hp = Math.max(0, e.hp - mitigation.finalDamage);
     e.hitFlashTimer = 0.14;
@@ -1111,7 +1123,7 @@ export class OnlineCombatSystem {
       value: mitigation.finalDamage, isCrit, actorId,
     });
 
-    if (e.hp <= 0 && e.state !== 'dying') {
+    if (e.hp <= 0) {
       e.state = 'dying'; e.dyingTimer = 0.35;
       const def = getEnemyDef(e.defId);
       if (def) {

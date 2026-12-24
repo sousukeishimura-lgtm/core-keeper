@@ -259,6 +259,33 @@ export function addItemToPlayer(player: PlayerState, itemId: string, count: numb
   return addItemToPlayerDetailed(player, itemId, count).added > 0;
 }
 
+export function cookedBuffsEqual(
+  a: CookedDishData['buffs'] | undefined,
+  b: CookedDishData['buffs'] | undefined,
+): boolean {
+  return (
+    (a?.damagePct ?? 0) === (b?.damagePct ?? 0) &&
+    (a?.miningPct ?? 0) === (b?.miningPct ?? 0) &&
+    (a?.armorFlat ?? 0) === (b?.armorFlat ?? 0) &&
+    (a?.moveSpeedPct ?? 0) === (b?.moveSpeedPct ?? 0) &&
+    (a?.critPct ?? 0) === (b?.critPct ?? 0) &&
+    (a?.hpRegenPerSec ?? 0) === (b?.hpRegenPerSec ?? 0) &&
+    (a?.durationSec ?? 0) === (b?.durationSec ?? 0)
+  );
+}
+
+export function cookedDishDataEqual(a: CookedDishData, b: CookedDishData): boolean {
+  return (
+    a.pairKey === b.pairKey &&
+    a.quality === b.quality &&
+    a.dualGoldenBonus === b.dualGoldenBonus &&
+    a.hungerRestore === b.hungerRestore &&
+    a.hpRestore === b.hpRestore &&
+    a.permanentMaxHpBonus === b.permanentMaxHpBonus &&
+    cookedBuffsEqual(a.buffs, b.buffs)
+  );
+}
+
 export function addCookedDishToSlots(
   slots: (InventorySlot | null)[],
   dish: CookedDishData,
@@ -273,9 +300,7 @@ export function addCookedDishToSlots(
       slot &&
       slot.itemId === 'cooked_meal' &&
       slot.cookedData &&
-      slot.cookedData.pairKey === dish.pairKey &&
-      slot.cookedData.quality === dish.quality &&
-      slot.cookedData.dualGoldenBonus === dish.dualGoldenBonus &&
+      cookedDishDataEqual(slot.cookedData, dish) &&
       slot.count < maxStack
     ) {
       const add = Math.min(remaining, maxStack - slot.count);
@@ -348,11 +373,7 @@ export function canMergeSlots(a: InventorySlot, b: InventorySlot): boolean {
   if (a.reinforced || b.reinforced) return false;
   if (a.cookedData || b.cookedData) {
     if (!a.cookedData || !b.cookedData) return false;
-    return (
-      a.cookedData.pairKey === b.cookedData.pairKey &&
-      a.cookedData.quality === b.cookedData.quality &&
-      a.cookedData.dualGoldenBonus === b.cookedData.dualGoldenBonus
-    );
+    return cookedDishDataEqual(a.cookedData, b.cookedData);
   }
   return true;
 }
@@ -963,8 +984,8 @@ export function computePlayerStats(
     if (isBroken) continue;
 
     const mult = slot.reinforced ? reinforceMult : 1;
-    if (def.armor) armor += Math.round(def.armor * mult);
-    if (def.maxHpBonus) maxHpBonus += Math.round(def.maxHpBonus * mult);
+    if (def.armor) armor += def.armor * mult;
+    if (def.maxHpBonus) maxHpBonus += def.maxHpBonus * mult;
     if (def.miningFlatBonus) miningFlatBonus += Math.round(def.miningFlatBonus * mult);
     if (def.blockReduction) {
       hasShield = true;
@@ -1012,7 +1033,7 @@ export function computePlayerStats(
   // Exact Section 5.3 Hunger Well-Fed (+5%) / Starving (up to -25%) modifiers
   const hungerStatus = computeHungerStatus(player.hunger, skillBonuses.wellFedThresholdReduction);
 
-  const baseMaxHp = 100 + maxHpBonus;
+  const baseMaxHp = Math.round(100 + maxHpBonus);
   return {
     armor,
     maxHp: Math.round(baseMaxHp * hungerStatus.maxHpMultiplier),

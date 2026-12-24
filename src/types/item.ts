@@ -75,6 +75,8 @@ export interface ItemDef {
   attackCooldownMs?: number;
   attackRange?: number;
   isRanged?: boolean;
+  projectileSpeed?: number;
+  projectileColor?: string;
   damageType?: 'melee' | 'ranged' | 'magic';
   critChance?: number;
   armor?: number;

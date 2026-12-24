@@ -83,6 +83,7 @@ import {
   computeMiningDamage,
   getRecipeCraftingXp,
   isBridgeBlockedByPlayers,
+  isLavaHazardCell,
   isNaturalGlowMushroomHarvest,
   tickWallRegeneration,
   tileDamageKey,
@@ -177,6 +178,8 @@ import { WorldMapDataPayload, WorldMapManager } from './WorldMapManager';
 import { NetClient } from '../net/NetClient';
 import { PredictionBuffer } from '../net/PredictionBuffer';
 import {
+  LAVA_DAMAGE_INTERVAL_SEC,
+  LAVA_DAMAGE_PER_TICK,
   ONLINE_BLOCK_SPEED_MULTIPLIER,
   ONLINE_CHAT_HISTORY_LIMIT,
   ONLINE_DASH_SPEED_MULTIPLIER,
@@ -260,7 +263,7 @@ export class GameEngine {
   private hasUnsavedChanges = false;
   private saveVersion = 0;
   private dashState: DashState = createInitialDashState();
-  private lastPageLeaveSaveMs = 0;
+  private lastPageLeaveSaveMs = -Infinity;
   private lastOpfsWarningMs = 0;
   private readonly handleVisibilityChange: () => void;
   private readonly handlePageHide: () => void;
@@ -437,6 +440,7 @@ export class GameEngine {
   private pendingOnlineMineTools: { tx: number; ty: number; itemId: string; hotbarIndex: number }[] = [];
   private pendingOnlineCraftRecipeIds: string[] = [];
   private pendingOnlineDash = false;
+  private onlineDashPreInvuln: number | null = null;
   private localWorldDirtyAfterOnline = false;
   private cachedPlayerStats: ComputedPlayerStats | null = null;
   private cachedActiveSoulIdsArr: string[] = [];
@@ -588,7 +592,7 @@ export class GameEngine {
     const triggerBackgroundSave = () => {
       if (this.destroyed || !this.bootstrapDone || this.playMode === 'online') return;
       if (!this.hasUnsavedChanges && !this.hasDirtyChunks()) return;
-      const now = Date.now();
+      const now = performance.now();
       if (now - this.lastPageLeaveSaveMs < 1000) return;
       this.lastPageLeaveSaveMs = now;
       void this.saveAll(false);
@@ -1566,6 +1570,7 @@ export class GameEngine {
     this.pendingOnlineMineTools = [];
     this.pendingOnlineCraftRecipeIds = [];
     this.pendingOnlineDash = false;
+    this.onlineDashPreInvuln = null;
     this.worldMap.clear();
     this.renderer.clearChunks();
     this.renderer.clearRemotePlayers();
@@ -1865,6 +1870,7 @@ export class GameEngine {
         this.pendingOnlineMineTools = [];
         this.pendingOnlineCraftRecipeIds = [];
         this.pendingOnlineDash = false;
+        this.onlineDashPreInvuln = null;
         this.socketedCoreIds = new Set(msg.socketedCoreIds ?? []);
         this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
         this.worldConfig = { ...DEFAULT_WORLD_CONFIG, seed: msg.seed, hardMode: false };
@@ -2688,11 +2694,13 @@ export class GameEngine {
     ) {
       return;
     }
+    const prevInvuln = this.player.invulnTimer;
     this.player.invulnTimer = Math.max(this.player.invulnTimer, DASH_CONFIG.invulnSec);
     this.player.facingX = this.dashState.dirX;
     this.player.facingY = this.dashState.dirY;
     if (this.playMode === 'online') {
       this.pendingOnlineDash = true;
+      this.onlineDashPreInvuln = prevInvuln;
     } else {
       this.grantSkillXp('running', DASH_CONFIG.runningXpGain);
     }
@@ -4970,6 +4978,7 @@ export class GameEngine {
       this.player.vy = 0;
       this.onlineInputAccum = 0;
       this.pendingOnlineDash = false;
+      this.onlineDashPreInvuln = null;
       return;
     }
 
@@ -5041,8 +5050,20 @@ export class GameEngine {
           teleportEpoch: this.onlineTeleportEpoch,
         });
         if (!sent) {
+          if (sendDash) {
+            this.dashState.activeTimer = 0;
+            this.dashState.cooldownTimer = 0;
+            if (this.onlineDashPreInvuln !== null) {
+              this.player.invulnTimer = this.onlineDashPreInvuln;
+              this.onlineDashPreInvuln = null;
+            }
+            this.emitHud(false);
+          }
           this.predictionBuffer.reset();
           break;
+        }
+        if (sendDash) {
+          this.onlineDashPreInvuln = null;
         }
         this.onlineLogicX = predicted.x;
         this.onlineLogicY = predicted.y;
@@ -5110,13 +5131,13 @@ export class GameEngine {
       }
     }
 
-    // Armor-ignoring lava hazard check
-    const standingGround = getGroundId(this.getLoadedTileFast(Math.floor(this.player.x), Math.floor(this.player.y)));
-    if (standingGround === GroundId.Lava) {
+    // Armor-ignoring lava hazard check (bridged lava is safe; unified with online damage & interval)
+    const standingCell = this.getLoadedTileFast(Math.floor(this.player.x), Math.floor(this.player.y));
+    if (isLavaHazardCell(standingCell)) {
       this.envDamageAccum += dt;
-      if (this.envDamageAccum >= 0.8) {
+      if (this.envDamageAccum >= LAVA_DAMAGE_INTERVAL_SEC) {
         this.envDamageAccum = 0;
-        this.combat.applyDamageToPlayer(14, true, false);
+        this.combat.applyDamageToPlayer(LAVA_DAMAGE_PER_TICK, true, false);
       }
     } else {
       this.envDamageAccum = 0;

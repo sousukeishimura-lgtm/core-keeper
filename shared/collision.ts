@@ -75,9 +75,13 @@ export interface SharedMoveResult {
   collidedY: boolean;
 }
 
+export const MAX_COLLISION_SUBSTEP = 0.25;
+export const MAX_COLLISION_SUBSTEPS = 32;
+
 /**
  * Deterministic axis-separated movement step shared between client prediction
- * and server verification.
+ * and server verification. Substeps large displacements (> 0.25 tiles) so
+ * high speed or large dt cannot tunnel through 1-tile walls.
  */
 export function stepPlayerPositionShared(
   x: number,
@@ -97,23 +101,39 @@ export function stepPlayerPositionShared(
   }
 
   const speed = Math.max(0, Number.isFinite(input.speed) ? input.speed : 0);
+  const totalDx = mx * speed * safeDt;
+  const totalDy = my * speed * safeDt;
+  const dist = Math.hypot(totalDx, totalDy);
+  const steps =
+    dist > MAX_COLLISION_SUBSTEP
+      ? Math.min(MAX_COLLISION_SUBSTEPS, Math.ceil(dist / MAX_COLLISION_SUBSTEP))
+      : 1;
+  const stepDx = totalDx / steps;
+  const stepDy = totalDy / steps;
+
   let nextX = x;
   let nextY = y;
   let collidedX = false;
   let collidedY = false;
 
-  const tryX = nextX + mx * speed * safeDt;
-  if (canOccupyShared(tryX, nextY, getTile, radius, isDoorOpenAt)) {
-    nextX = tryX;
-  } else {
-    collidedX = true;
-  }
+  for (let i = 0; i < steps; i++) {
+    if (stepDx !== 0) {
+      const tryX = nextX + stepDx;
+      if (canOccupyShared(tryX, nextY, getTile, radius, isDoorOpenAt)) {
+        nextX = tryX;
+      } else {
+        collidedX = true;
+      }
+    }
 
-  const tryY = nextY + my * speed * safeDt;
-  if (canOccupyShared(nextX, tryY, getTile, radius, isDoorOpenAt)) {
-    nextY = tryY;
-  } else {
-    collidedY = true;
+    if (stepDy !== 0) {
+      const tryY = nextY + stepDy;
+      if (canOccupyShared(nextX, tryY, getTile, radius, isDoorOpenAt)) {
+        nextY = tryY;
+      } else {
+        collidedY = true;
+      }
+    }
   }
 
   return { x: nextX, y: nextY, collidedX, collidedY };
