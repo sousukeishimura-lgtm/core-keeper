@@ -22,6 +22,23 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function isValidCacheableResponse(res, expectHtml) {
+  if (!res || !res.ok) return false;
+  const contentType = (res.headers && res.headers.get('content-type') || '').toLowerCase();
+  if (expectHtml) {
+    return !contentType || contentType.includes('text/html');
+  }
+  return !contentType.includes('text/html');
+}
+
+function getNormalizedNavCacheKey() {
+  const base =
+    self.registration && self.registration.scope
+      ? self.registration.scope
+      : self.location.href;
+  return new Request(new URL('./index.html', base).toString());
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -39,11 +56,11 @@ self.addEventListener('fetch', (event) => {
 
   const isNavigation = req.mode === 'navigate' || req.destination === 'document';
   if (isNavigation) {
-    const navCacheKey = new Request(url.origin + url.pathname);
+    const navCacheKey = getNormalizedNavCacheKey();
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) {
+          if (isValidCacheableResponse(res, true)) {
             const copy = res.clone();
             void caches.open(CACHE_NAME).then((cache) => cache.put(navCacheKey, copy));
           }
@@ -68,7 +85,7 @@ self.addEventListener('fetch', (event) => {
         cache.match(req).then((cached) => {
           const networkFetch = fetch(req)
             .then((res) => {
-              if (res.ok) {
+              if (isValidCacheableResponse(res, false)) {
                 void cache.put(req, res.clone());
               }
               return res;
@@ -94,7 +111,7 @@ self.addEventListener('fetch', (event) => {
         if (cached) return cached;
         return fetch(req)
           .then((res) => {
-            if (res.ok) {
+            if (isValidCacheableResponse(res, false)) {
               const copy = res.clone();
               void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
             }

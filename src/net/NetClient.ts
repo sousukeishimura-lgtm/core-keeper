@@ -2,6 +2,7 @@ import { NET_INPUT_BACKPRESSURE_BYTES } from '../../shared/constants';
 import {
   ClientToServerMessage,
   OnlineConnectionStatus,
+  PROTOCOL_VERSION,
   ServerToClientMessage,
   sanitizeNickname,
 } from '../../shared/protocol';
@@ -219,6 +220,7 @@ export class NetClient {
         type: 'auth',
         nickname: this.nickname || undefined,
         token: this.token || undefined,
+        protocolVersion: PROTOCOL_VERSION,
       });
       this.pingTimer = setIntervalFn(() => {
         if (this.ws !== ws) return;

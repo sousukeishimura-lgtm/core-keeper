@@ -182,11 +182,14 @@ export interface OnlineSlotRef {
   slotKey?: EquipSlotKey;
 }
 
+export const PROTOCOL_VERSION = 1;
+
 export type ClientToServerMessage =
   | {
       type: 'auth';
       nickname?: string;
       token?: string;
+      protocolVersion?: number;
     }
   | {
       type: 'input';
@@ -240,6 +243,7 @@ export type ClientToServerMessage =
 export type ServerToClientMessage =
   | {
       type: 'welcome';
+      protocolVersion?: number;
       playerId: string;
       nickname: string;
       token: string;

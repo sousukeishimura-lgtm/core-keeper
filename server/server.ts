@@ -152,6 +152,22 @@ export function resolveClientIp(
   return req.socket?.remoteAddress || 'unknown';
 }
 
+/**
+ * Returns true if the request path targets a static asset (under /assets, /src/assets, or with a file extension)
+ * so missing static files return 404 instead of index.html (Unit 13 P4-06).
+ */
+export function isStaticAssetRequestPath(reqPath: string): boolean {
+  if (
+    reqPath === '/assets' ||
+    reqPath.startsWith('/assets/') ||
+    reqPath === '/src/assets' ||
+    reqPath.startsWith('/src/assets/')
+  ) {
+    return true;
+  }
+  return path.posix.extname(reqPath).length > 0;
+}
+
 export async function createAbyssalServer(
   options: CreateServerOptions = {},
 ): Promise<AbyssalServerInstance> {
@@ -210,6 +226,10 @@ export async function createAbyssalServer(
         req.path.startsWith('/ws/')
       ) {
         next();
+        return;
+      }
+      if (isStaticAssetRequestPath(req.path)) {
+        res.status(404).type('text/plain').send('Not Found');
         return;
       }
       res.sendFile(path.join(distDir, 'index.html'));

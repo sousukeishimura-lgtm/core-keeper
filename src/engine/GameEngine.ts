@@ -195,6 +195,7 @@ import {
   ChatMessageEntry,
   OnlineConnectionStatus,
   OnlineSlotRef,
+  PROTOCOL_VERSION,
   RemotePlayerSnapshot,
   ServerToClientMessage,
   computeOnlineDisplayAttack,
@@ -2060,6 +2061,12 @@ export class GameEngine {
   private handleOnlineServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'welcome': {
+        if (
+          typeof msg.protocolVersion === 'number' &&
+          msg.protocolVersion !== PROTOCOL_VERSION
+        ) {
+          this.showToast('サーバーのプロトコル版数が更新されました。ページを再読み込みしてください');
+        }
         const isReconnect = this.onlinePlayerId !== null || this.onlineServerChunks.size > 0;
         if (isReconnect) {
           this.chunks.clear();

@@ -49,8 +49,10 @@ export default defineConfig(() => {
           }
           const assetsDir = path.resolve(distDir, 'assets');
           const assetUrls = collectBuildAssetUrls(assetsDir);
-          const version = computeSwCacheVersion(assetUrls);
           const swSource = fs.readFileSync(swPath, 'utf8');
+          const indexPath = path.resolve(distDir, 'index.html');
+          const indexHtml = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, 'utf8') : '';
+          const version = computeSwCacheVersion(assetUrls, [indexHtml, swSource]);
           const updated = injectSwPrecache(swSource, assetUrls, version);
           fs.writeFileSync(swPath, updated, 'utf8');
         },

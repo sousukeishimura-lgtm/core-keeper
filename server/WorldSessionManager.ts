@@ -13,6 +13,7 @@ import {
 import {
   ClientToServerMessage,
   OnlineSlotRef,
+  PROTOCOL_VERSION,
   ServerToClientMessage,
   sanitizeNickname,
 } from '../shared/protocol';
@@ -567,6 +568,17 @@ export class WorldSessionManager {
     msg: Extract<ClientToServerMessage, { type: 'auth' }>,
     nowMs: number,
   ): void {
+    if (
+      typeof msg.protocolVersion === 'number' &&
+      Number.isFinite(msg.protocolVersion) &&
+      msg.protocolVersion !== PROTOCOL_VERSION
+    ) {
+      this.sendJson(ws, {
+        type: 'error',
+        code: 'PROTOCOL_VERSION_MISMATCH',
+        message: `クライアントのバージョンがサーバー (v${PROTOCOL_VERSION}) と一致しません。ページを再読み込みしてください`,
+      });
+    }
     const requestedNickname = sanitizeNickname(msg.nickname);
     const rawToken = typeof msg.token === 'string' ? msg.token.trim() : '';
     const boundedToken = rawToken.length >= 16 && rawToken.length <= 256 ? rawToken : '';

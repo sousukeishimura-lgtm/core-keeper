@@ -52,6 +52,7 @@ import {
   OnlineSlotRef,
   RemotePlayerSnapshot,
   ServerToClientMessage,
+  PROTOCOL_VERSION,
   computeOnlinePlayerCombatStats,
   finiteOr,
   isUnsupportedOnlinePlaceable,
@@ -1010,6 +1011,7 @@ export class WorldSimulation {
 
     send({
       type: 'welcome',
+      protocolVersion: PROTOCOL_VERSION,
       playerId: runtime.record.playerId,
       nickname: runtime.record.nickname,
       token: rawToken,
@@ -1067,6 +1069,7 @@ export class WorldSimulation {
     const stats = runtime.cachedCombatStats;
     runtime.send({
       type: 'welcome',
+      protocolVersion: PROTOCOL_VERSION,
       playerId: runtime.record.playerId,
       nickname: runtime.record.nickname,
       token: rawToken,
@@ -1165,6 +1168,7 @@ export class WorldSimulation {
     // Send welcome packet first
     send({
       type: 'welcome',
+      protocolVersion: PROTOCOL_VERSION,
       playerId: record.playerId,
       nickname: record.nickname,
       token: rawToken,
