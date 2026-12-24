@@ -205,6 +205,7 @@ export class OnlineCombatSystem {
   private nextDropId = 1;
   private lastSpawnEvalSec = -5;
   private initialMobsSeeded = false;
+  private spawnPlayerCursor = 0;
 
   constructor(host: OnlineCombatHost, initialDefeatedBossIds: string[] = []) {
     this.host = host;
@@ -603,14 +604,22 @@ export class OnlineCombatSystem {
     }
 
     let regularCount = this.enemies.reduce((acc, e) => (!e.isBoss && e.state !== 'dying' ? acc + 1 : acc), 0);
-    for (const p of alivePlayers) {
+    const playerCount = alivePlayers.length;
+    const startIdx = this.spawnPlayerCursor % playerCount;
+    for (let offset = 0; offset < playerCount; offset++) {
       if (regularCount >= ONLINE_REGULAR_MOB_CAP) break;
+      const remainingPlayers = playerCount - offset;
+      const perPlayerBudget = Math.max(
+        2,
+        Math.ceil((ONLINE_REGULAR_MOB_CAP - regularCount) / remainingPlayers),
+      );
+      const p = alivePlayers[(startIdx + offset) % playerCount];
       const candidates = this.mobSpawner.evaluateSpawns({
         playerX: p.x,
         playerY: p.y,
         simTimeSec,
         activeRegularMobCount: regularCount,
-        maxRegularMobs: ONLINE_REGULAR_MOB_CAP,
+        maxRegularMobs: Math.min(ONLINE_REGULAR_MOB_CAP, regularCount + perPlayerBudget),
         maxRadiusTiles: ONLINE_REGULAR_MOB_SPAWN_RADIUS,
         getBiomeId: (tx, ty) => getBiomeAt(tx, ty, cfg).id,
         isWalkable: (tx, ty) => {
@@ -619,6 +628,7 @@ export class OnlineCombatSystem {
         },
       });
       for (const c of candidates) {
+        if (regularCount >= ONLINE_REGULAR_MOB_CAP) break;
         const def = getEnemyDef(c.enemyDefId);
         if (def) {
           this.spawnEnemy(def, c.tx + 0.5, c.ty + 0.5);
@@ -626,6 +636,7 @@ export class OnlineCombatSystem {
         }
       }
     }
+    this.spawnPlayerCursor = (startIdx + 1) % playerCount;
   }
 
   private stepEnemies(dt: number, alivePlayers: OnlineCombatPlayerView[]): void {

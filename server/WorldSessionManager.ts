@@ -37,6 +37,7 @@ interface ClientSession {
   isAlive: boolean;
   lastRateNoticeMs: number;
   authTimer: ReturnType<typeof setTimeout> | null;
+  closing: boolean;
 }
 
 const VALID_EQUIP_SLOT_KEYS = new Set<EquipSlotKey>([
@@ -187,6 +188,7 @@ export class WorldSessionManager {
       isAlive: true,
       lastRateNoticeMs: 0,
       authTimer: null,
+      closing: false,
     };
 
     if (this.authTimeoutMs > 0) {
@@ -240,15 +242,20 @@ export class WorldSessionManager {
   }
 
   public sendJson(ws: WebSocket, msg: ServerToClientMessage): void {
+    const session = this.sessions.get(ws);
+    if (session?.closing) return;
     if (ws.readyState !== ws.OPEN) return;
     const buffered = ws.bufferedAmount ?? 0;
     if (buffered > 4 * 1024 * 1024) {
+      if (session) session.closing = true;
       try {
         ws.close(1008, 'Slow consumer');
       } catch {
         // Ignore
       }
-      this.handleDisconnect(ws);
+      queueMicrotask(() => {
+        this.handleDisconnect(ws);
+      });
       return;
     }
     if (buffered > 1024 * 1024 && msg.type === 'state_snapshot') {

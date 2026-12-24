@@ -90,7 +90,11 @@ import {
   tryPlaceItemAt,
 } from '../src/simulation/MiningSystem';
 import { createActiveFoodBuff } from '../src/simulation/SurvivalSystem';
-import { DEFAULT_WORLD_CONFIG, getBossSpawnAnchorForConfig } from '../src/simulation/WorldGenerator';
+import {
+  DEFAULT_WORLD_CONFIG,
+  getBiomeIdAt,
+  getBossSpawnAnchorForConfig,
+} from '../src/simulation/WorldGenerator';
 import { ActiveFoodBuff } from '../src/types/entity';
 import { ChestEntity, EquipSlotKey, EquipmentLoadout, InventorySlot } from '../src/types/item';
 import {
@@ -116,6 +120,12 @@ import { StoredContainerRecord, StoredPlayerRecord, WorldRepository } from './st
 
 const EQUIP_KEYS: EquipSlotKey[] = ['helmet', 'chest', 'legs', 'offhand', 'ring1', 'ring2'];
 const ARC1_CORE_IDS = ['core_slime', 'core_worm', 'core_mage'] as const;
+const INNER_BARRIER_BIOMES = new Set([
+  'primordial_dirt',
+  'inner_chasm',
+  'red_clay',
+  'ancient_stone',
+]);
 
 interface InventoryConservationBucket {
   totalCount: number;
@@ -512,6 +522,7 @@ export class WorldSimulation {
   private lastAlliesOnlineCount = -1;
   private lastAutoSaveMs = Date.now();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private consecutiveTickErrors = 0;
 
   constructor(repo: WorldRepository, defaultSeed = DEFAULT_ONLINE_SEED) {
     this.repo = repo;
@@ -843,8 +854,23 @@ export class WorldSimulation {
     if (this.tickTimer) return;
     this.lastAutoSaveMs = Date.now();
     this.tickTimer = setInterval(() => {
-      this.stepTick(Date.now());
+      this.stepTickSafe(Date.now());
     }, SERVER_TICK_MS);
+  }
+
+  public stepTickSafe(nowMs = Date.now()): boolean {
+    try {
+      this.stepTick(nowMs);
+      this.consecutiveTickErrors = 0;
+      return true;
+    } catch (err) {
+      this.consecutiveTickErrors += 1;
+      console.error(
+        `[WorldSimulation] Tick error (consecutive=${this.consecutiveTickErrors}):`,
+        err,
+      );
+      return false;
+    }
   }
 
   public stop(): void {
@@ -2441,6 +2467,12 @@ export class WorldSimulation {
     );
   }
 
+  private isOutsideGreatBarrier(wx: number, wy: number): boolean {
+    if (Math.hypot(wx, wy) >= 470) return true;
+    const biomeId = getBiomeIdAt(Math.floor(wx), Math.floor(wy), this.worldConfig);
+    return !INNER_BARRIER_BIOMES.has(biomeId);
+  }
+
   public handleWarpArena(playerId: string, bossId: string, nowMs = Date.now()): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
@@ -2463,7 +2495,7 @@ export class WorldSimulation {
       });
       return false;
     }
-    if (!this.greatBarrierUnlocked && ((bossDef.arc ?? 1) >= 2 || Math.hypot(anchor.x, anchor.y) >= 450)) {
+    if (!this.greatBarrierUnlocked && ((bossDef.arc ?? 1) >= 2 || this.isOutsideGreatBarrier(anchor.x, anchor.y))) {
       rt.send({
         type: 'error',
         code: 'BARRIER_LOCKED',
@@ -2507,7 +2539,7 @@ export class WorldSimulation {
       });
       return false;
     }
-    if (!this.greatBarrierUnlocked && Math.hypot(target.record.x, target.record.y) >= 450) {
+    if (!this.greatBarrierUnlocked && this.isOutsideGreatBarrier(target.record.x, target.record.y)) {
       rt.send({
         type: 'error',
         code: 'BARRIER_LOCKED',
@@ -2717,6 +2749,7 @@ export class WorldSimulation {
         this.dirtyPlayers.add(runtime.record.playerId);
         this.syncPlayerAoi(runtime, nowMs);
       }
+      if (!this.players.has(runtime.record.playerId)) continue;
 
       // H-1: Online environmental lava hazard damage (mitigated by armor; bridged lava is safe)
       if (runtime.record.hp > 0 && runtime.lavaDamageCooldownSec <= 0 && runtime.invulnSec <= 0) {
@@ -2901,9 +2934,13 @@ export class WorldSimulation {
     if (nowMs - this.lastAutoSaveMs >= AUTOSAVE_INTERVAL_MS) {
       this.flushDirty(nowMs, ONLINE_AUTOSAVE_CHUNK_SLICE);
       this.unloadIdleChunks(nowMs, false);
-      // If sliced flush still has remaining dirty chunks, follow up soon instead of waiting 30s
+      // If sliced flush still has remaining dirty chunks/containers, follow up soon instead of waiting 30s
       this.lastAutoSaveMs =
-        this.dirtyChunks.size > 0 ? nowMs - (AUTOSAVE_INTERVAL_MS - 2000) : nowMs;
+        this.dirtyChunks.size > 0 ||
+        this.dirtyContainers.size > 0 ||
+        this.deletedContainerIds.size > 0
+          ? nowMs - (AUTOSAVE_INTERVAL_MS - 2000)
+          : nowMs;
     }
   }
 
@@ -3033,14 +3070,25 @@ export class WorldSimulation {
 
     const chunksToSave: Array<{ cx: number; cy: number; cells: Uint32Array }> = [];
     const savedChunkKeys: string[] = [];
+    const savedChunkKeySet = new Set<string>();
     for (const key of this.dirtyChunks) {
       if (maxChunks !== undefined && chunksToSave.length >= maxChunks) break;
       const chunk = this.chunks.get(key);
       if (chunk) {
         chunksToSave.push({ cx: chunk.cx, cy: chunk.cy, cells: chunk.cells });
         savedChunkKeys.push(key);
+        savedChunkKeySet.add(key);
       } else {
         savedChunkKeys.push(key);
+        savedChunkKeySet.add(key);
+      }
+    }
+    const deferredChunkKeys = new Set<string>();
+    if (maxChunks !== undefined && savedChunkKeySet.size < this.dirtyChunks.size) {
+      for (const key of this.dirtyChunks) {
+        if (!savedChunkKeySet.has(key)) {
+          deferredChunkKeys.add(key);
+        }
       }
     }
 
@@ -3054,19 +3102,39 @@ export class WorldSimulation {
     }
 
     const containersToSave: StoredContainerRecord[] = [];
+    const savedContainerIds: string[] = [];
     for (const cid of this.dirtyContainers) {
       const chest = this.chests.get(cid);
       if (chest) {
+        const cKey = serverChunkKey(serverChunkCoord(chest.tx), serverChunkCoord(chest.ty));
+        if (deferredChunkKeys.has(cKey)) continue;
         containersToSave.push(this.toStoredContainerRecord(chest));
+        savedContainerIds.push(cid);
         continue;
       }
       const dir = this.tileDirs.get(cid);
       if (dir !== undefined) {
         const rec = this.toStoredDirRecord(cid, dir);
-        if (rec) containersToSave.push(rec);
+        if (rec) {
+          const cKey = serverChunkKey(rec.cx, rec.cy);
+          if (deferredChunkKeys.has(cKey)) continue;
+          containersToSave.push(rec);
+        }
+        savedContainerIds.push(cid);
+        continue;
       }
+      savedContainerIds.push(cid);
     }
-    const deletedIds = Array.from(this.deletedContainerIds);
+
+    const deletedIds: string[] = [];
+    for (const cid of this.deletedContainerIds) {
+      const coords = parseChestCoords(cid) ?? parseDirContainerCoords(cid);
+      if (coords) {
+        const cKey = serverChunkKey(serverChunkCoord(coords.tx), serverChunkCoord(coords.ty));
+        if (deferredChunkKeys.has(cKey)) continue;
+      }
+      deletedIds.push(cid);
+    }
 
     const meta = this.dirtyMeta
       ? {
@@ -3090,8 +3158,12 @@ export class WorldSimulation {
       this.dirtyChunks.delete(key);
     }
     this.dirtyPlayers.clear();
-    this.dirtyContainers.clear();
-    this.deletedContainerIds.clear();
+    for (const cid of savedContainerIds) {
+      this.dirtyContainers.delete(cid);
+    }
+    for (const cid of deletedIds) {
+      this.deletedContainerIds.delete(cid);
+    }
     this.dirtyMeta = false;
     return ops;
   }

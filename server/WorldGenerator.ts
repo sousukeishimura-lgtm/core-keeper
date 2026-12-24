@@ -7,7 +7,7 @@ import { DEFAULT_WORLD_CONFIG, generateChunkCells } from '../src/simulation/Worl
 import { CHUNK_SIZE, WorldConfig, localIndex } from '../src/types/world';
 
 const SUB_CHUNKS_PER_MACRO = CHUNK_SIZE / SERVER_CHUNK_SIZE; // 64 / 16 = 4
-const MAX_MACRO_CACHE = 24;
+const MAX_MACRO_CACHE = 128;
 
 /**
  * Deterministic 16x16 chunk generator for the multiplayer server.
