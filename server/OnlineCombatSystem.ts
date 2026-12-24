@@ -1181,7 +1181,7 @@ export class OnlineCombatSystem {
       bucket.push({
         uid: e.uid, defId: e.defId, name: e.name, isBoss: e.isBoss, policy: e.policy,
         x: e.x, y: e.y, vx: e.vx, vy: e.vy, hp: e.hp, maxHp: e.maxHp, radius: e.radius,
-        state: e.state, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
+        state: e.state, stateTimer: e.stateTimer, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
         telegraphX: e.telegraphX, telegraphY: e.telegraphY, telegraphRadius: e.telegraphRadius,
       });
     }
@@ -1226,7 +1226,7 @@ export class OnlineCombatSystem {
       out.push({
         uid: e.uid, defId: e.defId, name: e.name, isBoss: e.isBoss, policy: e.policy,
         x: e.x, y: e.y, vx: e.vx, vy: e.vy, hp: e.hp, maxHp: e.maxHp, radius: e.radius,
-        state: e.state, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
+        state: e.state, stateTimer: e.stateTimer, hitFlash: e.hitFlashTimer > 0, dyingTimer: e.dyingTimer,
         telegraphX: e.telegraphX, telegraphY: e.telegraphY, telegraphRadius: e.telegraphRadius,
       });
     }

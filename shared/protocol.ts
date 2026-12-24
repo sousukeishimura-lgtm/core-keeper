@@ -88,6 +88,7 @@ export interface EnemySnapshot {
   maxHp: number;
   radius: number;
   state: EnemyInstance['state'];
+  stateTimer?: number;
   hitFlash: boolean;
   dyingTimer: number;
   telegraphX: number;

@@ -43,6 +43,30 @@ import {
   SkillId,
 } from '../types/entity';
 import { FloatingTextKind } from '../renderer/FloatingTextOverlay';
+
+export const LOCAL_PROJECTILE_MAX_COUNT = 200;
+
+export function computeBombThrowVector(
+  playerX: number,
+  playerY: number,
+  aimX: number,
+  aimY: number,
+  facingX: number,
+  facingY: number,
+): { dirX: number; dirY: number; throwDist: number } {
+  const dxB = aimX - playerX;
+  const dyB = aimY - playerY;
+  const distB = Math.hypot(dxB, dyB);
+  const throwDist = Math.min(3.5, Math.max(0.8, distB));
+  if (distB < 0.05) {
+    const faceLen = Math.hypot(facingX, facingY);
+    if (faceLen > 1e-4) {
+      return { dirX: facingX / faceLen, dirY: facingY / faceLen, throwDist };
+    }
+    return { dirX: 0, dirY: 1, throwDist };
+  }
+  return { dirX: dxB / distB, dirY: dyB / distB, throwDist };
+}
 import { ItemDef } from '../types/item';
 import {
   ActiveWallDamage,
@@ -403,6 +427,9 @@ export class CombatController {
       const ny = dist > 0.01 ? dy / dist : 1;
 
       if (e.state === 'windup') {
+        if (Math.abs(e.vx) > 0.02 || Math.abs(e.vy) > 0.02) {
+          this.stepEnemyAxisSeparated(e, e.vx * dt, e.vy * dt, 0.65);
+        }
         e.vx *= 0.8;
         e.vy *= 0.8;
         e.stateTimer -= dt;
@@ -415,13 +442,9 @@ export class CombatController {
 
       if (e.state === 'attack') {
         e.stateTimer -= dt;
-        const nextX = e.x + e.vx * dt;
-        const nextY = e.y + e.vy * dt;
-        if (e.policy === 'boss_worm' || this.host.canEntityOccupy(nextX, nextY, e.radius * 0.7)) {
-          e.x = nextX;
-          e.y = nextY;
-        }
-        if (dist <= e.radius + PLAYER_RADIUS + 0.35 && player.invulnTimer <= 0) {
+        this.stepEnemyAxisSeparated(e, e.vx * dt, e.vy * dt, 0.7);
+        const postDist = Math.hypot(player.x - e.x, player.y - e.y);
+        if (postDist <= e.radius + PLAYER_RADIUS + 0.35 && player.invulnTimer <= 0) {
           this.applyDamageToPlayer(e.damage, false, e.isBoss);
         }
         if (e.stateTimer <= 0) {
@@ -519,18 +542,11 @@ export class CombatController {
         e.vx += (targetVx - e.vx) * 0.25;
         e.vy += (targetVy - e.vy) * 0.25;
 
-        const mx = e.x + e.vx * dt;
-        const my = e.y + e.vy * dt;
-        if (e.policy === 'boss_worm') {
-          e.x = mx;
-          e.y = my;
-        } else {
-          if (this.host.canEntityOccupy(mx, e.y, e.radius * 0.65)) e.x = mx;
-          if (this.host.canEntityOccupy(e.x, my, e.radius * 0.65)) e.y = my;
-        }
+        this.stepEnemyAxisSeparated(e, e.vx * dt, e.vy * dt, 0.65);
 
         // Contact damage if colliding closely
-        if (dist <= e.radius + PLAYER_RADIUS + 0.12 && player.invulnTimer <= 0) {
+        const postMoveDist = Math.hypot(player.x - e.x, player.y - e.y);
+        if (postMoveDist <= e.radius + PLAYER_RADIUS + 0.12 && player.invulnTimer <= 0) {
           const stageMult = this.getStageMultipliers(e.x, e.y);
           this.applyDamageToPlayer(
             computeEnemyContactDamage(e.damage, stageMult.contactDmgMult),
@@ -540,10 +556,31 @@ export class CombatController {
         }
       } else {
         e.state = 'idle';
+        if (Math.abs(e.vx) > 0.02 || Math.abs(e.vy) > 0.02) {
+          this.stepEnemyAxisSeparated(e, e.vx * dt, e.vy * dt, 0.65);
+        }
         e.vx *= 0.8;
         e.vy *= 0.8;
       }
     }
+  }
+
+  private stepEnemyAxisSeparated(
+    e: EnemyInstance,
+    dx: number,
+    dy: number,
+    radiusScale = 0.65,
+  ): void {
+    const mx = e.x + dx;
+    const my = e.y + dy;
+    if (e.policy === 'boss_worm') {
+      e.x = mx;
+      e.y = my;
+      return;
+    }
+    const r = e.radius * radiusScale;
+    if (this.host.canEntityOccupy(mx, e.y, r)) e.x = mx;
+    if (this.host.canEntityOccupy(e.x, my, r)) e.y = my;
   }
 
   private executeEnemyAttack(e: EnemyInstance, def: EnemyDef, nx: number, ny: number): void {
@@ -687,6 +724,9 @@ export class CombatController {
     isCrit = false,
     skillId?: 'magic' | 'ranged',
   ): void {
+    if (this.projectiles.length >= LOCAL_PROJECTILE_MAX_COUNT) {
+      this.projectiles.splice(0, this.projectiles.length - LOCAL_PROJECTILE_MAX_COUNT + 1);
+    }
     this.projectiles.push({
       uid: this.nextProjectileUid++,
       fromPlayer,
@@ -1046,12 +1086,14 @@ export class CombatController {
 
     // Phase 5 Bomb deployment on primary click/button (prevent placement inside solid walls)
     if (item?.category === 'bomb' && item.bombRadius) {
-      const dxB = aimX - player.x;
-      const dyB = aimZ - player.y;
-      const distB = Math.hypot(dxB, dyB);
-      const throwDist = Math.min(3.5, Math.max(0.8, distB));
-      const dirX = dxB / Math.max(0.05, distB);
-      const dirY = dyB / Math.max(0.05, distB);
+      const { dirX, dirY, throwDist } = computeBombThrowVector(
+        player.x,
+        player.y,
+        aimX,
+        aimZ,
+        player.facingX,
+        player.facingY,
+      );
       let bx = player.x + dirX * throwDist;
       let by = player.y + dirY * throwDist;
       if (getWallId(this.host.getTile(Math.floor(bx), Math.floor(by))) !== WallId.None) {

@@ -251,6 +251,125 @@ export function resolveMineToolEntry(
   return entry;
 }
 
+export const LOCAL_DROP_MAX_COUNT = 240;
+export const LOCAL_IMPORTANT_DROP_MAX_COUNT = 1024;
+export const LOCAL_DROP_LIFETIME_SEC = 300;
+
+export function isImportantLocalDrop(
+  drop: Pick<DroppedItem, 'itemId' | 'durability' | 'maxDurability' | 'reinforced' | 'cookedData'>,
+): boolean {
+  if (
+    drop.durability !== undefined ||
+    drop.maxDurability !== undefined ||
+    Boolean(drop.reinforced) ||
+    Boolean(drop.cookedData)
+  ) {
+    return true;
+  }
+  return getItemDef(drop.itemId)?.category === 'boss_core';
+}
+
+export function addLocalDroppedItem(
+  drops: DroppedItem[],
+  incoming: DroppedItem,
+  maxPlain = LOCAL_DROP_MAX_COUNT,
+  maxImportant = LOCAL_IMPORTANT_DROP_MAX_COUNT,
+): void {
+  const important = isImportantLocalDrop(incoming);
+  if (!important) {
+    const maxStack = Math.max(1, getItemDef(incoming.itemId)?.maxStack ?? 99);
+    let remaining = incoming.count;
+    for (let i = 0; i < drops.length && remaining > 0; i++) {
+      const existing = drops[i];
+      if (existing.itemId !== incoming.itemId || isImportantLocalDrop(existing)) continue;
+      if (Math.hypot(existing.x - incoming.x, existing.y - incoming.y) > 0.65) continue;
+      const space = Math.max(0, maxStack - existing.count);
+      if (space <= 0) continue;
+      const add = Math.min(space, remaining);
+      existing.count += add;
+      existing.age = 0;
+      remaining -= add;
+    }
+    if (remaining <= 0) return;
+    incoming = { ...incoming, count: remaining };
+  }
+
+  drops.push(incoming);
+
+  // Enforce plain drop cap without ever evicting important drops
+  let plainCount = 0;
+  for (let i = 0; i < drops.length; i++) {
+    if (!isImportantLocalDrop(drops[i])) plainCount++;
+  }
+  while (plainCount > maxPlain) {
+    const idx = drops.findIndex((d) => !isImportantLocalDrop(d));
+    if (idx < 0) break;
+    drops.splice(idx, 1);
+    plainCount--;
+  }
+
+  // Enforce hard total cap (prefer evicting plain drops first)
+  while (drops.length > maxImportant) {
+    const plainIdx = drops.findIndex((d) => !isImportantLocalDrop(d));
+    if (plainIdx >= 0) {
+      drops.splice(plainIdx, 1);
+    } else {
+      drops.shift();
+    }
+  }
+}
+
+export function pruneExpiredLocalDrops(
+  drops: DroppedItem[],
+  dt: number,
+  lifetimeSec = LOCAL_DROP_LIFETIME_SEC,
+): number {
+  let removed = 0;
+  for (let i = drops.length - 1; i >= 0; i--) {
+    const d = drops[i];
+    if (dt > 0) d.age += dt;
+    if (!isImportantLocalDrop(d) && d.age >= lifetimeSec) {
+      drops.splice(i, 1);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function pruneWallDamageForServerChunk(
+  wallDamage: Map<string, ActiveWallDamage>,
+  scx: number,
+  scy: number,
+): number {
+  let removed = 0;
+  for (const key of Array.from(wallDamage.keys())) {
+    const comma = key.indexOf(',');
+    if (comma < 0) continue;
+    const tx = Number(key.slice(0, comma));
+    const ty = Number(key.slice(comma + 1));
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    if (Math.floor(tx / SERVER_CHUNK_SIZE) === scx && Math.floor(ty / SERVER_CHUNK_SIZE) === scy) {
+      wallDamage.delete(key);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function buildEquipDurabilityKey(loadout: EquipmentLoadout): string {
+  const slots = [
+    loadout.helmet,
+    loadout.chest,
+    loadout.legs,
+    loadout.offhand,
+    loadout.ring1,
+    loadout.ring2,
+  ];
+  return slots
+    .map((s) => `${s?.durability ?? -1}:${s?.reinforced ? 1 : 0}`)
+    .join('|');
+}
+
 export type SlotLocationRef =
   | { container: 'hotbar'; index: number }
   | { container: 'inventory'; index: number }
@@ -338,6 +457,7 @@ export class GameEngine {
   private player: PlayerState;
 
   private frameHandle = 0;
+  private frameHandleKind: 'none' | 'raf' | 'timeout' = 'none';
   private pendingGlSync: WebGLSync | null = null;
   private destroyed = false;
   private lastFrameTime = 0;
@@ -500,8 +620,7 @@ export class GameEngine {
   private cachedStatsHeldDur: number | undefined = undefined;
   private cachedStatsHeldReinf = false;
   private cachedStatsLoadoutRef: EquipmentLoadout | null = null;
-  private cachedStatsEquipDurSum = -1;
-  private cachedStatsEquipReinfMask = -1;
+  private cachedStatsEquipDurKey = '';
   private cachedStatsEq0: InventorySlot | null = null;
   private cachedStatsEq1: InventorySlot | null = null;
   private cachedStatsEq2: InventorySlot | null = null;
@@ -550,7 +669,7 @@ export class GameEngine {
         this.hitstopSec = sec;
       },
       spawnDrop: (drop) => {
-        this.droppedItems.push({ ...drop, id: this.nextDropId++ });
+        this.pushLocalDrop({ ...drop, id: this.nextDropId++ });
       },
       grantSkillXp: (skillId, amount) => this.grantSkillXp(skillId, amount),
       onOverlayDestroyed: (tx, ty, overlayId) => this.handleOverlayDestroyed(tx, ty, overlayId),
@@ -1622,6 +1741,7 @@ export class GameEngine {
     this.worldMap.clear();
     this.renderer.clearChunks();
     this.renderer.clearRemotePlayers();
+    this.renderer.floatingText.clear();
     this.invalidateHeavyHudCache();
 
     this.player = this.createDefaultPlayer();
@@ -1674,6 +1794,7 @@ export class GameEngine {
     this.worldMap.clear();
     this.renderer.clearChunks();
     this.renderer.clearRemotePlayers();
+    this.renderer.floatingText.clear();
     this.invalidatePlayerStats();
     this.invalidateHeavyHudCache();
     this.playMode = 'local';
@@ -1795,6 +1916,7 @@ export class GameEngine {
     const baseLx = subX * SERVER_CHUNK_SIZE;
     const baseLy = subY * SERVER_CHUNK_SIZE;
 
+    let devicesChanged = false;
     for (let sy = 0; sy < SERVER_CHUNK_SIZE; sy++) {
       const dstRow = (baseLy + sy) * CHUNK_SIZE + baseLx;
       const srcRow = sy * SERVER_CHUNK_SIZE;
@@ -1808,11 +1930,16 @@ export class GameEngine {
         const devKind = overlayToDeviceKind(ovId);
         if (devKind) {
           const syncedDir = dirMap?.get(tileKey(tx, ty)) ?? 1;
-          this.automation.addDevice(tx, ty, devKind, syncedDir);
+          this.automation.addDevice(tx, ty, devKind, syncedDir, true);
+          devicesChanged = true;
         } else if (this.automation.getDevice(tx, ty)) {
-          this.automation.removeDevice(tx, ty);
+          this.automation.removeDevice(tx, ty, true);
+          devicesChanged = true;
         }
       }
+    }
+    if (devicesChanged) {
+      this.automation.evaluatePowerNetwork();
     }
 
     renderChunk.dirtyMesh = true;
@@ -1826,6 +1953,7 @@ export class GameEngine {
 
   private unloadOnlineChunk(scx: number, scy: number): void {
     this.onlineServerChunks.delete(serverChunkKey(scx, scy));
+    pruneWallDamageForServerChunk(this.wallDamage, scx, scy);
     // [M-2] Clean up client chest & automation device caches residing inside the unloaded server chunk
     let chestRemoved = false;
     for (const [chestId, chest] of this.chests.entries()) {
@@ -1840,13 +1968,18 @@ export class GameEngine {
         chestRemoved = true;
       }
     }
+    let devicesRemoved = false;
     for (const dev of Array.from(this.automation.devices.values())) {
       if (
         Math.floor(dev.tx / SERVER_CHUNK_SIZE) === scx &&
         Math.floor(dev.ty / SERVER_CHUNK_SIZE) === scy
       ) {
-        this.automation.removeDevice(dev.tx, dev.ty);
+        this.automation.removeDevice(dev.tx, dev.ty, true);
+        devicesRemoved = true;
       }
+    }
+    if (devicesRemoved) {
+      this.automation.evaluatePowerNetwork();
     }
     if (chestRemoved) {
       this.invalidateHeavyHudCache();
@@ -2146,7 +2279,7 @@ export class GameEngine {
             speed: 0,
             radius: e.radius,
             state: e.state,
-            stateTimer: 0,
+            stateTimer: typeof e.stateTimer === 'number' ? e.stateTimer : 0,
             cooldownTimer: 0,
             hitFlashTimer: e.hitFlash ? 0.12 : 0,
             dyingTimer: e.dyingTimer,
@@ -2770,20 +2903,7 @@ export class GameEngine {
     const e3 = loadout.offhand;
     const e4 = loadout.ring1;
     const e5 = loadout.ring2;
-    const equipDurSum =
-      (e0?.durability ?? -1) +
-      (e1?.durability ?? -1) * 3 +
-      (e2?.durability ?? -1) * 7 +
-      (e3?.durability ?? -1) * 13 +
-      (e4?.durability ?? -1) * 19 +
-      (e5?.durability ?? -1) * 29;
-    const equipReinfMask =
-      (e0?.reinforced ? 1 : 0) |
-      (e1?.reinforced ? 2 : 0) |
-      (e2?.reinforced ? 4 : 0) |
-      (e3?.reinforced ? 8 : 0) |
-      (e4?.reinforced ? 16 : 0) |
-      (e5?.reinforced ? 32 : 0);
+    const equipDurKey = buildEquipDurabilityKey(loadout);
 
     if (
       this.cachedPlayerStats &&
@@ -2800,8 +2920,7 @@ export class GameEngine {
       this.cachedStatsEq3 === e3 &&
       this.cachedStatsEq4 === e4 &&
       this.cachedStatsEq5 === e5 &&
-      this.cachedStatsEquipDurSum === equipDurSum &&
-      this.cachedStatsEquipReinfMask === equipReinfMask &&
+      this.cachedStatsEquipDurKey === equipDurKey &&
       this.cachedStatsHungerInt === hungerInt &&
       this.cachedStatsPermHp === p.permanentMaxHpBonus &&
       this.cachedStatsFoodBuff === p.activeFoodBuff &&
@@ -2828,8 +2947,7 @@ export class GameEngine {
     this.cachedStatsEq3 = e3;
     this.cachedStatsEq4 = e4;
     this.cachedStatsEq5 = e5;
-    this.cachedStatsEquipDurSum = equipDurSum;
-    this.cachedStatsEquipReinfMask = equipReinfMask;
+    this.cachedStatsEquipDurKey = equipDurKey;
     this.cachedStatsHungerInt = hungerInt;
     this.cachedStatsPermHp = p.permanentMaxHpBonus;
     this.cachedStatsFoodBuff = p.activeFoodBuff;
@@ -3834,7 +3952,7 @@ export class GameEngine {
     this.automation.addDevice(9, -3, 'electric_door', 1);
 
     // Seed 2 starter copper_ore on the conveyor so player watches live belt -> arm -> furnace motion immediately!
-    this.droppedItems.push({
+    this.pushLocalDrop({
       id: this.nextDropId++,
       itemId: 'copper_ore',
       count: 2,
@@ -4152,7 +4270,7 @@ export class GameEngine {
         const invRes = addItemToPlayerDetailed(this.player, prod.itemId, remPouch);
         if (invRes.remaining > 0) {
           overflowDropped += invRes.remaining;
-          this.droppedItems.push({
+          this.pushLocalDrop({
             id: this.nextDropId++,
             itemId: prod.itemId,
             count: invRes.remaining,
@@ -4686,8 +4804,19 @@ export class GameEngine {
     }
   }
 
+  private cancelScheduledFrame(): void {
+    if (this.frameHandleKind === 'raf') {
+      cancelAnimationFrame(this.frameHandle);
+    } else if (this.frameHandleKind === 'timeout') {
+      window.clearTimeout(this.frameHandle);
+    }
+    this.frameHandle = 0;
+    this.frameHandleKind = 'none';
+  }
+
   private scheduleNextFrame(): void {
     if (this.destroyed) return;
+    this.cancelScheduledFrame();
     if (this.renderer.isSoftwareGl) {
       const gl = this.renderer.renderer.getContext() as WebGL2RenderingContext;
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -4703,22 +4832,28 @@ export class GameEngine {
         }
         const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
         if (status === gl.UNSIGNALED) {
+          this.frameHandleKind = 'timeout';
           this.frameHandle = window.setTimeout(poll, 5);
         } else {
           if (sync) {
             gl.deleteSync(sync);
             if (this.pendingGlSync === sync) this.pendingGlSync = null;
           }
+          this.frameHandleKind = 'timeout';
           this.frameHandle = window.setTimeout(() => this.tick(), 80);
         }
       };
+      this.frameHandleKind = 'timeout';
       this.frameHandle = window.setTimeout(poll, 5);
     } else {
+      this.frameHandleKind = 'raf';
       this.frameHandle = requestAnimationFrame(() => this.tick());
     }
   }
 
   private tick(): void {
+    this.frameHandle = 0;
+    this.frameHandleKind = 'none';
     if (this.destroyed) return;
     const now = performance.now();
     const rawDt = Math.max(0.001, (now - this.lastFrameTime) / 1000);
@@ -4826,7 +4961,7 @@ export class GameEngine {
     this.renderer.updateDroppedItems(
       this.playMode === 'online' ? this.onlineDrops : this.droppedItems,
       this.elapsedRealSec,
-      this.playMode === 'online' ? 1 : interpAlpha,
+      this.playMode === 'online' ? onlineEnemyAlpha : interpAlpha,
     );
     this.renderer.updateEnemies(
       this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies,
@@ -4837,7 +4972,7 @@ export class GameEngine {
     );
     this.renderer.updateProjectiles(
       this.playMode === 'online' ? this.onlineProjectiles : this.combat.projectiles,
-      this.playMode === 'online' ? 1 : interpAlpha,
+      this.playMode === 'online' ? onlineEnemyAlpha : interpAlpha,
       dt,
     );
     this.renderer.updateAutomation(
@@ -5220,7 +5355,7 @@ export class GameEngine {
         },
       });
       for (const prod of ranchRes.produced) {
-        this.droppedItems.push({
+        this.pushLocalDrop({
           id: this.nextDropId++,
           itemId: prod.itemId,
           count: prod.count,
@@ -5321,6 +5456,7 @@ export class GameEngine {
         }
       }
     }
+    pruneExpiredLocalDrops(this.droppedItems, 0);
 
     // 6. Periodic auto-save every 20s
     if (this.simTimeSec - this.lastAutoSaveSec >= 20) {
@@ -5346,7 +5482,7 @@ export class GameEngine {
           existing.count += count;
           return;
         }
-        this.droppedItems.push({
+        this.pushLocalDrop({
           id: this.nextDropId++,
           itemId,
           count,
@@ -5373,7 +5509,7 @@ export class GameEngine {
         const flags = (cell >>> 28) & 0x0f;
         this.setTile(tx, ty, packCell(gId, WallId.None, OverlayId.None, 0, flags));
         if (wallDef.dropItemId) {
-          this.droppedItems.push({
+          this.pushLocalDrop({
             id: this.nextDropId++,
             itemId: wallDef.dropItemId,
             count: 1,
@@ -5387,7 +5523,7 @@ export class GameEngine {
         if (ovId !== OverlayId.None) {
           const ovDef = getOverlayDef(ovId);
           if (ovDef?.dropItemId) {
-            this.droppedItems.push({
+            this.pushLocalDrop({
               id: this.nextDropId++,
               itemId: ovDef.dropItemId,
               count: 1,
@@ -6084,7 +6220,7 @@ export class GameEngine {
         for (const [storedItemId, qty] of Object.entries(dev.trapStorage)) {
           if (qty > 0) {
             totalFishQty += qty;
-            this.droppedItems.push({
+            this.pushLocalDrop({
               id: this.nextDropId++,
               itemId: storedItemId,
               count: qty,
@@ -6100,7 +6236,7 @@ export class GameEngine {
           this.grantSkillXp('fishing', totalFishQty * 3);
           const rareFish = rollRareFishBonus(skillBonuses.rareFishChance);
           if (rareFish) {
-            this.droppedItems.push({
+            this.pushLocalDrop({
               id: this.nextDropId++,
               itemId: rareFish.itemId,
               count: rareFish.count,
@@ -6118,7 +6254,7 @@ export class GameEngine {
       const furnace = this.automation.furnaces.get(tileKey(tx, ty));
       if (furnace) {
         if (furnace.inputOreId && furnace.inputCount > 0) {
-          this.droppedItems.push({
+          this.pushLocalDrop({
             id: this.nextDropId++,
             itemId: furnace.inputOreId,
             count: furnace.inputCount,
@@ -6130,7 +6266,7 @@ export class GameEngine {
           });
         }
         if (furnace.outputIngotId && furnace.outputCount > 0) {
-          this.droppedItems.push({
+          this.pushLocalDrop({
             id: this.nextDropId++,
             itemId: furnace.outputIngotId,
             count: furnace.outputCount,
@@ -6146,7 +6282,7 @@ export class GameEngine {
     } else if (prevOvId === OverlayId.FeedingTrough) {
       const brokenTrough = this.cattleData.troughs.find((t) => t.tx === tx && t.ty === ty);
       if (brokenTrough && brokenTrough.feedItemId && brokenTrough.count > 0) {
-        this.droppedItems.push({
+        this.pushLocalDrop({
           id: this.nextDropId++,
           itemId: brokenTrough.feedItemId,
           count: brokenTrough.count,
@@ -6169,7 +6305,7 @@ export class GameEngine {
       if (chest) {
         for (const cSlot of chest.slots) {
           if (cSlot) {
-            this.droppedItems.push({
+            this.pushLocalDrop({
               id: this.nextDropId++,
               itemId: cSlot.itemId,
               count: cSlot.count,
@@ -6359,7 +6495,7 @@ export class GameEngine {
 
       for (const drop of [...result.drops, ...extraOres, ...harvestBonus]) {
         const ang = Math.random() * Math.PI * 2;
-        this.droppedItems.push({
+        this.pushLocalDrop({
           id: this.nextDropId++,
           itemId: drop.itemId,
           count: drop.count,
@@ -6472,7 +6608,7 @@ export class GameEngine {
             if (remPouch > 0) {
               const invRes = addItemToPlayerDetailed(this.player, itemId, remPouch);
               if (invRes.remaining > 0) {
-                this.droppedItems.push({
+                this.pushLocalDrop({
                   id: this.nextDropId++,
                   itemId,
                   count: invRes.remaining,
@@ -7152,13 +7288,16 @@ export class GameEngine {
     });
   }
 
+  private pushLocalDrop(drop: DroppedItem): void {
+    addLocalDroppedItem(this.droppedItems, drop);
+  }
+
   public dispose(): void {
     this.destroyed = true;
     this.netClient.disconnect();
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('pagehide', this.handlePageHide);
-    cancelAnimationFrame(this.frameHandle);
-    clearTimeout(this.frameHandle);
+    this.cancelScheduledFrame();
     for (const pendingReq of this.pendingWorkerRequests.values()) {
       pendingReq.reject(new Error('GameEngine disposed'));
     }

@@ -66,8 +66,16 @@ interface ExplorerRig {
   appearanceHash: string;
 }
 
+export function buildRigAppearanceCacheKey(
+  appearance: PlayerAppearance | undefined,
+  fallbackTunicHex?: string,
+): string {
+  return `${appearanceKey(appearance)}|${fallbackTunicHex ?? ''}`;
+}
+
 interface RemotePlayerVisual {
   rig: ExplorerRig;
+  shieldDome: THREE.Group;
   nameSprite: THREE.Sprite;
   nameTexture: THREE.CanvasTexture;
   nameMat: THREE.SpriteMaterial;
@@ -521,6 +529,8 @@ export class SceneRenderer {
     guardRing.rotation.x = -Math.PI / 2;
     guardRing.position.y = 0.05;
     this.shieldDome.add(guardRing);
+    this.sharedSkip.add(this.shieldDomeMat);
+    this.sharedSkip.add(this.guardRingMat);
     this.explorerRig.root.add(this.shieldDome);
     this.scene.add(this.explorerRig.root);
 
@@ -969,7 +979,7 @@ export class SceneRenderer {
     appearance: PlayerAppearance | undefined,
     fallbackTunicHex?: string,
   ): void {
-    const hash = appearanceKey(appearance);
+    const hash = buildRigAppearanceCacheKey(appearance, fallbackTunicHex);
     if (rig.appearanceHash === hash) return;
     rig.appearanceHash = hash;
 
@@ -2351,6 +2361,20 @@ export class SceneRenderer {
     const tunicHex = `#${accent.clone().multiplyScalar(0.55).getHexString()}`;
     const rig = this.buildExplorerRig(remote.color || '#38bdf8', tunicHex);
 
+    const shieldDome = new THREE.Group();
+    shieldDome.visible = false;
+    const domeMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.76, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      this.shieldDomeMat,
+    );
+    domeMesh.position.y = 0.05;
+    shieldDome.add(domeMesh);
+    const guardRing = new THREE.Mesh(new THREE.RingGeometry(0.64, 0.82, 20), this.guardRingMat);
+    guardRing.rotation.x = -Math.PI / 2;
+    guardRing.position.y = 0.05;
+    shieldDome.add(guardRing);
+    rig.root.add(shieldDome);
+
     const { sprite: nameSprite, texture: nameTexture, mat: nameMat } = this.createNicknameSprite(
       remote.nickname,
       remote.color || '#38bdf8',
@@ -2366,6 +2390,7 @@ export class SceneRenderer {
 
     return {
       rig,
+      shieldDome,
       nameSprite,
       nameTexture,
       nameMat,
@@ -2453,7 +2478,10 @@ export class SceneRenderer {
       vis.rig.body.position.y = Math.abs(walkWave) * 0.045 + (remote.dashing ? 0.08 : 0);
       vis.rig.cloak.rotation.x = 0.16 + stride * 0.34;
 
-      if (remote.blocking) {
+      const isBlocking = Boolean(remote.blocking && !remote.dead);
+      vis.shieldDome.visible = isBlocking;
+      if (isBlocking) {
+        vis.shieldDome.rotation.y = elapsedSec * 2.4;
         vis.rig.leftArm.rotation.x = -0.95;
         vis.rig.leftArm.rotation.z = 0.25;
       } else {

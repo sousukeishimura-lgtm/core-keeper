@@ -254,6 +254,7 @@ export class AutomationSystem {
     ty: number,
     kind: AutomationDeviceKind,
     dir: Direction = 1,
+    deferEval = false,
   ): AutomationDevice {
     const key = tileKey(tx, ty);
     const device: AutomationDevice = {
@@ -279,16 +280,20 @@ export class AutomationSystem {
       wallProgress: 0,
     };
     this.devices.set(key, device);
-    this.evaluatePowerNetwork();
+    if (!deferEval) {
+      this.evaluatePowerNetwork();
+    }
     return device;
   }
 
-  public removeDevice(tx: number, ty: number): AutomationDevice | null {
+  public removeDevice(tx: number, ty: number, deferEval = false): AutomationDevice | null {
     const key = tileKey(tx, ty);
     const existing = this.devices.get(key) ?? null;
     if (existing) {
       this.devices.delete(key);
-      this.evaluatePowerNetwork();
+      if (!deferEval) {
+        this.evaluatePowerNetwork();
+      }
     }
     return existing;
   }
