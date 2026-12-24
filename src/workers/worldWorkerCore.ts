@@ -278,6 +278,7 @@ export class WorldWorkerRuntime {
             buffer,
             fromStorage,
             elapsedMs,
+            ...(msg.worldEpoch !== undefined ? { worldEpoch: msg.worldEpoch } : {}),
           },
           [buffer],
         );
@@ -292,6 +293,7 @@ export class WorldWorkerRuntime {
           cy: msg.cy,
           persistedToOpfs,
           ...(msg.saveSeq !== undefined ? { saveSeq: msg.saveSeq } : {}),
+          ...(msg.worldEpoch !== undefined ? { worldEpoch: msg.worldEpoch } : {}),
         });
         return;
       }

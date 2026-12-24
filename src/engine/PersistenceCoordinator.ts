@@ -25,6 +25,7 @@ export interface WorkerPersistenceBridge {
   isOpfsWorkerReady: () => boolean;
   hasWorker: () => boolean;
   nextRequestId: () => number;
+  getWorldEpoch?: () => number;
   postWorker: (req: WorkerRequest, transfer?: Transferable[]) => void;
   sendWorkerRequest: (
     req: WorkerRequest & { requestId: number },
@@ -148,12 +149,14 @@ export class PersistenceCoordinator {
     const promise = (async (): Promise<Uint32Array | null> => {
       if (bridge.isOpfsWorkerReady()) {
         try {
+          const worldEpoch = bridge.getWorldEpoch?.();
           const res = await bridge.sendWorkerRequest(
             {
               type: 'LOAD_OR_GENERATE_CHUNK',
               requestId: bridge.nextRequestId(),
               cx,
               cy,
+              ...(typeof worldEpoch === 'number' ? { worldEpoch } : {}),
             },
             undefined,
             timeoutMs,
@@ -179,6 +182,16 @@ export class PersistenceCoordinator {
 
   public getInFlightOpfsSaveCount(): number {
     return this.inFlightOpfsSaves.size;
+  }
+
+  public static isWorkerMessageCurrent(
+    msgEpoch: number | undefined,
+    currentEpoch: number,
+    playMode: 'local' | 'online',
+  ): boolean {
+    if (playMode !== 'local') return false;
+    if (msgEpoch !== undefined && msgEpoch !== currentEpoch) return false;
+    return true;
   }
 
   public dispose(): void {
@@ -355,6 +368,7 @@ export class PersistenceCoordinator {
         timer,
         saveSeq,
       });
+      const worldEpoch = bridge.getWorldEpoch?.();
       bridge.postWorker(
         {
           type: 'SAVE_CHUNK',
@@ -362,6 +376,7 @@ export class PersistenceCoordinator {
           cy: chunk.cy,
           buffer: workerCopy.buffer as ArrayBuffer,
           saveSeq,
+          ...(typeof worldEpoch === 'number' ? { worldEpoch } : {}),
         },
         [workerCopy.buffer as ArrayBuffer],
       );
@@ -458,6 +473,51 @@ export class PersistenceCoordinator {
     file: File,
   ): Promise<{ meta: SavedWorldMeta; chunks: { cx: number; cy: number; buffer: ArrayBuffer }[] }> {
     return parseImportedSaveFile(file);
+  }
+
+  public async replaceWorldSafely(
+    worldId: string,
+    meta: SavedWorldMeta,
+    chunks: { cx: number; cy: number; buffer: ArrayBuffer }[],
+    _bridge: WorkerPersistenceBridge,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const prevMeta = await this.saveManager.loadWorldMeta(worldId);
+    const prevChunks = await this.saveManager.listAllFallbackChunks(worldId);
+
+    const rollback = async (): Promise<{ ok: boolean; error: string }> => {
+      await this.clearWorld(worldId);
+      if (prevMeta) {
+        await this.saveManager.saveWorldMeta(prevMeta);
+      }
+      for (const prev of prevChunks) {
+        await this.saveManager.saveChunkFallback(
+          worldId,
+          prev.cx,
+          prev.cy,
+          new Uint32Array(prev.buffer.slice(0)),
+        );
+      }
+      return {
+        ok: false,
+        error: 'ストレージ容量不足などによりセーブデータの保存に失敗しました（既存のワールドを維持しました）',
+      };
+    };
+
+    await this.clearWorld(worldId);
+    const metaOk = await this.saveManager.saveWorldMeta(meta);
+    if (!metaOk) {
+      return rollback();
+    }
+
+    for (const entry of chunks) {
+      const cells = new Uint32Array(entry.buffer.slice(0));
+      const chunkOk = await this.saveManager.saveChunkFallback(worldId, entry.cx, entry.cy, cells);
+      if (!chunkOk) {
+        return rollback();
+      }
+    }
+
+    return { ok: true };
   }
 
   public async persistImportedChunks(

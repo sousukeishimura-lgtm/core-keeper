@@ -537,6 +537,7 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
 
   return {
     ...meta,
+    worldId: 'default',
     playTimeSec: finiteOr(meta.playTimeSec, 0, 0),
     savedAt: finiteOr(meta.savedAt, Date.now(), 0),
     player: normalizedPlayer,

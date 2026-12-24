@@ -198,7 +198,10 @@ export class InputManager {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && code === 'KeyS') {
       e.preventDefault();
       if (e.repeat) return;
-      this.cb.onQuickSave();
+      const state = document.body.dataset.state;
+      if (state === 'playing' || state === 'paused') {
+        this.cb.onQuickSave();
+      }
       return;
     }
 

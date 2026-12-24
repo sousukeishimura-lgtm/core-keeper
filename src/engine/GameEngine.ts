@@ -456,6 +456,7 @@ export class GameEngine {
       isOpfsWorkerReady: () => this.opfsAvailable && Boolean(this.worker),
       hasWorker: () => Boolean(this.worker),
       nextRequestId: () => ++this.workerRequestId,
+      getWorldEpoch: () => this.bootstrapGeneration,
       postWorker: (req, transfer) => this.postWorker(req, transfer),
       sendWorkerRequest: (req, transfer, timeoutMs) => this.sendWorkerRequest(req, transfer, timeoutMs),
     };
@@ -671,7 +672,13 @@ export class GameEngine {
         if (msg.type === 'READY') {
           this.opfsAvailable = msg.opfsAvailable;
         } else if (msg.type === 'CHUNK_SAVED') {
-          const activeChunk = this.chunks.get(chunkKey(msg.cx, msg.cy));
+          const activeChunk = PersistenceCoordinator.isWorkerMessageCurrent(
+            msg.worldEpoch,
+            this.bootstrapGeneration,
+            this.playMode,
+          )
+            ? this.chunks.get(chunkKey(msg.cx, msg.cy))
+            : undefined;
           void this.persistence.handleOpfsChunkSaved(
             WORLD_ID,
             msg.cx,
@@ -696,6 +703,15 @@ export class GameEngine {
             const pendingReq = this.pendingWorkerRequests.get(msg.requestId)!;
             this.pendingWorkerRequests.delete(msg.requestId);
             pendingReq.resolve(msg);
+            return;
+          }
+          if (
+            !PersistenceCoordinator.isWorkerMessageCurrent(
+              msg.worldEpoch,
+              this.bootstrapGeneration,
+              this.playMode,
+            )
+          ) {
             return;
           }
           const cells = new Uint32Array(msg.buffer);
@@ -1121,6 +1137,7 @@ export class GameEngine {
                 requestId: ++this.workerRequestId,
                 cx,
                 cy,
+                worldEpoch: expectedGen ?? this.bootstrapGeneration,
               },
               undefined,
               2500,
@@ -2496,6 +2513,8 @@ export class GameEngine {
       this.showToast('コア聖域へ帰還しました');
       return;
     }
+    if (this.destroyed) return;
+    const myGen = this.bootstrapGeneration;
     const stats = this.getPlayerStats();
     this.player.x = 0.5;
     this.player.y = 3.2;
@@ -2509,7 +2528,10 @@ export class GameEngine {
     this.dashState = createInitialDashState();
     this.combat.clearSanctuaryOnRespawn();
     this.markMetaDirty();
-    await this.ensureSurroundingChunksImmediate();
+    await this.ensureSurroundingChunksImmediate(myGen);
+    if (this.destroyed || myGen !== this.bootstrapGeneration || this.playMode !== 'local') {
+      return;
+    }
     this.ensureChunksAround(this.player.x, this.player.y, false);
     this.setPhase('playing');
     this.showToast('コア聖域へ帰還しました (満腹度 70)');
@@ -4069,13 +4091,18 @@ export class GameEngine {
     ty: number,
     options?: { bypassBarrierLock?: boolean },
   ): Promise<void> {
+    if (this.destroyed || this.playMode !== 'local') return;
     if (!options?.bypassBarrierLock && !this.greatBarrierUnlocked && Math.hypot(tx, ty) >= 450) {
       this.showToast('大障壁が封印されているため、外周エリアへは移動できません');
       return;
     }
+    const myGen = this.bootstrapGeneration;
     this.player.x = tx + 0.5;
     this.player.y = ty + 0.5;
-    await this.ensureSurroundingChunksImmediate();
+    await this.ensureSurroundingChunksImmediate(myGen);
+    if (this.destroyed || myGen !== this.bootstrapGeneration || this.playMode !== 'local') {
+      return;
+    }
     this.ensureChunksAround(this.player.x, this.player.y, false);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
@@ -4121,6 +4148,7 @@ export class GameEngine {
       if (notify) this.showToast('共有ワールドはサーバーSQLiteへ自動保存されます');
       return;
     }
+    if (this.destroyed || !this.bootstrapDone) return;
     const saveStartVersion = this.saveVersion;
     const now = Date.now();
     const meta: SavedWorldMeta = {
@@ -4283,12 +4311,22 @@ export class GameEngine {
       nextPlayer.maxHp = importedStats.maxHp;
       nextPlayer.hp = Math.min(nextPlayer.hp, importedStats.maxHp);
 
-      // Phase 2: Validation & state normalization succeeded; cancel stale bootstrap and commit.
+      // Phase 2: Validation & state normalization succeeded; persist safely with rollback before mutating live state.
+      const preGen = this.bootstrapGeneration;
+      const replaceRes = await this.persistence.replaceWorldSafely(
+        WORLD_ID,
+        meta,
+        chunks,
+        this.workerBridge,
+      );
+      if (this.destroyed || preGen !== this.bootstrapGeneration) return;
+      if (!replaceRes.ok) {
+        this.showToast(replaceRes.error ?? 'インポートに失敗しました');
+        return;
+      }
+
       const myGen = ++this.bootstrapGeneration;
-      await this.persistence.clearWorld(WORLD_ID);
-      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-      await this.persistence.saveWorldMeta(meta);
-      if (this.destroyed || myGen !== this.bootstrapGeneration) return;
+      this.localWorldDirtyAfterOnline = false;
 
       this.worldConfig = nextWorldConfig;
       this.postWorker({ type: 'CLEAR_WORLD', requestId: ++this.workerRequestId });
@@ -4335,12 +4373,29 @@ export class GameEngine {
       this.droppedItems = [];
       this.renderer.clearChunks();
 
-      await this.persistence.persistImportedChunks(
-        WORLD_ID,
-        chunks,
-        this.workerBridge,
-        (cx, cy, cells) => this.installChunk(cx, cy, cells, false),
-      );
+      const workerImportChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
+      const workerTransfers: Transferable[] = [];
+      for (const entry of chunks) {
+        const cells = new Uint32Array(entry.buffer.slice(0));
+        this.installChunk(entry.cx, entry.cy, cells, false);
+        const workerBuf = cells.slice().buffer as ArrayBuffer;
+        workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
+        workerTransfers.push(workerBuf);
+      }
+      if (this.workerBridge.hasWorker() && workerImportChunks.length > 0) {
+        try {
+          await this.workerBridge.sendWorkerRequest(
+            {
+              type: 'IMPORT_CHUNKS',
+              requestId: this.workerBridge.nextRequestId(),
+              chunks: workerImportChunks,
+            },
+            workerTransfers,
+          );
+        } catch {
+          // IndexedDB fallback already persisted every imported chunk
+        }
+      }
       if (this.destroyed || myGen !== this.bootstrapGeneration) return;
 
       await this.ensureSurroundingChunksImmediate(myGen);
@@ -4446,6 +4501,7 @@ export class GameEngine {
             requestId,
             cx,
             cy,
+            worldEpoch: this.bootstrapGeneration,
           });
         }
       }

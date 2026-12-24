@@ -11,6 +11,7 @@ export type WorkerRequest =
       requestId: number;
       cx: number;
       cy: number;
+      worldEpoch?: number;
     }
   | {
       type: 'SAVE_CHUNK';
@@ -18,6 +19,7 @@ export type WorkerRequest =
       cy: number;
       buffer: ArrayBuffer;
       saveSeq?: number;
+      worldEpoch?: number;
     }
   | {
       type: 'EXPORT_ALL_CHUNKS';
@@ -46,6 +48,7 @@ export type WorkerResponse =
       buffer: ArrayBuffer;
       fromStorage: boolean;
       elapsedMs: number;
+      worldEpoch?: number;
     }
   | {
       type: 'CHUNK_SAVED';
@@ -53,6 +56,7 @@ export type WorkerResponse =
       cy: number;
       persistedToOpfs: boolean;
       saveSeq?: number;
+      worldEpoch?: number;
     }
   | {
       type: 'ALL_CHUNKS_EXPORTED';
