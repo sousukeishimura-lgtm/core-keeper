@@ -54,12 +54,15 @@ import {
   ServerToClientMessage,
   computeOnlinePlayerCombatStats,
   finiteOr,
+  isUnsupportedOnlinePlaceable,
+  sanitizeActiveFoodBuff,
   sanitizeChatText,
   sanitizeChestLabel,
   sanitizeEquipmentLoadoutShared,
   sanitizeInventorySlotShared,
   sanitizeStringArray,
 } from '../shared/protocol';
+export { isUnsupportedOnlinePlaceable };
 import {
   ALL_BOSSES,
   ALL_RECIPES,
@@ -292,6 +295,8 @@ export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventor
     new Set(sanitizeStringArray(obj.consumedPermanentHpIds)),
   ).slice(0, 64);
 
+  const activeFoodBuff = sanitizeActiveFoodBuff(obj.activeFoodBuff);
+
   return {
     hotbar,
     inventory,
@@ -302,6 +307,7 @@ export function sanitizeOnlineInventoryState(raw: unknown): OnlinePlayerInventor
     blocksPlaced,
     permanentMaxHpBonus,
     consumedPermanentHpIds,
+    ...(activeFoodBuff ? { activeFoodBuff } : {}),
   };
 }
 
@@ -357,6 +363,9 @@ function cloneInventoryState(state: OnlinePlayerInventoryState): OnlinePlayerInv
     consumedPermanentHpIds: state.consumedPermanentHpIds
       ? [...state.consumedPermanentHpIds]
       : [],
+    activeFoodBuff: state.activeFoodBuff
+      ? { ...state.activeFoodBuff, buffs: { ...state.activeFoodBuff.buffs } }
+      : null,
   };
 }
 
@@ -571,6 +580,7 @@ export class WorldSimulation {
             rt.inputQueue.length = 0;
             rt.activeFoodBuff = null;
             rt.regenCarry = 0;
+            this.syncFoodBuffToInventoryState(rt);
           }
           this.dirtyPlayers.add(playerId);
         },
@@ -714,7 +724,14 @@ export class WorldSimulation {
     }
   }
 
+  private syncFoodBuffToInventoryState(rt: OnlinePlayerRuntime): void {
+    rt.inventoryState.activeFoodBuff = rt.activeFoodBuff
+      ? { ...rt.activeFoodBuff, buffs: { ...rt.activeFoodBuff.buffs } }
+      : null;
+  }
+
   private commitPlayerInventory(rt: OnlinePlayerRuntime, emitSync = true): void {
+    this.syncFoodBuffToInventoryState(rt);
     this.refreshPlayerDerivedCache(rt);
     rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
     this.dirtyPlayers.add(rt.record.playerId);
@@ -1132,12 +1149,15 @@ export class WorldSimulation {
       lastChatAtMs: 0,
       lastWarpAtMs: 0,
       lastRenameAtMs: 0,
-      activeFoodBuff: null,
+      activeFoodBuff: inventoryState.activeFoodBuff
+        ? { ...inventoryState.activeFoodBuff, buffs: { ...inventoryState.activeFoodBuff.buffs } }
+        : null,
       regenCarry: 0,
       combatView: null as unknown as OnlineCombatPlayerView,
       send,
     };
     runtime.combatView = this.createCombatView(runtime);
+    this.refreshPlayerDerivedCache(runtime);
 
     this.players.set(record.playerId, runtime);
     this.dirtyPlayers.add(record.playerId);
@@ -1153,7 +1173,7 @@ export class WorldSimulation {
       x: runtime.record.x,
       y: runtime.record.y,
       hp: runtime.record.hp,
-      maxHp: stats.maxHp,
+      maxHp: runtime.cachedCombatStats.maxHp,
       color: runtime.color,
       onlineCount: this.players.size,
       dead: runtime.record.hp <= 0,
@@ -1173,6 +1193,7 @@ export class WorldSimulation {
     const runtime = this.players.get(playerId);
     if (!runtime) return;
 
+    this.syncFoodBuffToInventoryState(runtime);
     runtime.record.inventoryJson = JSON.stringify(runtime.inventoryState);
     runtime.record.lastSeenAt = nowMs;
     this.repo.savePlayerImmediate(runtime.record);
@@ -1757,10 +1778,17 @@ export class WorldSimulation {
     requestedPower = 42,
     bareHand = false,
     nowMs = this.getMonotonicNowMs(),
+    actionSeq?: number,
   ): boolean {
     const runtime = this.players.get(playerId);
-    if (!runtime || runtime.record.hp <= 0) return false;
-    if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
+    const rejectMine = (): false => {
+      if (actionSeq !== undefined && runtime) {
+        runtime.send({ type: 'error', code: 'MINE_REJECTED', message: '', actionSeq });
+      }
+      return false;
+    };
+    if (!runtime || runtime.record.hp <= 0) return rejectMine();
+    if (!Number.isInteger(tx) || !Number.isInteger(ty)) return rejectMine();
 
     // C-3: Server-authoritative mining cooldown enforcement (rollback-safe)
     if (
@@ -1770,11 +1798,11 @@ export class WorldSimulation {
         runtime.mineCooldownDurationMs || ONLINE_DEFAULT_MINE_COOLDOWN_MS,
       )
     ) {
-      return false;
+      return rejectMine();
     }
 
     const dist = Math.hypot(tx + 0.5 - runtime.record.x, ty + 0.5 - runtime.record.y);
-    if (dist > ONLINE_MAX_INTERACT_REACH) return false;
+    if (dist > ONLINE_MAX_INTERACT_REACH) return rejectMine();
 
     void requestedPower;
     void bareHand;
@@ -1828,7 +1856,7 @@ export class WorldSimulation {
         ONLINE_PLAYER_RADIUS,
       )
     ) {
-      return false;
+      return rejectMine();
     }
     const result = applyMiningHit(
       tx,
@@ -1841,7 +1869,7 @@ export class WorldSimulation {
       this.greatBarrierUnlocked,
     );
 
-    if (!result.hit) return false;
+    if (!result.hit) return rejectMine();
 
     const mineCooldownMs =
       !effectiveBareHand && selDef?.attackCooldownMs
@@ -1856,16 +1884,14 @@ export class WorldSimulation {
 
     let shouldEmitInvSync = false;
     if (!result.resisted) {
-      // Server-side tool durability consumption & loot persistence
+      // Server-side tool durability consumption & loot persistence (inventory_sync is single source of truth)
       if (!effectiveBareHand && selSlot && selDef?.category === 'tool' && typeof selDef.miningDamage === 'number') {
-        const wasAlive = (selSlot.durability ?? 0) > 0;
         consumeSlotDurability(selSlot, 1);
-        if (wasAlive && selSlot.durability !== undefined && selSlot.durability <= 0) {
-          shouldEmitInvSync = true;
-        }
+        shouldEmitInvSync = true;
       }
       if (result.destroyed) {
         runtime.inventoryState.tilesMined += 1;
+        shouldEmitInvSync = true;
         const dirId = makeDirContainerId(tx, ty);
         if (this.tileDirs.has(dirId)) {
           this.unindexTileDir(dirId);
@@ -1912,7 +1938,6 @@ export class WorldSimulation {
             rem = addItemToSlots(runtime.inventoryState.inventory, drop.itemId, rem);
           }
           if (rem > 0) {
-            shouldEmitInvSync = true;
             this.combat.spawnWorldDrop(tx + 0.5, ty + 0.5, drop.itemId, rem);
           }
         }
@@ -1939,6 +1964,7 @@ export class WorldSimulation {
         maxHp: result.maxHp,
         drops: isActor && result.drops.length > 0 ? result.drops : undefined,
         xpGained: isActor && result.xpGained > 0 ? result.xpGained : undefined,
+        ...(isActor && actionSeq !== undefined ? { actionSeq } : {}),
       });
     }
     return true;
@@ -1956,6 +1982,16 @@ export class WorldSimulation {
     if (!runtime || runtime.record.hp <= 0) return false;
     if (!Number.isInteger(tx) || !Number.isInteger(ty)) return false;
     if (typeof itemId !== 'string' || itemId.length === 0 || itemId.length > 64) return false;
+
+    const unsupportedCheck = isUnsupportedOnlinePlaceable(itemId);
+    if (unsupportedCheck.unsupported) {
+      runtime.send({
+        type: 'error',
+        code: 'UNSUPPORTED_ONLINE_DEVICE',
+        message: unsupportedCheck.reason ?? 'この設備はオンラインモードでは設置できません',
+      });
+      return false;
+    }
 
     // C-3: Server-authoritative placement cooldown enforcement (rollback-safe)
     if (
@@ -2372,7 +2408,9 @@ export class WorldSimulation {
     rt.dashActiveSec = 0;
     rt.activeFoodBuff = null;
     rt.regenCarry = 0;
+    this.syncFoodBuffToInventoryState(rt);
     this.refreshPlayerDerivedCache(rt);
+    rt.record.inventoryJson = JSON.stringify(rt.inventoryState);
     rt.invulnSec = ONLINE_RESPAWN_INVULN_SEC;
     rt.teleportEpoch += 1;
     rt.moveTimeCreditSec = SERVER_TICK_DT;
@@ -2405,7 +2443,7 @@ export class WorldSimulation {
 
   private findSafeLandingPosition(baseX: number, baseY: number): { x: number; y: number } {
     const tileLookup = (tx: number, ty: number) => this.getTile(tx, ty);
-    if (canOccupyShared(baseX, baseY, tileLookup, ONLINE_PLAYER_RADIUS)) {
+    if (canOccupyShared(baseX, baseY, tileLookup, ONLINE_PLAYER_RADIUS, () => true)) {
       return { x: baseX, y: baseY };
     }
     const offsets: readonly [number, number][] = [
@@ -2422,7 +2460,7 @@ export class WorldSimulation {
       for (const [ox, oy] of offsets) {
         const cx = baseX + ox * ring;
         const cy = baseY + oy * ring;
-        if (canOccupyShared(cx, cy, tileLookup, ONLINE_PLAYER_RADIUS)) {
+        if (canOccupyShared(cx, cy, tileLookup, ONLINE_PLAYER_RADIUS, () => true)) {
           return { x: cx, y: cy };
         }
       }
@@ -2640,7 +2678,9 @@ export class WorldSimulation {
         runtime.activeFoodBuff.remainingSec -= SERVER_TICK_DT;
         if (runtime.activeFoodBuff.remainingSec <= 0) {
           runtime.activeFoodBuff = null;
+          this.syncFoodBuffToInventoryState(runtime);
           this.refreshPlayerDerivedCache(runtime);
+          this.dirtyPlayers.add(runtime.record.playerId);
         } else {
           const regen = Math.max(0, Math.min(100, runtime.activeFoodBuff.buffs.hpRegenPerSec ?? 0));
           if (regen > 0 && runtime.record.hp < runtime.cachedCombatStats.maxHp) {
@@ -2728,6 +2768,7 @@ export class WorldSimulation {
             { moveX, moveY, dt: stepDt, speed },
             tileLookup,
             ONLINE_PLAYER_RADIUS,
+            () => true,
           );
           runtime.record.x = res.x;
           runtime.record.y = res.y;
@@ -2756,6 +2797,7 @@ export class WorldSimulation {
             },
             tileLookup,
             ONLINE_PLAYER_RADIUS,
+            () => true,
           );
           runtime.record.x = res.x;
           runtime.record.y = res.y;
@@ -2794,6 +2836,7 @@ export class WorldSimulation {
             runtime.activeFoodBuff = null;
             runtime.regenCarry = 0;
             runtime.inputQueue.length = 0;
+            this.syncFoodBuffToInventoryState(runtime);
           }
           runtime.lavaDamageCooldownSec = ONLINE_LAVA_INTERVAL_SEC;
           runtime.invulnSec = Math.max(runtime.invulnSec, 0.35);
@@ -3119,6 +3162,8 @@ export class WorldSimulation {
     for (const pid of this.dirtyPlayers) {
       const runtime = this.players.get(pid);
       if (runtime) {
+        this.syncFoodBuffToInventoryState(runtime);
+        runtime.record.inventoryJson = JSON.stringify(runtime.inventoryState);
         runtime.record.lastSeenAt = nowMs;
         playersToSave.push(runtime.record);
       }

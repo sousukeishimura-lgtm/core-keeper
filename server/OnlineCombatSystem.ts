@@ -550,7 +550,7 @@ export class OnlineCombatSystem {
   }
 
   private canEnemyOccupy(wx: number, wy: number, radius: number): boolean {
-    return canOccupyShared(wx, wy, (tx, ty) => this.host.getLoadedTileFast(tx, ty), radius);
+    return canOccupyShared(wx, wy, (tx, ty) => this.host.getLoadedTileFast(tx, ty), radius, () => true);
   }
 
   private findNearestPlayer(x: number, y: number, players: OnlineCombatPlayerView[]) {
@@ -886,8 +886,7 @@ export class OnlineCombatSystem {
       const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
       if (
         cell === 0 ||
-        getWallId(cell) !== WallId.None ||
-        getOverlayId(cell) === OverlayId.ElectricDoor
+        getWallId(cell) !== WallId.None
       ) {
         this.projectiles.splice(i, 1);
         continue;

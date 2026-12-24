@@ -195,6 +195,9 @@ import {
   OnlineSlotRef,
   RemotePlayerSnapshot,
   ServerToClientMessage,
+  computeOnlineDisplayAttack,
+  isUnsupportedOnlinePlaceable,
+  sanitizeActiveFoodBuff,
 } from '../../shared/protocol';
 import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/appearance';
 import { isBlockingPlaceableItem, isSpawnProtectedTile } from '../../shared/collision';
@@ -203,6 +206,50 @@ const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = 5.4;
 const PLAYER_RADIUS = 0.28;
 const WORLD_ID = 'default';
+
+export const ONLINE_MINE_TOOL_TTL_MS = 2000;
+
+export interface PendingOnlineMineTool {
+  actionSeq: number;
+  tx: number;
+  ty: number;
+  itemId: string;
+  hotbarIndex: number;
+  sentAtMs: number;
+}
+
+export function pruneExpiredMineTools(
+  list: PendingOnlineMineTool[],
+  nowMs: number,
+  ttlMs = ONLINE_MINE_TOOL_TTL_MS,
+): number {
+  let removed = 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (nowMs - list[i].sentAtMs > ttlMs || list[i].sentAtMs > nowMs + ttlMs) {
+      list.splice(i, 1);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+export function resolveMineToolEntry(
+  list: PendingOnlineMineTool[],
+  match: { actionSeq?: number; tx?: number; ty?: number },
+  nowMs: number,
+  ttlMs = ONLINE_MINE_TOOL_TTL_MS,
+): PendingOnlineMineTool | null {
+  pruneExpiredMineTools(list, nowMs, ttlMs);
+  let idx = -1;
+  if (typeof match.actionSeq === 'number') {
+    idx = list.findIndex((e) => e.actionSeq === match.actionSeq);
+  } else if (typeof match.tx === 'number' && typeof match.ty === 'number') {
+    idx = list.findIndex((e) => e.tx === match.tx && e.ty === match.ty);
+  }
+  if (idx < 0) return null;
+  const [entry] = list.splice(idx, 1);
+  return entry;
+}
 
 export type SlotLocationRef =
   | { container: 'hotbar'; index: number }
@@ -437,7 +484,8 @@ export class GameEngine {
   private onlineVisualErrorX = 0;
   private onlineVisualErrorY = 0;
   private onlinePlaceCooldownUntilMs = 0;
-  private pendingOnlineMineTools: { tx: number; ty: number; itemId: string; hotbarIndex: number }[] = [];
+  private pendingOnlineMineTools: PendingOnlineMineTool[] = [];
+  private nextOnlineMineActionSeq = 1;
   private pendingOnlineCraftRecipeIds: string[] = [];
   private pendingOnlineDash = false;
   private onlineDashPreInvuln: number | null = null;
@@ -1889,7 +1937,7 @@ export class GameEngine {
         this.onlineSelfArmor = null;
         this.onlineSelfBlockReduction = null;
         this.onlineSelfMoveSpeedMult = 1;
-        this.player.activeFoodBuff = null;
+        this.player.activeFoodBuff = sanitizeActiveFoodBuff(msg.inventoryState?.activeFoodBuff);
         this.onlineLastBlockSent = false;
         this.player.blocking = false;
         if (this.onlineSelfDead) {
@@ -1907,6 +1955,7 @@ export class GameEngine {
           this.player.consumedPermanentHpIds = [
             ...(msg.inventoryState.consumedPermanentHpIds ?? []),
           ];
+          this.invalidatePlayerStats();
           this.invalidateHeavyHudCache();
         }
         this.predictionBuffer.reset();
@@ -1974,53 +2023,28 @@ export class GameEngine {
         const isSelf = msg.actorId === this.onlinePlayerId;
         const chipHex = prevWallDef?.baseHex ?? '#d97706';
 
-        // Critical-1: Consume tool durability for matching self mining action
-        const consumeMatchedMineTool = (): void => {
-          const pendingIdx = this.pendingOnlineMineTools.findIndex(
-            (e) => e.tx === msg.tx && e.ty === msg.ty,
+        // P4-09: Acknowledge matching pending mine tool by actionSeq (with coord fallback + TTL prune).
+        // Server inventory_sync is authoritative for durability & drops (P2-08); do not mutate slots here.
+        const acknowledgeMatchedMineTool = (): void => {
+          resolveMineToolEntry(
+            this.pendingOnlineMineTools,
+            { actionSeq: msg.actionSeq, tx: msg.tx, ty: msg.ty },
+            performance.now(),
           );
-          let targetSlot: InventorySlot | null = null;
-          if (pendingIdx >= 0) {
-            const [entry] = this.pendingOnlineMineTools.splice(pendingIdx, 1);
-            const candidate = this.player.hotbar[entry.hotbarIndex];
-            if (candidate && candidate.itemId === entry.itemId) {
-              targetSlot = candidate;
-            }
-          }
-          if (!targetSlot) {
-            const selSlot = this.player.hotbar[this.player.selectedHotbarIndex];
-            const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
-            if (selSlot && selDef?.category === 'tool' && typeof selDef.miningDamage === 'number') {
-              targetSlot = selSlot;
-            }
-          }
-          if (targetSlot) {
-            const wasAlive = (targetSlot.durability ?? 1) > 0;
-            consumeSlotDurability(targetSlot, 1);
-            if (wasAlive && targetSlot.durability === 0) {
-              const toolName = getItemDef(targetSlot.itemId)?.name ?? 'ツール';
-              this.showToast(`${toolName}が破損しました (修理・交換してください)`);
-            }
-          }
         };
 
         if (msg.resisted) {
           if (isSelf) {
-            const pendingIdx = this.pendingOnlineMineTools.findIndex(
-              (e) => e.tx === msg.tx && e.ty === msg.ty,
-            );
-            if (pendingIdx >= 0) {
-              this.pendingOnlineMineTools.splice(pendingIdx, 1);
-            }
+            acknowledgeMatchedMineTool();
             this.audio.playMineHit(1, true, dx);
             this.renderer.spawnParticles(msg.tx + 0.5, 0.55, msg.ty + 0.5, '#94a3b8', 4, 2.2);
             this.renderer.spawnFloatingText(msg.tx + 0.5, 1.1, msg.ty + 0.5, '弾かれた', 'resisted');
           }
         } else if (msg.destroyed) {
           if (isSelf) {
-            consumeMatchedMineTool();
-            this.player.tilesMined += 1;
-            // H-1: Award authoritative mining drops and XP to the actor
+            acknowledgeMatchedMineTool();
+            // H-1: Award authoritative mining XP and visual drop feedback to the actor.
+            // Inventory additions & tilesMined are synced authoritatively via inventory_sync (P2-08).
             if (typeof msg.xpGained === 'number' && msg.xpGained > 0) {
               this.grantSkillXp('mining', msg.xpGained);
             }
@@ -2031,10 +2055,6 @@ export class GameEngine {
               const labels: string[] = [];
               for (const drop of msg.drops) {
                 if (!drop || typeof drop.itemId !== 'string' || !(drop.count > 0)) continue;
-                const rem = addItemToSlots(this.player.hotbar, drop.itemId, drop.count);
-                if (rem > 0) {
-                  addItemToSlots(this.player.inventory, drop.itemId, rem);
-                }
                 const def = getItemDef(drop.itemId);
                 if (def) labels.push(`${def.name} ×${drop.count}`);
               }
@@ -2060,7 +2080,7 @@ export class GameEngine {
           this.emitHud(true);
         } else if (msg.damaged) {
           if (isSelf) {
-            consumeMatchedMineTool();
+            acknowledgeMatchedMineTool();
             this.renderer.addCameraTrauma(0.1);
             this.emitHud(true);
           }
@@ -2190,6 +2210,7 @@ export class GameEngine {
             msg.self.lastProcessedSeq,
             (tx, ty) => this.getLoadedTileFast(tx, ty),
             1.0,
+            () => true,
           );
           if (reconciled.snapped) {
             this.onlinePrevX = reconciled.x;
@@ -2404,6 +2425,9 @@ export class GameEngine {
         if (msg.inventoryState.consumedPermanentHpIds !== undefined) {
           this.player.consumedPermanentHpIds = [...msg.inventoryState.consumedPermanentHpIds];
         }
+        if (msg.inventoryState.activeFoodBuff !== undefined) {
+          this.player.activeFoodBuff = sanitizeActiveFoodBuff(msg.inventoryState.activeFoodBuff);
+        }
         this.invalidatePlayerStats();
         const stats = this.getPlayerStats();
         this.player.maxHp = stats.maxHp;
@@ -2502,6 +2526,16 @@ export class GameEngine {
         break;
       }
       case 'error': {
+        if (typeof msg.actionSeq === 'number') {
+          resolveMineToolEntry(
+            this.pendingOnlineMineTools,
+            { actionSeq: msg.actionSeq },
+            performance.now(),
+          );
+        }
+        if (msg.code === 'MINE_REJECTED' && !msg.message) {
+          break;
+        }
         this.showToast(`サーバー通知: ${msg.message}`);
         break;
       }
@@ -5037,6 +5071,7 @@ export class GameEngine {
           LOGIC_DT,
           stepSpeed,
           (tx, ty) => this.getLoadedTileFast(tx, ty),
+          () => true,
         );
         const sent = this.netClient.send({
           type: 'input',
@@ -6218,15 +6253,20 @@ export class GameEngine {
         this.showToast('プレイヤーが乗っている橋は破壊できません');
         return;
       }
+      const nowMs = performance.now();
+      pruneExpiredMineTools(this.pendingOnlineMineTools, nowMs);
+      const actionSeq = this.nextOnlineMineActionSeq++;
       if (!isBareHand && slot) {
         if (this.pendingOnlineMineTools.length >= 16) {
           this.pendingOnlineMineTools.shift();
         }
         this.pendingOnlineMineTools.push({
+          actionSeq,
           tx,
           ty,
           itemId: slot.itemId,
           hotbarIndex: this.player.selectedHotbarIndex,
+          sentAtMs: nowMs,
         });
       }
       this.netClient.send({
@@ -6235,6 +6275,7 @@ export class GameEngine {
         ty,
         power: miningDmg,
         bareHand: isBareHand,
+        actionSeq,
       });
       return;
     }
@@ -6516,6 +6557,13 @@ export class GameEngine {
     if (this.playMode === 'online') {
       if (this.onlineStatus !== 'connected') {
         if (!options.silentFail) this.showToast('サーバーへ接続中です');
+        return false;
+      }
+      const unsupportedCheck = isUnsupportedOnlinePlaceable(item.id);
+      if (unsupportedCheck.unsupported) {
+        if (!options.silentFail) {
+          this.showToast(unsupportedCheck.reason ?? `${item.name}はオンラインモードでは現在配置できません`);
+        }
         return false;
       }
       const nowMs = performance.now();
@@ -6999,7 +7047,14 @@ export class GameEngine {
         this.playMode === 'online' && this.onlineSelfArmor !== null
           ? Math.round(this.onlineSelfArmor)
           : stats.armor,
-      attackTotal: stats.weaponDamage,
+      attackTotal:
+        this.playMode === 'online'
+          ? computeOnlineDisplayAttack(
+              this.player.hotbar,
+              this.player.selectedHotbarIndex,
+              this.player.activeFoodBuff,
+            )
+          : stats.weaponDamage,
       miningPowerTotal,
       blockReductionPct:
         this.playMode === 'online' && this.onlineSelfBlockReduction !== null
@@ -7009,7 +7064,7 @@ export class GameEngine {
       hunger: Math.round(this.player.hunger),
       maxHunger: Math.round(this.player.maxHunger),
       wellFedThreshold: stats.wellFedThreshold,
-      hungerDamagePct: stats.hungerDamagePct,
+      hungerDamagePct: this.playMode === 'online' ? 0 : stats.hungerDamagePct,
       permanentMaxHpBonus: this.player.permanentMaxHpBonus,
       ancientCoins: this.cachedAncientCoins,
       skills: this.cachedSkillsSnapshot,

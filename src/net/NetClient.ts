@@ -72,12 +72,40 @@ export function saveStoredOnlineIdentity(
   }
 }
 
+export interface NetClientOptions {
+  createWebSocket?: (url: string) => WebSocket;
+  rng?: () => number;
+  setTimeoutFn?: (fn: () => void, ms: number) => number;
+  clearTimeoutFn?: (id: number) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => number;
+  clearIntervalFn?: (id: number) => void;
+  url?: string;
+}
+
+export const PERMANENT_CLOSE_CODES = new Set<number>([4001, 4003]);
+
+export function isPermanentCloseCode(code: number): boolean {
+  return PERMANENT_CLOSE_CODES.has(code);
+}
+
+/**
+ * Exponential backoff (1s -> 2s -> 4s -> 8s) with ±25% jitter to prevent thundering herds.
+ */
+export function computeReconnectDelayMs(attempt: number, rng: () => number = Math.random): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const base = Math.min(8000, 1000 * Math.pow(2, Math.min(3, safeAttempt - 1)));
+  const raw = rng();
+  const r = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5;
+  return Math.round(base * (0.75 + r * 0.5));
+}
+
 /**
  * Browser WebSocket client with localStorage persistent reconnect tokens
  * (?profile=<name> multi-window switching) and bounded exponential-backoff reconnection.
  */
 export class NetClient {
   private readonly callbacks: NetClientCallbacks;
+  private readonly options: NetClientOptions;
   private readonly profile: string | null;
 
   private ws: WebSocket | null = null;
@@ -90,8 +118,9 @@ export class NetClient {
   private pingTimer: number | null = null;
   private lastMessageAtMs = 0;
 
-  constructor(callbacks: NetClientCallbacks) {
+  constructor(callbacks: NetClientCallbacks, options: NetClientOptions = {}) {
     this.callbacks = callbacks;
+    this.options = options;
     this.profile = resolveOnlineProfileName();
     const stored = loadStoredOnlineIdentity(this.profile);
     if (stored) {
@@ -110,6 +139,10 @@ export class NetClient {
 
   public getSavedNickname(): string {
     return this.nickname;
+  }
+
+  public getReconnectAttempt(): number {
+    return this.reconnectAttempt;
   }
 
   public connect(requestedNickname?: string): void {
@@ -154,7 +187,7 @@ export class NetClient {
   }
 
   public send(msg: ClientToServerMessage): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.ws || this.ws.readyState !== 1) {
       return false;
     }
     if (msg.type === 'input' && this.ws.bufferedAmount > NET_INPUT_BACKPRESSURE_BYTES) {
@@ -169,25 +202,28 @@ export class NetClient {
   }
 
   private openSocket(): void {
-    if (typeof window === 'undefined') return;
+    if (!this.options.createWebSocket && typeof window === 'undefined') return;
     this.detachAndCloseSocket();
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws`;
-    const ws = new WebSocket(url);
+    const url =
+      this.options.url ??
+      `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
+    const ws = this.options.createWebSocket ? this.options.createWebSocket(url) : new WebSocket(url);
     this.ws = ws;
     this.lastMessageAtMs = Date.now();
 
+    const setIntervalFn =
+      this.options.setIntervalFn ?? ((fn: () => void, ms: number) => window.setInterval(fn, ms));
+
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      this.reconnectAttempt = 0;
       this.lastMessageAtMs = Date.now();
       this.send({
         type: 'auth',
         nickname: this.nickname || undefined,
         token: this.token || undefined,
       });
-      this.pingTimer = window.setInterval(() => {
+      this.pingTimer = setIntervalFn(() => {
         if (this.ws !== ws) return;
         // Detect silently dropped TCP connections behind NAT/proxies
         if (Date.now() - this.lastMessageAtMs > 45_000) {
@@ -218,6 +254,7 @@ export class NetClient {
       const msg = parsed as ServerToClientMessage;
 
       if (msg.type === 'welcome') {
+        this.reconnectAttempt = 0;
         if (typeof msg.token === 'string' && msg.token.length >= 16) {
           this.token = msg.token;
         }
@@ -243,13 +280,17 @@ export class NetClient {
         this.setStatus('disconnected');
         return;
       }
-      // Close code 4001: session was intentionally displaced by a newer tab/connection.
-      // Do NOT auto-reconnect or the two tabs will kick each other in an infinite loop.
-      if (event.code === 4001) {
+      // Permanent close codes (4001: displaced by newer tab, 4003: account creation rate-limited).
+      // Do NOT auto-reconnect to avoid infinite kick or retry storms.
+      if (isPermanentCloseCode(event.code)) {
         this.manualDisconnect = true;
         this.reconnectAttempt = 0;
         this.setStatus('disconnected');
-        this.callbacks.onKicked?.(event.reason || '別のタブから同じプロフィールで接続されました');
+        const fallbackReason =
+          event.code === 4003
+            ? 'アカウント作成の回数上限に達しました。しばらくお待ちください'
+            : '別のタブから同じプロフィールで接続されました';
+        this.callbacks.onKicked?.(event.reason || fallbackReason);
         return;
       }
       this.scheduleReconnect();
@@ -262,9 +303,11 @@ export class NetClient {
 
   private scheduleReconnect(): void {
     this.reconnectAttempt++;
-    const delayMs = Math.min(8000, 1000 * Math.pow(2, Math.min(3, this.reconnectAttempt - 1)));
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, this.options.rng);
+    const setTimeoutFn =
+      this.options.setTimeoutFn ?? ((fn: () => void, ms: number) => window.setTimeout(fn, ms));
     this.setStatus('reconnecting');
-    this.reconnectTimer = window.setTimeout(() => {
+    this.reconnectTimer = setTimeoutFn(() => {
       this.reconnectTimer = null;
       if (!this.manualDisconnect) {
         this.openSocket();
@@ -273,12 +316,14 @@ export class NetClient {
   }
 
   private clearTimers(): void {
+    const clearTimeoutFn = this.options.clearTimeoutFn ?? ((id: number) => window.clearTimeout(id));
+    const clearIntervalFn = this.options.clearIntervalFn ?? ((id: number) => window.clearInterval(id));
     if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
+      clearTimeoutFn(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
+      clearIntervalFn(this.pingTimer);
       this.pingTimer = null;
     }
   }

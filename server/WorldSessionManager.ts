@@ -373,6 +373,10 @@ export class WorldSessionManager {
     if (msg.type === 'mine') {
       if (!Number.isInteger(msg.tx) || !Number.isInteger(msg.ty)) return;
       const power = typeof msg.power === 'number' && Number.isFinite(msg.power) ? msg.power : 42;
+      const actionSeq =
+        typeof msg.actionSeq === 'number' && Number.isSafeInteger(msg.actionSeq) && msg.actionSeq >= 0
+          ? msg.actionSeq
+          : undefined;
       this.simulation.handleMine(
         session.playerId,
         msg.tx,
@@ -380,6 +384,7 @@ export class WorldSessionManager {
         power,
         Boolean(msg.bareHand),
         nowMs,
+        actionSeq,
       );
       return;
     }

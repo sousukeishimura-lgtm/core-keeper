@@ -1,5 +1,5 @@
 import { MINING_CONFIG, getItemDef } from '../src/data/registry';
-import type { ActiveBossHud, EnemyInstance, EnemyPolicy } from '../src/types/entity';
+import type { ActiveBossHud, ActiveFoodBuff, EnemyInstance, EnemyPolicy } from '../src/types/entity';
 import type {
   ChestEntity,
   CookedDishData,
@@ -54,6 +54,7 @@ export interface OnlinePlayerInventoryState {
   blocksPlaced: number;
   permanentMaxHpBonus?: number;
   consumedPermanentHpIds?: string[];
+  activeFoodBuff?: ActiveFoodBuff | null;
 }
 
 export interface SelfPlayerSnapshot {
@@ -203,6 +204,7 @@ export type ClientToServerMessage =
       ty: number;
       power?: number;
       bareHand?: boolean;
+      actionSeq?: number;
     }
   | {
       type: 'place';
@@ -282,6 +284,7 @@ export type ServerToClientMessage =
       maxHp?: number;
       drops?: { itemId: string; count: number }[];
       xpGained?: number;
+      actionSeq?: number;
     }
   | {
       type: 'state_snapshot';
@@ -328,6 +331,7 @@ export type ServerToClientMessage =
       type: 'error';
       code: string;
       message: string;
+      actionSeq?: number;
     };
 
 export function sanitizeNickname(raw: unknown): string {
@@ -558,4 +562,69 @@ export function computeOnlinePlayerCombatStats(
     permanentMaxHpBonus,
   };
 }
+
+export function sanitizeActiveFoodBuff(raw: unknown): ActiveFoodBuff | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ActiveFoodBuff>;
+  if (typeof obj.dishName !== 'string') return null;
+  const dishName = obj.dishName.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64);
+  if (!dishName) return null;
+  const remainingSec = finiteOr(obj.remainingSec, 0, 0, 3600);
+  const maxDurationSec = finiteOr(obj.maxDurationSec, 0, 0, 3600);
+  if (remainingSec <= 0 || maxDurationSec <= 0) return null;
+  const rawBuffs = (obj.buffs && typeof obj.buffs === 'object' ? obj.buffs : {}) as FoodBuffSpec;
+  const buffs: FoodBuffSpec = {};
+  if (rawBuffs.damagePct !== undefined) buffs.damagePct = finiteOr(rawBuffs.damagePct, 0, 0, 2.0);
+  if (rawBuffs.miningPct !== undefined) buffs.miningPct = finiteOr(rawBuffs.miningPct, 0, 0, 2.0);
+  if (rawBuffs.armorFlat !== undefined) buffs.armorFlat = finiteOr(rawBuffs.armorFlat, 0, 0, 80);
+  if (rawBuffs.moveSpeedPct !== undefined) buffs.moveSpeedPct = finiteOr(rawBuffs.moveSpeedPct, 0, 0, 1.0);
+  if (rawBuffs.critPct !== undefined) buffs.critPct = finiteOr(rawBuffs.critPct, 0, 0, 0.5);
+  if (rawBuffs.hpRegenPerSec !== undefined) buffs.hpRegenPerSec = finiteOr(rawBuffs.hpRegenPerSec, 0, 0, 25);
+  if (rawBuffs.durationSec !== undefined) buffs.durationSec = finiteOr(rawBuffs.durationSec, 0, 0, 3600);
+  const quality = obj.quality === 'rare' || obj.quality === 'epic' ? obj.quality : 'normal';
+  return {
+    dishName,
+    quality,
+    remainingSec: Math.min(remainingSec, maxDurationSec),
+    maxDurationSec,
+    buffs,
+  };
+}
+
+/**
+ * Matches OnlineCombatSystem.tryPlayerAttack damage math (no unmanaged local hunger bonus).
+ */
+export function computeOnlineDisplayAttack(
+  hotbar: (InventorySlot | null)[],
+  selectedHotbarIndex: number,
+  activeFoodBuff: ActiveFoodBuff | null,
+): number {
+  const idx = Math.max(0, Math.min(Math.max(0, hotbar.length - 1), Math.floor(selectedHotbarIndex || 0)));
+  const slot = hotbar[idx] ?? null;
+  const broken = Boolean(slot && slot.durability !== undefined && slot.durability <= 0);
+  const item = !broken && slot ? getItemDef(slot.itemId) : undefined;
+  const isWeapon = item?.category === 'weapon';
+  const baseDamage = isWeapon && item?.attackDamage ? Math.min(450, item.attackDamage) : 6;
+  const reinforceMult = isWeapon && slot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+  const foodMult = 1 + Math.max(0, Math.min(2.0, activeFoodBuff?.buffs.damagePct ?? 0));
+  return Math.max(1, Math.round(baseDamage * reinforceMult * foodMult));
+}
+
+/**
+ * Plan B (Unit 12a P2-14): Only decorative non-blocking `conveyor` is allowed online;
+ * all other automation devices, cooking_pot, and ranch devices are singleplayer-only.
+ */
+export function isUnsupportedOnlinePlaceable(itemId: string): { unsupported: boolean; reason?: string } {
+  const def = getItemDef(itemId);
+  if (!def) return { unsupported: false };
+  if (itemId === 'conveyor') return { unsupported: false };
+  if (def.category === 'automation' || def.category === 'ranch' || itemId === 'cooking_pot') {
+    return {
+      unsupported: true,
+      reason: 'この設備はオンラインモードでは設置できません（シングルプレイ専用）',
+    };
+  }
+  return { unsupported: false };
+}
+
 

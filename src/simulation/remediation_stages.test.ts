@@ -298,7 +298,7 @@ test('[M-1] Closed ElectricDoor blocks projectiles in CombatController and Onlin
   combat.stepProjectiles(0.1);
   assert.equal(combat.projectiles.length, 1, 'Open ElectricDoor must let projectiles pass');
 
-  // 2. OnlineCombatSystem blocks projectiles on ElectricDoor tiles
+  // 2. OnlineCombatSystem treats legacy ElectricDoor as always open (Unit 12a P2-14)
   const repo = new WorldRepository({ dbPath: ':memory:', enableCloudSync: false });
   const sim = new WorldSimulation(repo, 9904);
   try {
@@ -316,7 +316,11 @@ test('[M-1] Closed ElectricDoor blocks projectiles in CombatController and Onlin
       colorHex: '#fff',
     });
     sim.combat.step(0.1);
-    assert.equal(sim.combat.projectiles.length, 0, 'Online ElectricDoor must stop projectiles');
+    assert.equal(
+      sim.combat.projectiles.length,
+      1,
+      'Online legacy ElectricDoor is treated as always open and lets projectiles pass (Unit 12a P2-14)',
+    );
   } finally {
     repo.close();
   }
