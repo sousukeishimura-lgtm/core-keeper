@@ -168,6 +168,37 @@ export function getLampLightFactor(power: number): number {
   return 1.0;
 }
 
+export function hasItemMetadata(item: {
+  durability?: number;
+  maxDurability?: number;
+  reinforced?: boolean;
+  cookedData?: unknown;
+}): boolean {
+  return (
+    item.durability !== undefined ||
+    item.maxDurability !== undefined ||
+    Boolean(item.reinforced) ||
+    Boolean(item.cookedData)
+  );
+}
+
+export function extractPlainItemFromChest(
+  chest: ChestEntity,
+  filterItemId: string | null,
+): string | null {
+  for (let i = 0; i < chest.slots.length; i++) {
+    const s = chest.slots[i];
+    if (!s || s.count <= 0) continue;
+    if (hasItemMetadata(s)) continue;
+    if (filterItemId && s.itemId !== filterItemId) continue;
+    const id = s.itemId;
+    s.count--;
+    if (s.count <= 0) chest.slots[i] = null;
+    return id;
+  }
+  return null;
+}
+
 export interface AutomationTickContext {
   droppedItems: DroppedItem[];
   chests: Map<string, ChestEntity>;
@@ -1004,9 +1035,7 @@ export class AutomationSystem {
             !s ||
             (s.itemId === itemId &&
               maxStack > 1 &&
-              !s.cookedData &&
-              s.durability === undefined &&
-              !s.reinforced &&
+              !hasItemMetadata(s) &&
               s.count < maxStack),
         );
       }
@@ -1044,6 +1073,7 @@ export class AutomationSystem {
       for (let i = 0; i < pickupDrops.length; i++) {
         const drop = pickupDrops[i];
         if (drop.count <= 0) continue;
+        if (hasItemMetadata(drop)) continue;
         if (filter && drop.itemId !== filter) continue;
         if (!canAcceptAtDest(drop.itemId)) continue;
 
@@ -1108,7 +1138,7 @@ export class AutomationSystem {
     if (srcChest && srcChest !== targetChest && ctx.extractFromChest) {
       for (const slot of srcChest.slots) {
         if (!slot || slot.count <= 0) continue;
-        if (slot.cookedData || slot.durability !== undefined || slot.reinforced) continue;
+        if (hasItemMetadata(slot)) continue;
         if (filter && slot.itemId !== filter) continue;
         if (!canAcceptAtDest(slot.itemId)) continue;
         const extracted = ctx.extractFromChest(srcChest, slot.itemId);

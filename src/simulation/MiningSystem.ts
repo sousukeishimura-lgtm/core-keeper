@@ -1,12 +1,14 @@
 import { MINING_CONFIG, getGroundDef, getItemDef, getOverlayDef, getWallDef } from '../data/registry';
 import {
   ActiveWallDamage,
+  CELL_FLAG_PLAYER_PLACED,
   GroundId,
   OverlayId,
   WallId,
   getGroundId,
   getOverlayId,
   getWallId,
+  isCellPlayerPlaced,
   packCell,
   setCellDamageStage,
 } from '../types/world';
@@ -89,6 +91,71 @@ export function computeDamageStage(currentHp: number, maxHp: number): number {
   if (currentHp >= maxHp || maxHp <= 0) return 0;
   const ratio = 1 - currentHp / maxHp;
   return Math.min(4, Math.max(1, Math.ceil(ratio * 4)));
+}
+
+export const PLACED_FACILITY_OVERLAY_MAX_HP = 16;
+
+export function getRecipeCraftingXp(
+  recipe: { id: string; noCraftingXp?: boolean } | undefined,
+  craftedTimes = 1,
+): number {
+  if (!recipe || recipe.noCraftingXp) return 0;
+  const times = Math.max(1, Math.floor(craftedTimes));
+  return times <= 1 ? 3 : Math.min(40, times * 2);
+}
+
+export function isNaturalGlowMushroomHarvest(cell: number): boolean {
+  return getOverlayId(cell) === OverlayId.GlowMushroom && !isCellPlayerPlaced(cell);
+}
+
+export function getOverlayMaxHp(overlayId: OverlayId): number {
+  const ovDef = getOverlayDef(overlayId);
+  if (!ovDef) return 1;
+  if (
+    ovDef.isChest ||
+    ovDef.isStation ||
+    (ovDef.isAutomation && ovDef.blocksMovement) ||
+    overlayId === OverlayId.FeedingTrough ||
+    overlayId === OverlayId.HardenedSap
+  ) {
+    return PLACED_FACILITY_OVERLAY_MAX_HP;
+  }
+  return 1;
+}
+
+export function isPlayerOverlappingTile(
+  px: number,
+  py: number,
+  tx: number,
+  ty: number,
+  radius = 0.28,
+): boolean {
+  return (
+    Math.floor(px - radius) <= tx &&
+    Math.floor(px + radius) >= tx &&
+    Math.floor(py - radius) <= ty &&
+    Math.floor(py + radius) >= ty
+  );
+}
+
+export function isBridgeBlockedByPlayers(
+  cell: number,
+  tx: number,
+  ty: number,
+  players: ReadonlyArray<{ x: number; y: number; hp?: number }>,
+  radius = 0.28,
+): boolean {
+  if (getWallId(cell) !== WallId.None) return false;
+  const ovDef = getOverlayDef(getOverlayId(cell));
+  if (!ovDef?.isBridge) return false;
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (p.hp !== undefined && p.hp <= 0) continue;
+    if (isPlayerOverlappingTile(p.x, p.y, tx, ty, radius)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function getEffectiveWallMaxHp(wallId: WallId, greatBarrierUnlocked = false): number {
@@ -175,7 +242,8 @@ export function applyMiningHit(
           drops.push({ itemId: overlayDef.dropItemId, count: 1 });
         }
       }
-      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, (cell >>> 28) & 0x0f);
+      const clearedFlags = ((cell >>> 28) & 0x0f) & ~CELL_FLAG_PLAYER_PLACED;
+      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, clearedFlags);
       return {
         hit: true,
         effectiveDamage: eff,
@@ -233,18 +301,50 @@ export function applyMiningHit(
       };
     }
     if (overlayDef) {
+      const overlayMaxHp = getOverlayMaxHp(overlayId);
+      const eff = Math.max(1, Math.floor(miningDamage));
+      if (overlayMaxHp > 1) {
+        const existing = damageMap.get(key);
+        const prevHp =
+          existing && existing.maxHp === overlayMaxHp ? existing.currentHp : overlayMaxHp;
+        const remainingHp = Math.max(0, prevHp - eff);
+        if (remainingHp > 0) {
+          damageMap.set(key, {
+            tx,
+            ty,
+            currentHp: remainingHp,
+            maxHp: overlayMaxHp,
+            lastHitTime: nowSec,
+          });
+          const stage = computeDamageStage(remainingHp, overlayMaxHp);
+          return {
+            hit: true,
+            effectiveDamage: eff,
+            destroyed: false,
+            resisted: false,
+            xpGained: 0,
+            drops: [],
+            newCell: setCellDamageStage(cell, stage),
+            remainingHp,
+            maxHp: overlayMaxHp,
+            soundPitch: 1.05,
+          };
+        }
+        damageMap.delete(key);
+      }
       const drops = overlayDef.dropItemId ? [{ itemId: overlayDef.dropItemId, count: 1 }] : [];
-      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, (cell >>> 28) & 0x0f);
+      const clearedFlags = ((cell >>> 28) & 0x0f) & ~CELL_FLAG_PLAYER_PLACED;
+      const newCell = packCell(groundId, WallId.None, OverlayId.None, 0, clearedFlags);
       return {
         hit: true,
-        effectiveDamage: miningDamage,
+        effectiveDamage: eff,
         destroyed: true,
         resisted: false,
         xpGained: 0,
         drops,
         newCell,
         remainingHp: 0,
-        maxHp: 1,
+        maxHp: overlayMaxHp,
         soundPitch: 1.15,
       };
     }
@@ -311,6 +411,9 @@ export function tryPlaceItemAt(
   const flags = (cell >>> 28) & 0x0f;
   const groundDef = getGroundDef(groundId);
 
+  const placedFlags = flags | CELL_FLAG_PLAYER_PLACED;
+  const groundFlags = flags & ~CELL_FLAG_PLAYER_PLACED;
+
   // Bridge placement: allowed on Void/Chasm or Water, preserves underlying groundId
   if (item.category === 'bridge' && item.placeOverlayId) {
     if (
@@ -320,7 +423,7 @@ export function tryPlaceItemAt(
     ) {
       return {
         placed: true,
-        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, placedFlags),
         kind: 'bridge',
       };
     }
@@ -335,7 +438,7 @@ export function tryPlaceItemAt(
       }
       return {
         placed: true,
-        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, placedFlags),
         kind: item.category === 'chest' ? 'chest' : 'station',
       };
     }
@@ -355,7 +458,7 @@ export function tryPlaceItemAt(
       }
       return {
         placed: true,
-        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, placedFlags),
         kind: 'automation',
       };
     }
@@ -379,7 +482,7 @@ export function tryPlaceItemAt(
       }
       return {
         placed: true,
-        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, flags),
+        newCell: packCell(groundId, WallId.None, item.placeOverlayId, 0, placedFlags),
         kind: 'prop',
       };
     }
@@ -394,7 +497,7 @@ export function tryPlaceItemAt(
     if (groundId === GroundId.Void || groundId === GroundId.Water) {
       return {
         placed: true,
-        newCell: packCell(item.placeGroundId, WallId.None, OverlayId.None, 0, flags),
+        newCell: packCell(item.placeGroundId, WallId.None, OverlayId.None, 0, groundFlags),
         kind: 'ground',
       };
     }
@@ -404,7 +507,7 @@ export function tryPlaceItemAt(
       }
       return {
         placed: true,
-        newCell: packCell(groundId, item.placeWallId, OverlayId.None, 0, flags),
+        newCell: packCell(groundId, item.placeWallId, OverlayId.None, 0, placedFlags),
         kind: 'wall',
       };
     }

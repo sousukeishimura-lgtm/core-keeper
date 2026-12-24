@@ -4,6 +4,7 @@ import {
   getBiomeDef,
   getEnemyDef,
   getItemDef,
+  getOverlayDef,
   getWallDef,
 } from '../data/registry';
 import {
@@ -19,7 +20,7 @@ import {
   consumeSlotDurability,
   getActiveLoadout,
 } from '../simulation/InventorySystem';
-import { applyMiningHit } from '../simulation/MiningSystem';
+import { applyMiningHit, isBridgeBlockedByPlayers } from '../simulation/MiningSystem';
 import { MobSpawnSystem } from '../simulation/MobSpawnSystem';
 import { computeSkillBonuses, rollExtraOreDrops } from '../simulation/SurvivalSystem';
 import {
@@ -40,7 +41,14 @@ import {
 } from '../types/entity';
 import { FloatingTextKind } from '../renderer/FloatingTextOverlay';
 import { ItemDef } from '../types/item';
-import { ActiveWallDamage, WallId, WorldConfig, getWallId } from '../types/world';
+import {
+  ActiveWallDamage,
+  OverlayId,
+  WallId,
+  WorldConfig,
+  getOverlayId,
+  getWallId,
+} from '../types/world';
 
 export const MAX_ATTACK_TOKENS = 6;
 export const REGULAR_MOB_SPAWN_RADIUS_TILES = 56;
@@ -106,6 +114,7 @@ export interface CombatHostBridge {
   setHitstop: (sec: number) => void;
   spawnDrop: (drop: Omit<DroppedItem, 'id'>) => void;
   grantSkillXp: (skillId: SkillId, amount: number) => void;
+  onOverlayDestroyed?: (tx: number, ty: number, overlayId: OverlayId) => void;
   onPlayerDeath: () => void;
   onStateMutated: () => void;
   markMinimapDirty: () => void;
@@ -759,10 +768,17 @@ export class CombatController {
         if (dist > bomb.radius) continue;
         const cell = this.host.getTile(tx, ty);
         const wId = getWallId(cell);
-        if (wId === WallId.None) continue;
-        const wDef = getWallDef(wId);
-        if (!wDef || wDef.indestructible) continue;
-        if (wId === WallId.GreatBarrier && !greatBarrierUnlocked) continue;
+        const prevOvId = getOverlayId(cell);
+        if (wId === WallId.None && prevOvId === OverlayId.None) continue;
+        if (wId !== WallId.None) {
+          const wDef = getWallDef(wId);
+          if (!wDef || wDef.indestructible) continue;
+          if (wId === WallId.GreatBarrier && !greatBarrierUnlocked) continue;
+        } else {
+          if (prevOvId === OverlayId.CorePedestal) continue;
+          if (getOverlayDef(prevOvId)?.isBoulder) continue;
+          if (isBridgeBlockedByPlayers(cell, tx, ty, [player], PLAYER_RADIUS)) continue;
+        }
         const hitRes = applyMiningHit(
           tx,
           ty,
@@ -776,6 +792,9 @@ export class CombatController {
         if (hitRes.hit) {
           this.host.setTile(tx, ty, hitRes.newCell);
           if (hitRes.destroyed) {
+            if (prevOvId !== OverlayId.None) {
+              this.host.onOverlayDestroyed?.(tx, ty, prevOvId);
+            }
             brokenWalls += 1;
             player.tilesMined += 1;
             const extraOres = rollExtraOreDrops(hitRes.drops, skillBonuses.extraOreChance);

@@ -26,7 +26,7 @@
     { "id": 8, "key": "crystal", "name": "星光結晶の壁", "maxHp": 460, "miningResistance": 128, "dropItemId": "stone_block", "placeGroundId": 8, "atlasTop": 23, "atlasFront": 39, "baseHex": "#7c3aed", "accentHex": "#c084fc", "blocksLight": true, "soundPitch": 1.35 },
     { "id": 9, "key": "fossil", "name": "化石岩の壁", "maxHp": 560, "miningResistance": 156, "dropItemId": "stone_block", "placeGroundId": 9, "atlasTop": 24, "atlasFront": 40, "baseHex": "#786c58", "accentHex": "#a8987d", "blocksLight": true, "soundPitch": 1.18 },
     { "id": 10, "key": "obsidian", "name": "深淵の岩盤", "maxHp": 999999, "miningResistance": 999999, "dropItemId": null, "placeGroundId": 10, "atlasTop": 25, "atlasFront": 41, "baseHex": "#1e1b2e", "accentHex": "#6d28d9", "blocksLight": true, "indestructible": true, "soundPitch": 0.7 },
-    { "id": 11, "key": "wood", "name": "木の壁", "maxHp": 55, "miningResistance": 0, "dropItemId": "wood_log", "placeGroundId": 1, "atlasTop": 26, "atlasFront": 42, "baseHex": "#8a5a32", "accentHex": "#b87a46", "blocksLight": true, "soundPitch": 0.9 }
+    { "id": 11, "key": "wood", "name": "木の壁", "maxHp": 55, "miningResistance": 0, "dropItemId": "wood_wall", "placeGroundId": 1, "atlasTop": 26, "atlasFront": 42, "baseHex": "#8a5a32", "accentHex": "#b87a46", "blocksLight": true, "soundPitch": 0.9 }
   ],
   "overlays": [
     { "id": 0, "key": "none", "name": "なし", "dropItemId": null, "blocksMovement": false, "lightEmission": 0, "lightColor": [0, 0, 0], "atlasTile": 0, "baseHex": "#000000" },

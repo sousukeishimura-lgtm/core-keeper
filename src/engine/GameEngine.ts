@@ -20,7 +20,9 @@ import {
   AutomationSystem,
   AutomationTickContext,
   DIR_LABELS,
+  extractPlainItemFromChest,
   getLampLightFactor,
+  hasItemMetadata,
   oreToBoulderOverlay,
   overlayToDeviceKind,
   rotateDirCW,
@@ -75,6 +77,9 @@ import {
 import {
   applyMiningHit,
   computeMiningDamage,
+  getRecipeCraftingXp,
+  isBridgeBlockedByPlayers,
+  isNaturalGlowMushroomHarvest,
   tickWallRegeneration,
   tileDamageKey,
   tryPlaceItemAt,
@@ -424,6 +429,7 @@ export class GameEngine {
   private onlineVisualErrorY = 0;
   private onlinePlaceCooldownUntilMs = 0;
   private pendingOnlineMineTools: { tx: number; ty: number; itemId: string; hotbarIndex: number }[] = [];
+  private pendingOnlineCraftRecipeIds: string[] = [];
   private pendingOnlineDash = false;
   private localWorldDirtyAfterOnline = false;
   private cachedPlayerStats: ComputedPlayerStats | null = null;
@@ -489,6 +495,7 @@ export class GameEngine {
         this.droppedItems.push({ ...drop, id: this.nextDropId++ });
       },
       grantSkillXp: (skillId, amount) => this.grantSkillXp(skillId, amount),
+      onOverlayDestroyed: (tx, ty, overlayId) => this.handleOverlayDestroyed(tx, ty, overlayId),
       onPlayerDeath: () => this.setPhase('gameover'),
       onStateMutated: () => {
         this.markMetaDirty();
@@ -1516,6 +1523,7 @@ export class GameEngine {
     this.onlineVisualErrorY = 0;
     this.onlinePlaceCooldownUntilMs = 0;
     this.pendingOnlineMineTools = [];
+    this.pendingOnlineCraftRecipeIds = [];
     this.pendingOnlineDash = false;
     this.worldMap.clear();
     this.renderer.clearChunks();
@@ -1565,6 +1573,7 @@ export class GameEngine {
     this.automation.clear();
     this.openChestId = null;
     this.pendingOnlineMineTools = [];
+    this.pendingOnlineCraftRecipeIds = [];
     this.onlineVisualErrorX = 0;
     this.onlineVisualErrorY = 0;
     this.predictionBuffer.reset();
@@ -1813,6 +1822,7 @@ export class GameEngine {
         this.onlineVisualErrorY = 0;
         this.onlinePlaceCooldownUntilMs = 0;
         this.pendingOnlineMineTools = [];
+        this.pendingOnlineCraftRecipeIds = [];
         this.pendingOnlineDash = false;
         this.socketedCoreIds = new Set(msg.socketedCoreIds ?? []);
         this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
@@ -1967,7 +1977,7 @@ export class GameEngine {
             if (typeof msg.xpGained === 'number' && msg.xpGained > 0) {
               this.grantSkillXp('mining', msg.xpGained);
             }
-            if (prevOvId === OverlayId.GlowMushroom) {
+            if (isNaturalGlowMushroomHarvest(prevCell)) {
               this.grantSkillXp('farming', 2);
             }
             if (msg.drops && msg.drops.length > 0) {
@@ -2358,7 +2368,23 @@ export class GameEngine {
       case 'action_feedback': {
         if (msg.action === 'craft') {
           const times = Math.max(1, msg.craftedTimes ?? 1);
-          this.grantSkillXp('crafting', Math.min(40, times * (times > 1 ? 2 : 3)));
+          const pendingIdx = msg.itemId
+            ? this.pendingOnlineCraftRecipeIds.findIndex(
+                (rid) => RECIPE_DEFS.get(rid)?.outputItemId === msg.itemId,
+              )
+            : -1;
+          const matchedRecipe =
+            pendingIdx >= 0
+              ? RECIPE_DEFS.get(this.pendingOnlineCraftRecipeIds.splice(pendingIdx, 1)[0])
+              : undefined;
+          const craftXp = matchedRecipe
+            ? getRecipeCraftingXp(matchedRecipe as { id: string; noCraftingXp?: boolean }, times)
+            : msg.itemId === 'wood_wall' || msg.itemId === 'wood_wall_block'
+              ? 0
+              : Math.min(40, times * (times > 1 ? 2 : 3));
+          if (craftXp > 0) {
+            this.grantSkillXp('crafting', craftXp);
+          }
           this.audio.playCraftChime();
           const outName = msg.label ?? (msg.itemId ? getItemDef(msg.itemId)?.name ?? msg.itemId : 'アイテム');
           const verb = times > 1 ? '一括製作しました' : '製作しました';
@@ -3414,7 +3440,12 @@ export class GameEngine {
         recipeId,
         count: actualReq,
       });
-      if (!sent) {
+      if (sent) {
+        if (this.pendingOnlineCraftRecipeIds.length >= 32) {
+          this.pendingOnlineCraftRecipeIds.shift();
+        }
+        this.pendingOnlineCraftRecipeIds.push(recipeId);
+      } else {
         this.showToast('サーバーへ接続中です');
       }
       return;
@@ -3423,7 +3454,8 @@ export class GameEngine {
     if (batchCount <= 1) {
       const res = craftRecipe(recipe, this.player, nearbyChests, this.pouches);
       if (res.ok) {
-        this.grantSkillXp('crafting', 3);
+        const craftXp = getRecipeCraftingXp(recipe as { id: string; noCraftingXp?: boolean }, 1);
+        if (craftXp > 0) this.grantSkillXp('crafting', craftXp);
         this.invalidateHeavyHudCache();
         this.markMetaDirty();
         const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
@@ -3437,7 +3469,11 @@ export class GameEngine {
     }
     const res = craftRecipeBatch(recipe, batchCount, this.player, nearbyChests, this.pouches);
     if (res.ok && res.outputTotal > 0) {
-      this.grantSkillXp('crafting', Math.min(40, res.craftedTimes * 2));
+      const craftXp = getRecipeCraftingXp(
+        recipe as { id: string; noCraftingXp?: boolean },
+        res.craftedTimes,
+      );
+      if (craftXp > 0) this.grantSkillXp('crafting', craftXp);
       this.invalidateHeavyHudCache();
       this.markMetaDirty();
       const outName = getItemDef(recipe.outputItemId)?.name ?? recipe.outputItemId;
@@ -5050,11 +5086,11 @@ export class GameEngine {
       this.envDamageAccum = 0;
     }
 
-    // 2. Wall 5.0-second self-regeneration
+    // 2. Wall & facility overlay 5.0-second self-regeneration
     const healed = tickWallRegeneration(this.wallDamage, this.simTimeSec);
     for (const pos of healed) {
       const cell = this.getLoadedTileFast(pos.tx, pos.ty);
-      if (getWallId(cell) !== WallId.None) {
+      if (cell !== 0 && (getWallId(cell) !== WallId.None || getOverlayId(cell) !== OverlayId.None)) {
         this.setTile(pos.tx, pos.ty, setCellDamageStage(cell, 0));
       }
     }
@@ -5208,7 +5244,11 @@ export class GameEngine {
       actors: this.automationActorsBuffer,
       spawnDrop: (itemId, count, x, y) => {
         const existing = this.droppedItems.find(
-          (d) => d.itemId === itemId && Math.floor(d.x) === Math.floor(x) && Math.floor(d.y) === Math.floor(y),
+          (d) =>
+            d.itemId === itemId &&
+            !hasItemMetadata(d) &&
+            Math.floor(d.x) === Math.floor(x) &&
+            Math.floor(d.y) === Math.floor(y),
         );
         if (existing) {
           existing.count += count;
@@ -5226,18 +5266,7 @@ export class GameEngine {
         });
       },
       insertIntoChest: (chest, itemId, count) => addItemToSlots(chest.slots, itemId, count),
-      extractFromChest: (chest, filterItemId) => {
-        for (let i = 0; i < chest.slots.length; i++) {
-          const s = chest.slots[i];
-          if (!s || s.count <= 0) continue;
-          if (filterItemId && s.itemId !== filterItemId) continue;
-          const id = s.itemId;
-          s.count--;
-          if (s.count <= 0) chest.slots[i] = null;
-          return id;
-        }
-        return null;
-      },
+      extractFromChest: (chest, filterItemId) => extractPlainItemFromChest(chest, filterItemId),
       getWallAt: (tx, ty) => getWallId(this.getTile(tx, ty)),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
       breakWallAt: (tx, ty) => {
@@ -5951,6 +5980,134 @@ export class GameEngine {
     }
   }
 
+  private handleOverlayDestroyed(tx: number, ty: number, prevOvId: OverlayId): void {
+    if (prevOvId === OverlayId.None) return;
+    const skillBonuses = computeSkillBonuses(this.player.skills);
+
+    // Remove Phase 4 automation device, auto-furnace, or Phase 5 ranch furniture — spilling stored items safely
+    if (overlayToDeviceKind(prevOvId)) {
+      const dev = this.automation.getDevice(tx, ty);
+      if (dev?.kind === 'fish_trap' && dev.trapStorage) {
+        let totalFishQty = 0;
+        for (const [storedItemId, qty] of Object.entries(dev.trapStorage)) {
+          if (qty > 0) {
+            totalFishQty += qty;
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: storedItemId,
+              count: qty,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: (Math.random() - 0.5) * 1.8,
+              vy: (Math.random() - 0.5) * 1.8,
+              age: 0,
+            });
+          }
+        }
+        if (totalFishQty > 0) {
+          this.grantSkillXp('fishing', totalFishQty * 3);
+          const rareFish = rollRareFishBonus(skillBonuses.rareFishChance);
+          if (rareFish) {
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: rareFish.itemId,
+              count: rareFish.count,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: (Math.random() - 0.5) * 1.8,
+              vy: (Math.random() - 0.5) * 1.8,
+              age: 0,
+            });
+          }
+        }
+      }
+      this.automation.removeDevice(tx, ty);
+    } else if (prevOvId === OverlayId.Furnace) {
+      const furnace = this.automation.furnaces.get(tileKey(tx, ty));
+      if (furnace) {
+        if (furnace.inputOreId && furnace.inputCount > 0) {
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: furnace.inputOreId,
+            count: furnace.inputCount,
+            x: tx + 0.5,
+            y: ty + 0.5,
+            vx: (Math.random() - 0.5) * 1.8,
+            vy: (Math.random() - 0.5) * 1.8,
+            age: 0,
+          });
+        }
+        if (furnace.outputIngotId && furnace.outputCount > 0) {
+          this.droppedItems.push({
+            id: this.nextDropId++,
+            itemId: furnace.outputIngotId,
+            count: furnace.outputCount,
+            x: tx + 0.5,
+            y: ty + 0.5,
+            vx: (Math.random() - 0.5) * 1.8,
+            vy: (Math.random() - 0.5) * 1.8,
+            age: 0,
+          });
+        }
+      }
+      this.automation.unregisterFurnace(tx, ty);
+    } else if (prevOvId === OverlayId.FeedingTrough) {
+      const brokenTrough = this.cattleData.troughs.find((t) => t.tx === tx && t.ty === ty);
+      if (brokenTrough && brokenTrough.feedItemId && brokenTrough.count > 0) {
+        this.droppedItems.push({
+          id: this.nextDropId++,
+          itemId: brokenTrough.feedItemId,
+          count: brokenTrough.count,
+          x: tx + 0.5,
+          y: ty + 0.5,
+          vx: (Math.random() - 0.5) * 1.8,
+          vy: (Math.random() - 0.5) * 1.8,
+          age: 0,
+        });
+      }
+      this.cattleData.troughs = this.cattleData.troughs.filter((t) => !(t.tx === tx && t.ty === ty));
+    } else if (prevOvId === OverlayId.HardenedSap) {
+      this.cattleData.saps = this.cattleData.saps.filter((s) => !(s.tx === tx && s.ty === ty));
+    }
+
+    // If breaking a placed Wooden Chest, spill its stored contents with full metadata intact!
+    if (prevOvId === OverlayId.WoodenChest) {
+      const chestId = `chest_${tx}_${ty}`;
+      const chest = this.chests.get(chestId);
+      if (chest) {
+        for (const cSlot of chest.slots) {
+          if (cSlot) {
+            this.droppedItems.push({
+              id: this.nextDropId++,
+              itemId: cSlot.itemId,
+              count: cSlot.count,
+              x: tx + 0.5,
+              y: ty + 0.5,
+              vx: (Math.random() - 0.5) * 2.0,
+              vy: (Math.random() - 0.5) * 2.0,
+              age: 0,
+              ...(cSlot.durability !== undefined ? { durability: cSlot.durability } : {}),
+              ...(cSlot.maxDurability !== undefined ? { maxDurability: cSlot.maxDurability } : {}),
+              ...(cSlot.reinforced ? { reinforced: true } : {}),
+              ...(cSlot.cookedData
+                ? {
+                    cookedData: {
+                      ...cSlot.cookedData,
+                      ingredientIds: [...cSlot.cookedData.ingredientIds] as [string, string],
+                      permanentHpSourceIds: [...cSlot.cookedData.permanentHpSourceIds],
+                      buffs: { ...cSlot.cookedData.buffs },
+                    },
+                  }
+                : {}),
+            });
+          }
+        }
+        if (this.openChestId === chestId) this.openChestId = null;
+        this.chests.delete(chestId);
+      }
+    }
+  }
+
   private performMiningAt(tx: number, ty: number): void {
     const slot = this.player.hotbar[this.player.selectedHotbarIndex];
     const item = slot ? getItemDef(slot.itemId) : undefined;
@@ -5989,6 +6146,21 @@ export class GameEngine {
       if (loadedWall === WallId.None && (loadedOv === OverlayId.None || loadedOv === OverlayId.CorePedestal)) {
         return;
       }
+      if (
+        isBridgeBlockedByPlayers(
+          loadedCell,
+          tx,
+          ty,
+          [
+            { x: this.player.x, y: this.player.y, hp: this.player.hp },
+            ...this.remotePlayers.map((p) => ({ x: p.x, y: p.y })),
+          ],
+          ONLINE_PLAYER_RADIUS,
+        )
+      ) {
+        this.showToast('プレイヤーが乗っている橋は破壊できません');
+        return;
+      }
       if (!isBareHand && slot) {
         if (this.pendingOnlineMineTools.length >= 16) {
           this.pendingOnlineMineTools.shift();
@@ -6013,6 +6185,11 @@ export class GameEngine {
     const cell = this.getTile(tx, ty);
     const wallDef = getWallDef(getWallId(cell));
     const prevOvId = getOverlayId(cell);
+
+    if (isBridgeBlockedByPlayers(cell, tx, ty, [this.player], ONLINE_PLAYER_RADIUS)) {
+      this.showToast('乗っている橋は破壊できません');
+      return;
+    }
 
     // Kinetic Dynamo strike emits 1.0s pulse instead of breaking immediately when hit with weapon
     if (prevOvId === OverlayId.KineticDynamo && item?.category === 'weapon') {
@@ -6057,136 +6234,15 @@ export class GameEngine {
     if (result.xpGained > 0) {
       this.grantSkillXp('mining', result.xpGained);
     }
-    if (result.destroyed && prevOvId === OverlayId.GlowMushroom) {
+    const naturalGlowMushroom = isNaturalGlowMushroomHarvest(cell);
+    if (result.destroyed && naturalGlowMushroom) {
       this.grantSkillXp('farming', 2);
     }
 
     const chipHex = wallDef?.baseHex ?? '#d97706';
     if (result.destroyed) {
       const skillBonuses = computeSkillBonuses(this.player.skills);
-
-      // Remove Phase 4 automation device, auto-furnace, or Phase 5 ranch furniture — spilling stored items safely
-      if (overlayToDeviceKind(prevOvId)) {
-        const dev = this.automation.getDevice(tx, ty);
-        if (dev?.kind === 'fish_trap' && dev.trapStorage) {
-          let totalFishQty = 0;
-          for (const [storedItemId, qty] of Object.entries(dev.trapStorage)) {
-            if (qty > 0) {
-              totalFishQty += qty;
-              this.droppedItems.push({
-                id: this.nextDropId++,
-                itemId: storedItemId,
-                count: qty,
-                x: tx + 0.5,
-                y: ty + 0.5,
-                vx: (Math.random() - 0.5) * 1.8,
-                vy: (Math.random() - 0.5) * 1.8,
-                age: 0,
-              });
-            }
-          }
-          if (totalFishQty > 0) {
-            this.grantSkillXp('fishing', totalFishQty * 3);
-            const rareFish = rollRareFishBonus(skillBonuses.rareFishChance);
-            if (rareFish) {
-              this.droppedItems.push({
-                id: this.nextDropId++,
-                itemId: rareFish.itemId,
-                count: rareFish.count,
-                x: tx + 0.5,
-                y: ty + 0.5,
-                vx: (Math.random() - 0.5) * 1.8,
-                vy: (Math.random() - 0.5) * 1.8,
-                age: 0,
-              });
-            }
-          }
-        }
-        this.automation.removeDevice(tx, ty);
-      } else if (prevOvId === OverlayId.Furnace) {
-        const furnace = this.automation.furnaces.get(tileKey(tx, ty));
-        if (furnace) {
-          if (furnace.inputOreId && furnace.inputCount > 0) {
-            this.droppedItems.push({
-              id: this.nextDropId++,
-              itemId: furnace.inputOreId,
-              count: furnace.inputCount,
-              x: tx + 0.5,
-              y: ty + 0.5,
-              vx: (Math.random() - 0.5) * 1.8,
-              vy: (Math.random() - 0.5) * 1.8,
-              age: 0,
-            });
-          }
-          if (furnace.outputIngotId && furnace.outputCount > 0) {
-            this.droppedItems.push({
-              id: this.nextDropId++,
-              itemId: furnace.outputIngotId,
-              count: furnace.outputCount,
-              x: tx + 0.5,
-              y: ty + 0.5,
-              vx: (Math.random() - 0.5) * 1.8,
-              vy: (Math.random() - 0.5) * 1.8,
-              age: 0,
-            });
-          }
-        }
-        this.automation.unregisterFurnace(tx, ty);
-      } else if (prevOvId === OverlayId.FeedingTrough) {
-        const brokenTrough = this.cattleData.troughs.find((t) => t.tx === tx && t.ty === ty);
-        if (brokenTrough && brokenTrough.feedItemId && brokenTrough.count > 0) {
-          this.droppedItems.push({
-            id: this.nextDropId++,
-            itemId: brokenTrough.feedItemId,
-            count: brokenTrough.count,
-            x: tx + 0.5,
-            y: ty + 0.5,
-            vx: (Math.random() - 0.5) * 1.8,
-            vy: (Math.random() - 0.5) * 1.8,
-            age: 0,
-          });
-        }
-        this.cattleData.troughs = this.cattleData.troughs.filter((t) => !(t.tx === tx && t.ty === ty));
-      } else if (prevOvId === OverlayId.HardenedSap) {
-        this.cattleData.saps = this.cattleData.saps.filter((s) => !(s.tx === tx && s.ty === ty));
-      }
-
-      // If breaking a placed Wooden Chest, spill its stored contents with full metadata intact!
-      if (prevOvId === OverlayId.WoodenChest) {
-        const chestId = `chest_${tx}_${ty}`;
-        const chest = this.chests.get(chestId);
-        if (chest) {
-          for (const cSlot of chest.slots) {
-            if (cSlot) {
-              this.droppedItems.push({
-                id: this.nextDropId++,
-                itemId: cSlot.itemId,
-                count: cSlot.count,
-                x: tx + 0.5,
-                y: ty + 0.5,
-                vx: (Math.random() - 0.5) * 2.0,
-                vy: (Math.random() - 0.5) * 2.0,
-                age: 0,
-                ...(cSlot.durability !== undefined ? { durability: cSlot.durability } : {}),
-                ...(cSlot.maxDurability !== undefined ? { maxDurability: cSlot.maxDurability } : {}),
-                ...(cSlot.reinforced ? { reinforced: true } : {}),
-                ...(cSlot.cookedData
-                  ? {
-                      cookedData: {
-                        ...cSlot.cookedData,
-                        ingredientIds: [...cSlot.cookedData.ingredientIds] as [string, string],
-                        permanentHpSourceIds: [...cSlot.cookedData.permanentHpSourceIds],
-                        buffs: { ...cSlot.cookedData.buffs },
-                      },
-                    }
-                  : {}),
-              });
-            }
-          }
-          if (this.openChestId === chestId) this.openChestId = null;
-          this.chests.delete(chestId);
-        }
-      }
+      this.handleOverlayDestroyed(tx, ty, prevOvId);
 
       this.player.tilesMined += 1;
       this.audio.playWallBreak(result.soundPitch, dx);
@@ -6195,14 +6251,13 @@ export class GameEngine {
       this.hitstopSec = 0.032;
 
       const extraOres = rollExtraOreDrops(result.drops, skillBonuses.extraOreChance);
-      const harvestBonus =
-        prevOvId === OverlayId.GlowMushroom
-          ? rollHarvestBonusDrops(
-              'glow_mushroom',
-              skillBonuses.extraHarvestChance,
-              skillBonuses.rareHarvestChance,
-            )
-          : [];
+      const harvestBonus = naturalGlowMushroom
+        ? rollHarvestBonusDrops(
+            'glow_mushroom',
+            skillBonuses.extraHarvestChance,
+            skillBonuses.rareHarvestChance,
+          )
+        : [];
 
       for (const drop of [...result.drops, ...extraOres, ...harvestBonus]) {
         const ang = Math.random() * Math.PI * 2;

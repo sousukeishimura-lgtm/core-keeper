@@ -296,8 +296,30 @@ test('[P2-13] flushDirty defers dirty containers and deletions on chunks outside
     assert.equal(sim.handlePlace('p_c34', 34 * 16 + 4, 4, 'wooden_chest', 1, now), true);
 
     // Delete pre-existing chest on deferred chunk 33 via mining with a player positioned nearby
+    const minerInvJson = JSON.stringify({
+      hotbar: [
+        { itemId: 'copper_pickaxe', count: 1, durability: 180, maxDurability: 180 },
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+      ],
+      inventory: new Array(30).fill(null),
+      loadouts: [{}, {}, {}],
+      activeLoadoutIndex: 0,
+      selectedHotbarIndex: 0,
+      tilesMined: 0,
+      blocksPlaced: 0,
+      permanentMaxHpBonus: 0,
+      consumedPermanentHpIds: [],
+    });
     sim.attachPlayer(
-      makePlayerRecord('p_c33', 'Miner33', delTx + 0.5, delTy + 1.5, invJson),
+      makePlayerRecord('p_c33', 'Miner33', delTx + 0.5, delTy + 1.5, minerInvJson),
       'tok_c33',
       () => {},
     );

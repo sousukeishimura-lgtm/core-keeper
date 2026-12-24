@@ -259,6 +259,17 @@ export function isCellExplored(cell: number): boolean {
   return ((cell >>> 28) & 1) === 1;
 }
 
+export const CELL_FLAG_EXPLORED = 1 << 0; // bit 28
+export const CELL_FLAG_PLAYER_PLACED = 1 << 1; // bit 29 (verified unused)
+
+export function setCellPlayerPlaced(cell: number, placed = true): number {
+  return (placed ? cell | (1 << 29) : cell & ~(1 << 29)) >>> 0;
+}
+
+export function isCellPlayerPlaced(cell: number): boolean {
+  return ((cell >>> 29) & 1) === 1;
+}
+
 export function chunkKey(cx: number, cy: number): string {
   return `${cx},${cy}`;
 }

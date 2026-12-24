@@ -87,6 +87,7 @@ import {
 import {
   applyMiningHit,
   computeMiningDamage,
+  isBridgeBlockedByPlayers,
   tickWallRegeneration,
   tryPlaceItemAt,
 } from '../src/simulation/MiningSystem';
@@ -1769,6 +1770,21 @@ export class WorldSimulation {
       isBareHand: effectiveBareHand,
     });
     const cell = this.getTile(tx, ty);
+    if (
+      isBridgeBlockedByPlayers(
+        cell,
+        tx,
+        ty,
+        Array.from(this.players.values()).map((p) => ({
+          x: p.record.x,
+          y: p.record.y,
+          hp: p.record.hp,
+        })),
+        ONLINE_PLAYER_RADIUS,
+      )
+    ) {
+      return false;
+    }
     const result = applyMiningHit(
       tx,
       ty,
@@ -2746,11 +2762,11 @@ export class WorldSimulation {
       this.combat.step(SERVER_TICK_DT);
     }
 
-    // 2. Wall 5.0-second self-regeneration
+    // 2. Wall & facility overlay 5.0-second self-regeneration
     const healed = tickWallRegeneration(this.wallDamage, this.simTimeSec);
     for (const pos of healed) {
       const cell = this.getLoadedTileFast(pos.tx, pos.ty);
-      if (cell !== 0 && getWallId(cell) !== WallId.None) {
+      if (cell !== 0 && (getWallId(cell) !== WallId.None || getOverlayId(cell) !== OverlayId.None)) {
         const nextCell = setCellDamageStage(cell, 0);
         this.setTile(pos.tx, pos.ty, nextCell);
         this.broadcastTileDelta(pos.tx, pos.ty, {
