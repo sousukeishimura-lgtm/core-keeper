@@ -27,6 +27,7 @@ import {
   ONLINE_MIN_MINE_COOLDOWN_MS,
   ONLINE_MOVE_MAX_CREDIT_SEC,
   ONLINE_MOVE_MAX_STEP_PER_TICK_SEC,
+  ONLINE_NICKNAME_CHANGE_COOLDOWN_MS,
   ONLINE_PLACE_COOLDOWN_MS,
   ONLINE_PLAYER_RADIUS,
   ONLINE_PLAYER_SPEED,
@@ -434,6 +435,7 @@ export interface OnlinePlayerRuntime {
   attackCooldownUntilMs: number;
   lastChatAtMs: number;
   lastWarpAtMs: number;
+  lastRenameAtMs: number;
   activeFoodBuff: ActiveFoodBuff | null;
   regenCarry: number;
   combatView: OnlineCombatPlayerView;
@@ -1001,6 +1003,62 @@ export class WorldSimulation {
     return runtime;
   }
 
+  public renamePlayer(
+    playerId: string,
+    nickname: string,
+    rawToken: string,
+    nowMs = Date.now(),
+  ): { ok: boolean; remainSec?: number } {
+    const runtime = this.players.get(playerId);
+    if (!runtime) return { ok: false };
+    if (!nickname || nickname === runtime.record.nickname) {
+      return { ok: false };
+    }
+    if (
+      runtime.lastRenameAtMs > 0 &&
+      nowMs - runtime.lastRenameAtMs < ONLINE_NICKNAME_CHANGE_COOLDOWN_MS
+    ) {
+      const remainSec = Math.ceil(
+        (ONLINE_NICKNAME_CHANGE_COOLDOWN_MS - (nowMs - runtime.lastRenameAtMs)) / 1000,
+      );
+      runtime.send({
+        type: 'error',
+        code: 'RENAME_COOLDOWN',
+        message: `ニックネーム変更はあと${remainSec}秒お待ちください`,
+      });
+      return { ok: false, remainSec };
+    }
+
+    runtime.lastRenameAtMs = nowMs;
+    runtime.record.nickname = nickname;
+    runtime.record.lastSeenAt = nowMs;
+    runtime.needsAlliesSync = true;
+    this.dirtyPlayers.add(playerId);
+
+    const stats = runtime.cachedCombatStats;
+    runtime.send({
+      type: 'welcome',
+      playerId: runtime.record.playerId,
+      nickname: runtime.record.nickname,
+      token: rawToken,
+      seed: this.getSeed(),
+      worldTick: this.worldTick,
+      x: runtime.record.x,
+      y: runtime.record.y,
+      hp: runtime.record.hp,
+      maxHp: stats.maxHp,
+      color: runtime.color,
+      onlineCount: this.players.size,
+      dead: runtime.record.hp <= 0,
+      teleportEpoch: runtime.teleportEpoch,
+      socketedCoreIds: this.getSocketedCoreIds(),
+      greatBarrierUnlocked: this.greatBarrierUnlocked,
+      inventoryState: cloneInventoryState(runtime.inventoryState),
+    });
+
+    return { ok: true };
+  }
+
   public attachPlayer(
     record: StoredPlayerRecord,
     rawToken: string,
@@ -1058,6 +1116,7 @@ export class WorldSimulation {
       attackCooldownUntilMs: 0,
       lastChatAtMs: 0,
       lastWarpAtMs: 0,
+      lastRenameAtMs: 0,
       activeFoodBuff: null,
       regenCarry: 0,
       combatView: null as unknown as OnlineCombatPlayerView,

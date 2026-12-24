@@ -11,8 +11,10 @@ export const AOI_RADIUS_CHUNKS = 2; // 5x5 chunks = 80x80 tiles
 export const MAX_WS_PAYLOAD_BYTES = 256 * 1024; // 256KB for initial chunk streaming
 export const RATE_LIMIT_MAX_PER_SEC = 60;
 export const MAX_MOVE_INPUTS_PER_TICK = 3;
-export const WS_AUTH_TIMEOUT_MS = 10_000;
+export const WS_AUTH_TIMEOUT_MS = 5_000;
 export const WS_MAX_CONNECTIONS = 128;
+export const WS_MAX_CONNECTIONS_PER_IP = 12;
+export const WS_MAX_UNAUTH_CONNECTIONS = 32;
 export const AUTH_CREATE_MAX_PER_IP_PER_MIN = 5;
 export const NET_INPUT_BACKPRESSURE_BYTES = 64 * 1024;
 
@@ -59,6 +61,7 @@ export const ONLINE_CHAT_COOLDOWN_MS = 400;
 export const ONLINE_CHAT_AUTO_HIDE_MS = 8_000;
 export const ONLINE_CHAT_FADE_MS = 800;
 export const ONLINE_WARP_HOME_COOLDOWN_MS = 5_000;
+export const ONLINE_NICKNAME_CHANGE_COOLDOWN_MS = 5_000;
 
 export const DEFAULT_ONLINE_SEED = 20260417;
 export const DEFAULT_SPAWN_X = 0.5;

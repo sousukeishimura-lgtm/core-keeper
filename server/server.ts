@@ -34,6 +34,7 @@ export interface CreateServerOptions {
   registerSignalHandlers?: boolean;
   allowedOrigins?: string;
   trustProxy?: boolean;
+  trustProxyHops?: number;
   sessionOptions?: WorldSessionManagerOptions;
 }
 
@@ -98,25 +99,53 @@ export function isAllowedWebSocketOrigin(
   return false;
 }
 
+function resolveTrustProxyHops(
+  trustProxyHops?: number,
+  envTrustProxyHops = process.env.TRUST_PROXY_HOPS,
+): number {
+  if (typeof trustProxyHops === 'number' && Number.isInteger(trustProxyHops) && trustProxyHops > 0) {
+    return trustProxyHops;
+  }
+  if (typeof envTrustProxyHops === 'string' && envTrustProxyHops.trim().length > 0) {
+    const parsed = Number(envTrustProxyHops.trim());
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return 1;
+}
+
 /**
  * Resolves the client IP for rate limiting. By default ignores x-forwarded-for to prevent
  * header spoofing; when TRUST_PROXY=1 / true (or trustProxy option) is enabled behind a
- * trusted reverse proxy, extracts the left-most client IP from x-forwarded-for.
+ * trusted reverse proxy, extracts the right-most trusted hop IP from x-forwarded-for.
  */
 export function resolveClientIp(
   req: Pick<http.IncomingMessage, 'headers' | 'socket'>,
   trustProxy?: boolean,
   envTrustProxy = process.env.TRUST_PROXY,
+  trustProxyHops?: number,
 ): string {
   const shouldTrustProxy =
     trustProxy ?? (envTrustProxy === '1' || envTrustProxy === 'true');
   if (shouldTrustProxy) {
     const rawFwd = req.headers?.['x-forwarded-for'];
-    const headerVal = Array.isArray(rawFwd) ? rawFwd[0] : rawFwd;
+    const headerVal = Array.isArray(rawFwd) ? rawFwd.join(',') : rawFwd;
     if (typeof headerVal === 'string') {
-      const firstIp = headerVal.split(',')[0]?.trim() ?? '';
-      if (firstIp.length > 0 && firstIp.length <= 64 && !/[\u0000-\u001f\u007f\s]/.test(firstIp)) {
-        return firstIp;
+      const parts = headerVal
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (parts.length > 0) {
+        const hops = resolveTrustProxyHops(trustProxyHops);
+        const candidateIp = parts[Math.max(0, parts.length - hops)] ?? '';
+        if (
+          candidateIp.length > 0 &&
+          candidateIp.length <= 64 &&
+          !/[\u0000-\u001f\u007f\s]/.test(candidateIp)
+        ) {
+          return candidateIp;
+        }
       }
     }
   }
@@ -189,13 +218,15 @@ export async function createAbyssalServer(
 
   const httpServer = http.createServer(app);
   const allowedOrigins = options.allowedOrigins ?? process.env.ALLOWED_ORIGINS;
+  const shouldTrustProxy =
+    options.trustProxy ?? (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true');
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
     maxPayload: MAX_WS_PAYLOAD_BYTES,
     verifyClient: (info, callback) => {
       const origin = info.req.headers.origin;
-      const fwdHost = info.req.headers['x-forwarded-host'];
+      const fwdHost = shouldTrustProxy ? info.req.headers['x-forwarded-host'] : undefined;
       const hostHeader =
         (typeof fwdHost === 'string' && fwdHost.length > 0 ? fwdHost : undefined) ??
         info.req.headers.host;
@@ -212,7 +243,12 @@ export async function createAbyssalServer(
   });
 
   wss.on('connection', (ws, req) => {
-    const clientIp = resolveClientIp(req, options.trustProxy);
+    const clientIp = resolveClientIp(
+      req,
+      options.trustProxy,
+      process.env.TRUST_PROXY,
+      options.trustProxyHops,
+    );
     sessions.handleConnection(ws, clientIp);
   });
 

@@ -205,9 +205,9 @@ test('[H-5] resolveClientIp ignores x-forwarded-for unless TRUST_PROXY is explic
 
   assert.equal(resolveClientIp(req, false), '127.0.0.1');
   assert.equal(resolveClientIp(req, undefined, ''), '127.0.0.1');
-  assert.equal(resolveClientIp(req, true), '203.0.113.42');
-  assert.equal(resolveClientIp(req, undefined, '1'), '203.0.113.42');
-  assert.equal(resolveClientIp(req, undefined, 'true'), '203.0.113.42');
+  assert.equal(resolveClientIp(req, true), '10.0.0.1');
+  assert.equal(resolveClientIp(req, undefined, '1'), '10.0.0.1');
+  assert.equal(resolveClientIp(req, undefined, 'true'), '10.0.0.1');
 
   const malformedReq = {
     headers: { 'x-forwarded-for': 'bad ip with spaces' },

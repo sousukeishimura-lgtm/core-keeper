@@ -7,6 +7,8 @@ import {
   RATE_LIMIT_MAX_PER_SEC,
   WS_AUTH_TIMEOUT_MS,
   WS_MAX_CONNECTIONS,
+  WS_MAX_CONNECTIONS_PER_IP,
+  WS_MAX_UNAUTH_CONNECTIONS,
 } from '../shared/constants';
 import {
   ClientToServerMessage,
@@ -22,6 +24,8 @@ import { WorldRepository } from './storage/WorldRepository';
 export interface WorldSessionManagerOptions {
   authTimeoutMs?: number;
   maxConnections?: number;
+  maxConnectionsPerIp?: number;
+  maxUnauthConnections?: number;
   maxCreatesPerIpPerMin?: number;
 }
 
@@ -99,6 +103,8 @@ export class WorldSessionManager {
 
   private readonly authTimeoutMs: number;
   private readonly maxConnections: number;
+  private readonly maxConnectionsPerIp: number;
+  private readonly maxUnauthConnections: number;
   private readonly maxCreatesPerIpPerMin: number;
 
   private emptyUnloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,6 +119,8 @@ export class WorldSessionManager {
     this.simulation = simulation;
     this.authTimeoutMs = options.authTimeoutMs ?? WS_AUTH_TIMEOUT_MS;
     this.maxConnections = options.maxConnections ?? WS_MAX_CONNECTIONS;
+    this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? WS_MAX_CONNECTIONS_PER_IP;
+    this.maxUnauthConnections = options.maxUnauthConnections ?? WS_MAX_UNAUTH_CONNECTIONS;
     this.maxCreatesPerIpPerMin = options.maxCreatesPerIpPerMin ?? AUTH_CREATE_MAX_PER_IP_PER_MIN;
   }
 
@@ -148,6 +156,21 @@ export class WorldSessionManager {
 
     if (this.sessions.size >= this.maxConnections) {
       ws.close(1013, 'Server full');
+      return;
+    }
+
+    let ipConnections = 0;
+    let unauthConnections = 0;
+    for (const existing of this.sessions.values()) {
+      if (existing.clientIp === clientIp) ipConnections++;
+      if (!existing.authenticated) unauthConnections++;
+    }
+    if (ipConnections >= this.maxConnectionsPerIp) {
+      ws.close(1013, 'Too many connections from IP');
+      return;
+    }
+    if (unauthConnections >= this.maxUnauthConnections) {
+      ws.close(1013, 'Too many unauthenticated connections');
       return;
     }
 
@@ -560,22 +583,10 @@ export class WorldSessionManager {
       }
       const existingRecord = this.repo.getPlayerById(session.playerId);
       if (existingRecord) {
-        // Ignore redundant same-socket re-auth when nickname is unchanged to prevent
-        // repeated 25-chunk full AOI re-serialization amplification.
-        if (!requestedNickname || requestedNickname === existingRecord.nickname) {
+        if (!requestedNickname) {
           return;
         }
-        const rebound = this.simulation.rebindPlayer(
-          session.playerId,
-          requestedNickname,
-          boundedToken,
-          (outbound) => {
-            this.sendJson(ws, outbound);
-          },
-        );
-        if (rebound) {
-          this.repo.savePlayerImmediate(rebound.record);
-        }
+        this.simulation.renamePlayer(session.playerId, requestedNickname, boundedToken, nowMs);
       }
       return;
     }
