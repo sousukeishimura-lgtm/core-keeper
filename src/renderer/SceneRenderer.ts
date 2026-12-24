@@ -32,6 +32,18 @@ import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle, createProceduralAtlas } from './ProceduralAtlas';
 import { ProceduralTextureBundle, createProceduralTextures } from './ProceduralTextures';
 
+/**
+ * Returns true if an Object3D's geometry is safe to dispose (skips shared THREE.Sprite default geometry
+ * and any explicitly shared geometry in `skip`) (Unit 14c P4-14).
+ */
+export function shouldDisposeObjectGeometry(
+  obj: { isSprite?: boolean; geometry?: THREE.BufferGeometry },
+  skip?: Set<THREE.BufferGeometry | THREE.Material>,
+): boolean {
+  if (obj.isSprite) return false;
+  return Boolean(obj.geometry && !skip?.has(obj.geometry));
+}
+
 interface ExplorerRig {
   root: THREE.Group;
   body: THREE.Group;
@@ -293,6 +305,7 @@ export class SceneRenderer {
   private ambientColorPrimary = new THREE.Color('#93c5fd');
   private ambientColorSecondary = new THREE.Color('#fde68a');
   private ambientSpeedY = 0.09;
+  private envMapTarget: THREE.WebGLRenderTarget | null = null;
   private ambientDriftSpeed = 0.24;
   private ambientBaseScale = 0.052;
 
@@ -376,7 +389,8 @@ export class SceneRenderer {
     // Subtle studio environment reflections for metallic helmets & blades without washing out emissives
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envScene = new RoomEnvironment();
-    this.scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+    this.envMapTarget = pmrem.fromScene(envScene, 0.04);
+    this.scene.environment = this.envMapTarget.texture;
     this.scene.environmentIntensity = 0.36;
     envScene.dispose();
     pmrem.dispose();
@@ -2522,10 +2536,11 @@ export class SceneRenderer {
     const mats = new Set<THREE.Material>();
     root.traverse((obj) => {
       const candidate = obj as {
+        isSprite?: boolean;
         geometry?: THREE.BufferGeometry;
         material?: THREE.Material | THREE.Material[];
       };
-      if (candidate.geometry && !skip?.has(candidate.geometry)) {
+      if (shouldDisposeObjectGeometry(candidate, skip) && candidate.geometry) {
         geos.add(candidate.geometry);
       }
       if (candidate.material) {
@@ -2650,7 +2665,12 @@ export class SceneRenderer {
     this.hoverTopRim.geometry.dispose();
     this.hoverTopMat.dispose();
     this.textures.dispose();
-    this.scene.environment?.dispose();
+    if (this.envMapTarget) {
+      this.envMapTarget.dispose();
+      this.envMapTarget = null;
+    } else {
+      this.scene.environment?.dispose();
+    }
     this.scene.environment = null;
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {

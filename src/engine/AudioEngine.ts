@@ -161,6 +161,24 @@ function resolveThemeKey(biomeId: BiomeId, isBossFight: boolean): MusicThemeKey 
 }
 
 /**
+ * Computes linear distance attenuation gain for spatial sound effects (Unit 14c P4-11).
+ * Within refDistance returns 1.0; beyond maxDistance returns 0.0.
+ */
+export function computeSoundDistanceGain(
+  dx: number,
+  dy = 0,
+  maxDistance = 24,
+  refDistance = 3,
+): number {
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+  const dist = Math.hypot(safeDx, safeDy);
+  if (dist <= refDistance) return 1;
+  if (dist >= maxDistance || maxDistance <= refDistance) return 0;
+  return Math.max(0, Math.min(1, 1 - (dist - refDistance) / (maxDistance - refDistance)));
+}
+
+/**
  * Procedural Web Audio API synthesizer, dynamic biome/boss BGM sequencer & spatial panner
  * (zero external audio files). Automatically unlocks on first user gesture and mutes/pauses
  * when browser tab is hidden.
@@ -175,7 +193,7 @@ export class AudioEngine {
   private wallBreakNoiseBuffer: AudioBuffer | null = null;
   private lastPlayTimes = new Map<string, number>();
   private muted = false;
-  private tabHidden = false;
+  private tabHidden = typeof document !== 'undefined' ? document.hidden : false;
   private unlocked = false;
 
   // Procedural BGM scheduler state
@@ -198,6 +216,12 @@ export class AudioEngine {
     this.syncBgmScheduler();
   };
 
+  private isContextSuspendedOrInterrupted(): boolean {
+    if (!this.ctx) return false;
+    const state = this.ctx.state as string;
+    return state === 'suspended' || state === 'interrupted';
+  }
+
   private syncContextState(): void {
     if (!this.ctx) return;
     const shouldSuspend = this.muted || this.tabHidden;
@@ -205,15 +229,15 @@ export class AudioEngine {
       if (this.ctx.state === 'running') {
         void this.ctx.suspend().catch(() => {});
       }
-    } else if (this.unlocked && this.ctx.state === 'suspended') {
+    } else if (this.unlocked && this.isContextSuspendedOrInterrupted()) {
       void this.ctx.resume().catch(() => {});
     }
   }
 
   public unlock(): void {
     if (this.unlocked) {
-      if (this.ctx && this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+      if (this.isContextSuspendedOrInterrupted() && this.ctx) {
+        void this.ctx.resume().catch(() => {});
       }
       this.syncBgmScheduler();
       return;
@@ -224,8 +248,8 @@ export class AudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
-      if (this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+      if (this.isContextSuspendedOrInterrupted()) {
+        void this.ctx.resume().catch(() => {});
       }
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : 0.42;
@@ -503,7 +527,9 @@ export class AudioEngine {
     osc.stop(now + 0.14);
   }
 
-  public playMineHit(pitch: number, resisted: boolean, relX = 0): void {
+  public playMineHit(pitch: number, resisted: boolean, relX = 0, relY = 0): void {
+    const distGain = computeSoundDistanceGain(relX, relY);
+    if (distGain <= 0.001) return;
     if (!this.canPlay('mineHit', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
@@ -515,7 +541,7 @@ export class AudioEngine {
     osc.frequency.setValueAtTime((resisted ? 520 : 190) * pitch * jitter, now);
     osc.frequency.exponentialRampToValueAtTime((resisted ? 340 : 68) * pitch, now + 0.09);
 
-    gain.gain.setValueAtTime(resisted ? 0.16 : 0.22, now);
+    gain.gain.setValueAtTime((resisted ? 0.16 : 0.22) * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
 
     osc.connect(gain);
@@ -525,7 +551,9 @@ export class AudioEngine {
     osc.stop(now + 0.11);
   }
 
-  public playWallBreak(pitch: number, relX = 0): void {
+  public playWallBreak(pitch: number, relX = 0, relY = 0): void {
+    const distGain = computeSoundDistanceGain(relX, relY);
+    if (distGain <= 0.001) return;
     if (!this.canPlay('wallBreak', 40) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
@@ -543,7 +571,7 @@ export class AudioEngine {
     filter.frequency.exponentialRampToValueAtTime(160, now + 0.17);
 
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.setValueAtTime(0.32 * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
 
     noise.connect(filter);
@@ -553,7 +581,9 @@ export class AudioEngine {
     noise.start(now);
   }
 
-  public playPlaceBlock(isTorch = false, relX = 0): void {
+  public playPlaceBlock(isTorch = false, relX = 0, relY = 0): void {
+    const distGain = computeSoundDistanceGain(relX, relY);
+    if (distGain <= 0.001) return;
     if (!this.canPlay('placeBlock', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
@@ -563,7 +593,7 @@ export class AudioEngine {
     osc.type = isTorch ? 'sine' : 'triangle';
     osc.frequency.setValueAtTime(isTorch ? 420 : 140, now);
     osc.frequency.exponentialRampToValueAtTime(isTorch ? 680 : 95, now + 0.08);
-    gain.gain.setValueAtTime(0.22, now);
+    gain.gain.setValueAtTime(0.22 * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
 
     osc.connect(gain);
@@ -607,7 +637,9 @@ export class AudioEngine {
     osc.stop(now + 0.05);
   }
 
-  public playSwordSwing(relX = 0): void {
+  public playSwordSwing(relX = 0, relY = 0): void {
+    const distGain = computeSoundDistanceGain(relX, relY);
+    if (distGain <= 0.001) return;
     if (!this.canPlay('swordSwing', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
@@ -616,7 +648,7 @@ export class AudioEngine {
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(340, now);
     osc.frequency.exponentialRampToValueAtTime(110, now + 0.09);
-    gain.gain.setValueAtTime(0.16, now);
+    gain.gain.setValueAtTime(0.16 * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
     osc.connect(gain);
     gain.connect(dest);
@@ -625,7 +657,9 @@ export class AudioEngine {
     osc.stop(now + 0.11);
   }
 
-  public playEnemyHit(isCrit: boolean, relX = 0): void {
+  public playEnemyHit(isCrit: boolean, relX = 0, relY = 0): void {
+    const distGain = computeSoundDistanceGain(relX, relY);
+    if (distGain <= 0.001) return;
     if (!this.canPlay('enemyHit', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
@@ -634,7 +668,7 @@ export class AudioEngine {
     osc.type = isCrit ? 'sawtooth' : 'square';
     osc.frequency.setValueAtTime(isCrit ? 620 : 280, now);
     osc.frequency.exponentialRampToValueAtTime(isCrit ? 220 : 95, now + 0.11);
-    gain.gain.setValueAtTime(isCrit ? 0.24 : 0.18, now);
+    gain.gain.setValueAtTime((isCrit ? 0.24 : 0.18) * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
     osc.connect(gain);
     gain.connect(dest);

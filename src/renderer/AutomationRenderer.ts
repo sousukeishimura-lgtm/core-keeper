@@ -862,6 +862,7 @@ export class AutomationRenderer {
   }
 
   public dispose(): void {
+    this.root.parent?.remove(this.root);
     for (const vis of this.deviceVisuals.values()) {
       this.root.remove(vis.root);
     }

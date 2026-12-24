@@ -136,6 +136,8 @@ function decodeBase64ToUint32(b64: string, expectedLen: number): Uint32Array | n
   }
 }
 
+export const MAX_EXPLORED_MAP_CHUNKS = 512;
+
 /**
  * Owns explored world-map chunk color caches (with per-chunk revisions),
  * base facility markers, world-map serialization, and ImageData minimap rendering.
@@ -144,6 +146,7 @@ export class WorldMapManager {
   private exploredMapChunks = new Map<string, ExploredMapChunkEntry>();
   private mapMarkers = new Map<string, WorldMapMarker>();
   private worldMapRevision = 0;
+  private readonly maxExploredChunks: number;
 
   private minimapCanvas: HTMLCanvasElement | null = null;
   private minimapOffscreen: HTMLCanvasElement | null = null;
@@ -152,8 +155,25 @@ export class WorldMapManager {
   private minimapPixels32: Uint32Array | null = null;
   public minimapDirty = true;
 
-  constructor() {
+  constructor(maxExploredChunks = MAX_EXPLORED_MAP_CHUNKS) {
+    this.maxExploredChunks = Math.max(1, Math.floor(maxExploredChunks));
     ensureMapColorLuts();
+  }
+
+  public getExploredChunkCount(): number {
+    return this.exploredMapChunks.size;
+  }
+
+  private touchExploredChunk(key: string, entry: ExploredMapChunkEntry): void {
+    if (this.exploredMapChunks.has(key)) {
+      this.exploredMapChunks.delete(key);
+    }
+    this.exploredMapChunks.set(key, entry);
+    while (this.exploredMapChunks.size > this.maxExploredChunks) {
+      const oldestKey = this.exploredMapChunks.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.exploredMapChunks.delete(oldestKey);
+    }
   }
 
   public getRevision(): number {
@@ -255,8 +275,8 @@ export class WorldMapManager {
         colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE),
         revision: 0,
       };
-      this.exploredMapChunks.set(chunk.key, entry);
     }
+    this.touchExploredChunk(chunk.key, entry);
     const baseTx = chunk.cx * CHUNK_SIZE;
     const baseTy = chunk.cy * CHUNK_SIZE;
     let anyChanged = false;
@@ -299,8 +319,8 @@ export class WorldMapManager {
     let entry = this.exploredMapChunks.get(key);
     if (!entry) {
       entry = { cx, cy, colors: new Uint32Array(CHUNK_SIZE * CHUNK_SIZE), revision: 0 };
-      this.exploredMapChunks.set(key, entry);
     }
+    this.touchExploredChunk(key, entry);
     const idx = localIndex(worldToLocalCoord(tx), worldToLocalCoord(ty));
     const nextColor = this.cellToPackedMapColor(cell);
     if (entry.colors[idx] !== nextColor) {
@@ -346,7 +366,7 @@ export class WorldMapManager {
       for (const entry of saved.exploredMapChunks) {
         const colors = decodeBase64ToUint32(entry.base64, CHUNK_SIZE * CHUNK_SIZE);
         if (!colors) continue;
-        this.exploredMapChunks.set(chunkKey(entry.cx, entry.cy), {
+        this.touchExploredChunk(chunkKey(entry.cx, entry.cy), {
           cx: entry.cx,
           cy: entry.cy,
           colors,

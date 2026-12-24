@@ -28,6 +28,42 @@ export interface WorldTouchTap {
   y: number;
 }
 
+export function isInteractiveUiElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY' || tag === 'OPTION') {
+    return true;
+  }
+  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+  if (
+    role === 'button' ||
+    role === 'link' ||
+    role === 'menuitem' ||
+    role === 'tab' ||
+    role === 'checkbox' ||
+    role === 'switch' ||
+    role === 'radio'
+  ) {
+    return true;
+  }
+  if (typeof el.closest === 'function') {
+    return Boolean(
+      el.closest('button, a, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"]'),
+    );
+  }
+  return false;
+}
+
+export function shouldHijackConfirmKey(code: string, target: EventTarget | null): boolean {
+  if (code !== 'Enter' && code !== 'Space') return true;
+  return !isInteractiveUiElement(target);
+}
+
 /**
  * Unified keyboard, mouse, and multi-touch input controller with:
  * - Analog virtual left joystick + right aim-stick support
@@ -190,7 +226,13 @@ export class InputManager {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     this.cb.onUserGesture();
-    if (this.isTypingInInput(e)) return;
+    if (this.isTypingInInput(e)) {
+      if (e.code === 'Escape' && !e.isComposing) {
+        (e.target as HTMLElement | null)?.blur?.();
+        this.clearHeld();
+      }
+      return;
+    }
     if (e.isComposing) return;
 
     const code = e.code;
@@ -346,6 +388,9 @@ export class InputManager {
     }
 
     if (code === 'Enter' || code === 'Space') {
+      if (!shouldHijackConfirmKey(code, e.target)) {
+        return;
+      }
       if (document.body.dataset.state === 'title') {
         e.preventDefault();
         if (e.repeat) return;

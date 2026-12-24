@@ -438,6 +438,7 @@ export class GameEngine {
 
   private phase: GamePhase = 'title';
   private activeModal: ActiveModal = 'none';
+  private postModalClickGuardUntilMs = 0;
   private openChestId: string | null = null;
   private craftStationKind: 'hand' | 'workbench' | 'furnace' | 'reinforce' = 'hand';
   private craftStationTier = 0;
@@ -1507,6 +1508,7 @@ export class GameEngine {
       this.showToast('この機能はシングルプレイ専用です');
       return;
     }
+    const wasOpen = this.activeModal !== 'none';
     this.activeModal = modal;
     this.input.setModalOpen(modal !== 'none');
     this.input.clearHeld();
@@ -1517,6 +1519,10 @@ export class GameEngine {
       this.craftStationCoords = null;
     }
     if (modal === 'none') {
+      if (wasOpen) {
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this.postModalClickGuardUntilMs = nowMs + 180;
+      }
       this.input.pointerInside = false;
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
@@ -6056,9 +6062,13 @@ export class GameEngine {
     }
 
     // 3. Primary action: Left-click / hold, Touch Primary button, or Direct canvas hold (when not placing)
+    const nowGuardMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const postModalClickGuarded = nowGuardMs < this.postModalClickGuardUntilMs;
+    const effectiveLeftDown = !postModalClickGuarded && this.input.leftDown;
+    const effectiveLeftEdge = !postModalClickGuarded && edges.left;
     const wantsPrimary =
-      this.input.leftDown ||
-      edges.left ||
+      effectiveLeftDown ||
+      effectiveLeftEdge ||
       this.input.touchPrimaryDown ||
       edges.touchPrimary ||
       (this.input.worldTouchHolding && !worldTouchConsumedByPlacement);
@@ -6069,11 +6079,11 @@ export class GameEngine {
       inReach &&
       !hasWall &&
       isTileValidForHeldPlace(tx, ty) &&
-      (edges.left || (this.input.leftDown && this.desktopHoldLastPlace !== null));
+      (effectiveLeftEdge || (effectiveLeftDown && this.desktopHoldLastPlace !== null));
 
     const isDesktopLeftPlaceHold =
       !this.touchModeActive &&
-      this.input.leftDown &&
+      effectiveLeftDown &&
       this.desktopHoldLastPlace !== null &&
       !this.input.rightDown;
     let primaryHandledByPlacement = isDesktopLeftPlaceHold;
