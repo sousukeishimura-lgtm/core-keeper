@@ -612,6 +612,7 @@ test('[M-1][M-2][M-3] flushAllSync resets damageStage, idle unload clears combat
     const rt = sim1.attachPlayer(p1.player, p1.rawToken, () => {});
 
     // [M-1] Partially mine stone wall -> damageStage > 0, then flushAllSync resets stage to 0
+    rt.inventoryState.hotbar[0] = { itemId: 'tin_pickaxe', count: 1, durability: 240, maxDurability: 240 };
     assert.equal(sim1.handleMine(p1.player.playerId, 2, 3, 55, false, 10_000), true);
     assert.ok(getDamageStage(sim1.getTile(2, 3)) > 0);
 

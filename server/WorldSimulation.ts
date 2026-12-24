@@ -82,7 +82,12 @@ import {
   isValidArc1BossCoreId,
   transferSlotToSlots,
 } from '../src/simulation/InventorySystem';
-import { applyMiningHit, tickWallRegeneration, tryPlaceItemAt } from '../src/simulation/MiningSystem';
+import {
+  applyMiningHit,
+  computeMiningDamage,
+  tickWallRegeneration,
+  tryPlaceItemAt,
+} from '../src/simulation/MiningSystem';
 import { createActiveFoodBuff } from '../src/simulation/SurvivalSystem';
 import { DEFAULT_WORLD_CONFIG, getBossSpawnAnchorForConfig } from '../src/simulation/WorldGenerator';
 import { ActiveFoodBuff } from '../src/types/entity';
@@ -1128,7 +1133,13 @@ export class WorldSimulation {
     if (input.teleportEpoch !== undefined && input.teleportEpoch !== runtime.teleportEpoch) {
       return;
     }
-    if (!Number.isInteger(input.seq) || input.seq <= runtime.lastProcessedSeq) return;
+    if (
+      !Number.isSafeInteger(input.seq) ||
+      input.seq <= runtime.lastProcessedSeq ||
+      input.seq > runtime.lastProcessedSeq + 1000
+    ) {
+      return;
+    }
     if (runtime.inputQueue.length >= MAX_MOVE_INPUTS_PER_TICK * 3) {
       // Keep the most recent inputs under congestion
       runtime.inputQueue.shift();
@@ -1216,7 +1227,7 @@ export class WorldSimulation {
 
   public handleSwitchLoadout(playerId: string, index: number): boolean {
     const rt = this.players.get(playerId);
-    if (!rt || !Number.isInteger(index)) return false;
+    if (!rt || rt.record.hp <= 0 || !Number.isInteger(index)) return false;
     const clamped = Math.max(0, Math.min(2, index));
     rt.inventoryState.activeLoadoutIndex = clamped;
     this.commitPlayerInventory(rt, true);
@@ -1683,29 +1694,51 @@ export class WorldSimulation {
     const dist = Math.hypot(tx + 0.5 - runtime.record.x, ty + 0.5 - runtime.record.y);
     if (dist > ONLINE_MAX_INTERACT_REACH) return false;
 
+    void requestedPower;
+    void bareHand;
     runtime.swingUntilMs = nowMs + 220;
     const selSlot = runtime.inventoryState.hotbar[runtime.inventoryState.selectedHotbarIndex];
     const selDef = selSlot ? getItemDef(selSlot.itemId) : undefined;
     const selBroken = selSlot?.durability !== undefined && selSlot.durability <= 0;
     const effectiveBareHand =
-      Boolean(bareHand) || selBroken || !selDef || selDef.category !== 'tool';
-    let serverMaxPower = 12;
-    if (!effectiveBareHand && selDef && typeof selDef.miningDamage === 'number') {
-      const reinforceMult = selSlot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
-      // Allow buff margin (talents/food) while blocking broken-tool high-power spoofing
-      serverMaxPower = Math.max(12, Math.round(selDef.miningDamage * reinforceMult * 1.6));
+      selBroken || !selDef || selDef.category !== 'tool' || typeof selDef.miningDamage !== 'number';
+    const reinforceMult = selSlot?.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+    const toolDamage = effectiveBareHand
+      ? 0
+      : Math.round(selDef.miningDamage! * reinforceMult);
+    let flatBonus = 0;
+    const loadout =
+      runtime.inventoryState.loadouts[
+        Math.max(0, Math.min(2, runtime.inventoryState.activeLoadoutIndex))
+      ];
+    if (loadout) {
+      for (const key of EQUIP_KEYS) {
+        const eqSlot = loadout[key];
+        if (!eqSlot || eqSlot.count <= 0) continue;
+        if (eqSlot.durability !== undefined && eqSlot.durability <= 0) continue;
+        const eqDef = getItemDef(eqSlot.itemId);
+        if (!eqDef || typeof eqDef.miningFlatBonus !== 'number' || eqDef.miningFlatBonus <= 0) {
+          continue;
+        }
+        const eqReinforceMult = eqSlot.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+        flatBonus += Math.round(eqDef.miningFlatBonus * eqReinforceMult);
+      }
     }
-    const clampedPower = Math.max(
-      4,
-      Math.min(serverMaxPower, Number.isFinite(requestedPower) ? requestedPower : serverMaxPower),
-    );
+    const foodMiningPct = Math.max(0, Math.min(2.0, runtime.activeFoodBuff?.buffs.miningPct ?? 0));
+    const serverMiningPower = computeMiningDamage({
+      toolDamage,
+      flatBonus,
+      miningLevel: 0,
+      percentBonuses: [foodMiningPct],
+      isBareHand: effectiveBareHand,
+    });
     const cell = this.getTile(tx, ty);
     const result = applyMiningHit(
       tx,
       ty,
       cell,
       this.wallDamage,
-      clampedPower,
+      serverMiningPower,
       effectiveBareHand,
       this.simTimeSec,
       this.greatBarrierUnlocked,
@@ -2113,7 +2146,7 @@ export class WorldSimulation {
           summed += getItemDef(id)?.permanentMaxHpOnce ?? 0;
           consumed.add(id);
         }
-        permDelta += summed > 0 ? summed : cooked.permanentMaxHpBonus;
+        if (summed > 0) permDelta += summed;
       }
     } else if (def && def.permanentMaxHpOnce && def.permanentMaxHpOnce > 0 && !consumed.has(def.id)) {
       permDelta += def.permanentMaxHpOnce;

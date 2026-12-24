@@ -305,7 +305,7 @@ export class WorldSessionManager {
     if (msg.type === 'input') {
       if (
         typeof msg.seq !== 'number' ||
-        !Number.isInteger(msg.seq) ||
+        !Number.isSafeInteger(msg.seq) ||
         msg.seq <= 0 ||
         typeof msg.moveX !== 'number' ||
         typeof msg.moveY !== 'number' ||
@@ -440,7 +440,7 @@ export class WorldSessionManager {
       if (typeof msg.chestId !== 'string' || msg.chestId.length === 0 || msg.chestId.length > 48) {
         return;
       }
-      if (msg.action === 'rename' && typeof msg.label === 'string') {
+      if (msg.action === 'rename' && typeof msg.label === 'string' && msg.label.length <= 128) {
         this.simulation.handleChestAction(session.playerId, msg);
       } else if (msg.action === 'deposit_all') {
         this.simulation.handleChestAction(session.playerId, msg);

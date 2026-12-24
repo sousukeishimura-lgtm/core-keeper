@@ -105,7 +105,7 @@ export class WorldRepository {
     } else {
       const baseDir = path.resolve(options?.baseDataDir ?? path.join(process.cwd(), 'data'));
       const target = path.resolve(requestedPath ?? path.join(baseDir, 'world.sqlite'));
-      if (target !== baseDir && !target.startsWith(baseDir + path.sep)) {
+      if (!target.startsWith(baseDir + path.sep)) {
         throw new Error('Database path must remain confined inside the data directory');
       }
       fs.mkdirSync(path.dirname(target), { recursive: true });
