@@ -11,6 +11,7 @@ import {
 } from '../simulation/InventorySystem';
 import { HudSnapshot } from '../types/entity';
 import { EquipSlotKey, InventorySlot, PouchKind } from '../types/item';
+import { isSlotBroken, summarizeChestSlots } from './uiGuards';
 
 interface InventoryModalProps {
   hud: HudSnapshot;
@@ -91,6 +92,22 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   const openChest = hud.openChestId
     ? hud.chests.find((c) => c.id === hud.openChestId) ?? null
     : null;
+  const openChestSummary = useMemo(
+    () => (openChest ? summarizeChestSlots(openChest.slots) : null),
+    [openChest],
+  );
+
+  useEffect(() => {
+    setHoveredSlot(null);
+  }, [
+    hud.openChestId,
+    hud.activeModal,
+    hud.hotbar,
+    hud.inventory,
+    hud.chests,
+    hud.loadouts,
+    hud.activeLoadoutIndex,
+  ]);
 
   const [draftLabel, setDraftLabel] = useState<string>(openChest?.label ?? '');
   const renameDebounceRef = useRef<number | null>(null);
@@ -148,10 +165,12 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
     const isSelected = refsEqual(selectedRef, ref);
     const def = slot ? getItemDef(slot.itemId) : undefined;
     const icon = slot ? iconUrls.get(slot.itemId) : undefined;
+    const broken = isSlotBroken(slot);
     const durRatio =
       slot && slot.durability !== undefined && slot.maxDurability
         ? Math.min(1, slot.durability / (slot.maxDurability * (slot.reinforced ? 2 : 1)))
         : null;
+    const pouchDisabled = isOnline && ref.container === 'pouch';
 
     return (
       <button
@@ -165,20 +184,32 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                 : `${ref.container}-${ref.index}`
         }
         type="button"
-        onClick={() => handleSlotClick(ref)}
+        disabled={pouchDisabled}
+        onClick={() => {
+          if (pouchDisabled) return;
+          handleSlotClick(ref);
+        }}
         onDoubleClick={() => {
+          if (pouchDisabled) return;
           setSelectedRef(null);
           onQuickAction(ref);
         }}
         onMouseEnter={() => setHoveredSlot(slot)}
-        className={`relative w-12 h-12 sm:w-12 sm:h-12 rounded-sm flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
-          isSelected ? 'abyss-slot-active' : 'abyss-slot hover:border-[#c89a4b]/70'
+        onMouseLeave={() => setHoveredSlot(null)}
+        className={`relative w-12 h-12 sm:w-12 sm:h-12 rounded-sm flex items-center justify-center transition-colors shrink-0 ${
+          pouchDisabled
+            ? 'abyss-slot opacity-50 cursor-not-allowed'
+            : broken
+              ? 'abyss-slot border-[#ef4444]/80 bg-[#2a1215] cursor-pointer'
+              : isSelected
+                ? 'abyss-slot-active cursor-pointer'
+                : 'abyss-slot hover:border-[#c89a4b]/70 cursor-pointer'
         }`}
         title={
           slot?.cookedData
             ? `${slot.cookedData.dishName} (満腹+${slot.cookedData.hungerRestore} · HP+${slot.cookedData.hpRestore})`
             : def
-              ? `${def.name} (${def.roleHint})`
+              ? `${def.name}${broken ? ' [破損]' : ''} (${def.roleHint})`
               : cornerLabel ?? '空きスロット'
         }
       >
@@ -187,16 +218,25 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             {cornerLabel}
           </span>
         )}
-        {slot?.reinforced && (
-          <span className="absolute top-0.5 right-0.5 text-[9px] font-mono-num font-bold text-[#34d399] leading-none">
-            +15%
+        {broken ? (
+          <span
+            data-testid="broken-slot-badge"
+            className="absolute top-0.5 right-0.5 px-1 py-px rounded text-[8px] font-bold bg-[#991b1b] text-[#fecaca] leading-none z-10"
+          >
+            破損
           </span>
+        ) : (
+          slot?.reinforced && (
+            <span className="absolute top-0.5 right-0.5 text-[9px] font-mono-num font-bold text-[#34d399] leading-none">
+              +15%
+            </span>
+          )
         )}
         {icon && (
           <img
             src={icon}
             alt={slot?.cookedData ? slot.cookedData.dishName : def?.name ?? ''}
-            className="w-8 h-8 pixelated pointer-events-none"
+            className={`w-8 h-8 pixelated pointer-events-none ${broken ? 'opacity-55 grayscale' : ''}`}
             draggable={false}
           />
         )}
@@ -208,7 +248,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
         {durRatio !== null && (
           <div className="absolute bottom-0.5 left-1 right-1 h-1 bg-[#0b0e14] overflow-hidden">
             <div
-              className={`h-full ${slot?.reinforced ? 'bg-[#34d399]' : durRatio < 0.25 ? 'bg-[#ef4444]' : 'bg-[#e2a94b]'}`}
+              className={`h-full ${broken ? 'bg-[#ef4444]' : slot?.reinforced ? 'bg-[#34d399]' : durRatio < 0.25 ? 'bg-[#ef4444]' : 'bg-[#e2a94b]'}`}
               style={{ width: `${Math.round(durRatio * 100)}%` }}
             />
           </div>
@@ -360,8 +400,14 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                         </span>
                       )}
                       {inspectSlot.durability !== undefined && inspectSlot.maxDurability && (
-                        <span className="text-xs font-mono-num text-[#a9a08d]">
-                          耐久 {inspectSlot.durability}/{inspectSlot.maxDurability}
+                        <span
+                          className={`text-xs font-mono-num ${
+                            isSlotBroken(inspectSlot) ? 'font-bold text-[#f87171]' : 'text-[#a9a08d]'
+                          }`}
+                        >
+                          {isSlotBroken(inspectSlot)
+                            ? `破損 0/${inspectSlot.maxDurability} (修理が必要)`
+                            : `耐久 ${inspectSlot.durability}/${inspectSlot.maxDurability}`}
                         </span>
                       )}
                     </div>
@@ -402,9 +448,19 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           {openChest && (
             <div className="space-y-3 border-t lg:border-t-0 lg:border-l border-[#c89a4b]/15 pt-3 lg:pt-0 lg:pl-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-[#e2a94b]">
-                  チェスト名 (座標 {openChest.tx}, {openChest.ty})
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-[#e2a94b]">
+                    チェスト名 (座標 {openChest.tx}, {openChest.ty})
+                  </label>
+                  {openChestSummary && (
+                    <span
+                      data-testid="chest-summary-label"
+                      className="text-[11px] font-mono-num text-[#b5ac9a] shrink-0"
+                    >
+                      {openChestSummary.usedSlots}/{openChestSummary.totalSlots}枠 · 計{openChestSummary.totalItems}個
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={draftLabel}
@@ -465,7 +521,9 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                 4種専用ポーチ（スクロール対応 · 拡張 5→8→10枠）
               </h3>
               <p className="text-[11px] text-[#9e9684]">
-                鉱石・種・魚・貴重品を自動で分別収納。製作や調理、補強時にそのまま消費できます。
+                {isOnline
+                  ? 'オンラインモードでは専用ポーチは利用できません（サーバー非同期のため読み取り専用）'
+                  : '鉱石・種・魚・貴重品を自動で分別収納。製作や調理、補強時にそのまま消費できます。'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -494,8 +552,15 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               <button
                 type="button"
                 data-testid="pouch-autostore-btn"
-                onClick={onStoreToPouches}
-                className="px-3 py-1.5 text-xs font-bold rounded bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer shrink-0"
+                disabled={isOnline}
+                onClick={() => {
+                  if (!isOnline) onStoreToPouches();
+                }}
+                className={`px-3 py-1.5 text-xs font-bold rounded shrink-0 ${
+                  isOnline
+                    ? 'bg-[#1a1f29] text-[#7a7364] border border-[#8c7e66]/25 cursor-not-allowed'
+                    : 'bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer'
+                }`}
               >
                 対応アイテムを自動収納
               </button>
@@ -530,11 +595,18 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                       <button
                         type="button"
                         data-testid={`pouch-upgrade-${kind}`}
-                        onClick={() => onUpgradePouch(kind)}
+                        disabled={isOnline}
+                        onClick={() => {
+                          if (!isOnline) onUpgradePouch(kind);
+                        }}
                         title={upgrade.ingredients
                           .map((i) => `${getItemDef(i.itemId)?.name ?? i.itemId}×${i.count}`)
                           .join(' + ')}
-                        className="px-2 py-0.5 text-[10px] font-semibold rounded bg-[#182534] hover:bg-[#22354a] border border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer shrink-0 whitespace-nowrap"
+                        className={`px-2 py-0.5 text-[10px] font-semibold rounded border shrink-0 whitespace-nowrap ${
+                          isOnline
+                            ? 'bg-[#1a1f29] border-[#8c7e66]/25 text-[#7a7364] cursor-not-allowed'
+                            : 'bg-[#182534] hover:bg-[#22354a] border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer'
+                        }`}
                       >
                         拡張→{upgrade.nextSlots}枠 (
                         {upgrade.ingredients

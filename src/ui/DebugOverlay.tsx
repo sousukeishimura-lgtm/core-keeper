@@ -1,7 +1,9 @@
 import React, { useMemo } from 'react';
 import { BossStatusSummary, DebugMetrics } from '../types/entity';
+import type { PlayMode } from './uiGuards';
 
 interface DebugOverlayProps {
+  playMode?: PlayMode;
   metrics: DebugMetrics;
   bossSummaries: BossStatusSummary[];
   onSetTimeScale: (scale: number) => void;
@@ -25,6 +27,7 @@ const ARC1_BOSS_SLOTS: { id: string; label: string; fallbackX: number; fallbackY
  * F3 Developer & Performance Debug Overlay (Hidden by default per Section 9).
  */
 export const DebugOverlay: React.FC<DebugOverlayProps> = ({
+  playMode = 'local',
   metrics,
   bossSummaries,
   onSetTimeScale,
@@ -37,6 +40,7 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
   onGrantPhase5Kit,
   onClose,
 }) => {
+  const isOnline = playMode === 'online';
   const teleportPresets = useMemo(() => {
     const summaryById = new Map<string, BossStatusSummary>();
     for (const b of bossSummaries) {
@@ -90,94 +94,105 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
         </div>
       </div>
 
-      <div className="space-y-1.5 pt-1 border-t border-[#c89a4b]/20">
-        <div className="text-[11px] text-[#b0a794]">時間倍率</div>
-        <div className="flex gap-1.5">
-          {[1, 10, 100].map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => onSetTimeScale(s)}
-              className={`px-2.5 py-1 rounded text-[11px] font-mono-num cursor-pointer ${
-                metrics.timeScale === s
-                  ? 'bg-[#e2a94b] text-[#13110d] font-bold'
-                  : 'bg-[#1a202b] text-[#d6ceb9] hover:bg-[#252d3c]'
-              }`}
-            >
-              {s}x
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="space-y-1.5 pt-1 border-t border-[#c89a4b]/20">
-        <div className="text-[11px] text-[#b0a794]">ボス・バイオーム検証テレポート</div>
-        <div className="grid grid-cols-2 gap-1">
-          {teleportPresets.map((tp) => (
-            <button
-              key={tp.key}
-              type="button"
-              data-testid={`debug-tp-${tp.key}`}
-              title={`${tp.label}`}
-              onClick={() => onTeleport(tp.x, tp.y)}
-              className="text-left px-2 py-1 rounded text-[11px] bg-[#161b24] hover:bg-[#232b3a] text-[#d9d2c2] truncate cursor-pointer"
-            >
-              {tp.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="pt-1 border-t border-[#c89a4b]/20 space-y-1.5">
-        <button
-          type="button"
-          onClick={onGrantCombatKit}
-          className="w-full py-1.5 px-2 rounded text-[11px] font-semibold bg-[#1b3328] hover:bg-[#244536] border border-[#34d399]/40 text-[#a7f3d0] cursor-pointer"
+      {isOnline ? (
+        <div
+          data-testid="debug-online-readonly"
+          className="pt-1.5 border-t border-[#c89a4b]/20 text-[11px] text-[#7dd3fc]"
         >
-          戦闘テスト装備一式を付与
-        </button>
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            data-testid="debug-build-factory-btn"
-            onClick={onBuildDemoFactory}
-            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#132a3c] hover:bg-[#1a3952] border border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer"
-          >
-            サンプル工場構築
-          </button>
-          <button
-            type="button"
-            data-testid="debug-settle-1h-btn"
-            onClick={onSimulateOfflineHour}
-            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#2c2112] hover:bg-[#3d2d18] border border-[#f59e0b]/45 text-[#fde68a] cursor-pointer"
-          >
-            +1時間オフライン精算
-          </button>
+          オンラインモード: 読み取り専用（チート・時間倍率・テレポートは無効）
         </div>
-        <button
-          type="button"
-          onClick={onGrantAutomationKit}
-          className="w-full py-1.5 px-2 rounded text-[11px] font-semibold bg-[#221938] hover:bg-[#2d214a] border border-[#a855f7]/45 text-[#e9d5ff] cursor-pointer"
-        >
-          Phase 4 自動化・論理回路キット付与
-        </button>
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onBuildDemoRanch}
-            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#241630] hover:bg-[#332044] border border-[#c084fc]/45 text-[#e9d5ff] cursor-pointer"
-          >
-            全7種デモ牧場
-          </button>
-          <button
-            type="button"
-            onClick={onGrantPhase5Kit}
-            className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#2d1818] hover:bg-[#3f2222] border border-[#f87171]/45 text-[#fecaca] cursor-pointer"
-          >
-            Phase 5 キット
-          </button>
-        </div>
-      </div>
+      ) : (
+        <>
+          <div className="space-y-1.5 pt-1 border-t border-[#c89a4b]/20">
+            <div className="text-[11px] text-[#b0a794]">時間倍率</div>
+            <div className="flex gap-1.5">
+              {[1, 10, 100].map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => onSetTimeScale(s)}
+                  className={`px-2.5 py-1 rounded text-[11px] font-mono-num cursor-pointer ${
+                    metrics.timeScale === s
+                      ? 'bg-[#e2a94b] text-[#13110d] font-bold'
+                      : 'bg-[#1a202b] text-[#d6ceb9] hover:bg-[#252d3c]'
+                  }`}
+                >
+                  {s}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5 pt-1 border-t border-[#c89a4b]/20">
+            <div className="text-[11px] text-[#b0a794]">ボス・バイオーム検証テレポート</div>
+            <div className="grid grid-cols-2 gap-1">
+              {teleportPresets.map((tp) => (
+                <button
+                  key={tp.key}
+                  type="button"
+                  data-testid={`debug-tp-${tp.key}`}
+                  title={`${tp.label}`}
+                  onClick={() => onTeleport(tp.x, tp.y)}
+                  className="text-left px-2 py-1 rounded text-[11px] bg-[#161b24] hover:bg-[#232b3a] text-[#d9d2c2] truncate cursor-pointer"
+                >
+                  {tp.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-1 border-t border-[#c89a4b]/20 space-y-1.5">
+            <button
+              type="button"
+              onClick={onGrantCombatKit}
+              className="w-full py-1.5 px-2 rounded text-[11px] font-semibold bg-[#1b3328] hover:bg-[#244536] border border-[#34d399]/40 text-[#a7f3d0] cursor-pointer"
+            >
+              戦闘テスト装備一式を付与
+            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                data-testid="debug-build-factory-btn"
+                onClick={onBuildDemoFactory}
+                className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#132a3c] hover:bg-[#1a3952] border border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer"
+              >
+                サンプル工場構築
+              </button>
+              <button
+                type="button"
+                data-testid="debug-settle-1h-btn"
+                onClick={onSimulateOfflineHour}
+                className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#2c2112] hover:bg-[#3d2d18] border border-[#f59e0b]/45 text-[#fde68a] cursor-pointer"
+              >
+                +1時間オフライン精算
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={onGrantAutomationKit}
+              className="w-full py-1.5 px-2 rounded text-[11px] font-semibold bg-[#221938] hover:bg-[#2d214a] border border-[#a855f7]/45 text-[#e9d5ff] cursor-pointer"
+            >
+              Phase 4 自動化・論理回路キット付与
+            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={onBuildDemoRanch}
+                className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#241630] hover:bg-[#332044] border border-[#c084fc]/45 text-[#e9d5ff] cursor-pointer"
+              >
+                全7種デモ牧場
+              </button>
+              <button
+                type="button"
+                onClick={onGrantPhase5Kit}
+                className="py-1.5 px-2 rounded text-[11px] font-semibold bg-[#2d1818] hover:bg-[#3f2222] border border-[#f87171]/45 text-[#fecaca] cursor-pointer"
+              >
+                Phase 5 キット
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

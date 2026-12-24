@@ -17,6 +17,7 @@ import {
   getWallDef,
 } from '../data/registry';
 import { SceneRenderer } from '../renderer/SceneRenderer';
+import { isOnlineActionBlocked, isOnlineModalSupported } from '../ui/uiGuards';
 import {
   AutomationSystem,
   AutomationTickContext,
@@ -1497,6 +1498,10 @@ export class GameEngine {
   }
 
   public setActiveModal(modal: ActiveModal): void {
+    if (this.playMode === 'online' && modal !== 'none' && !isOnlineModalSupported(modal)) {
+      this.showToast('この機能はシングルプレイ専用です');
+      return;
+    }
     this.activeModal = modal;
     this.input.setModalOpen(modal !== 'none');
     this.input.clearHeld();
@@ -1830,14 +1835,36 @@ export class GameEngine {
     void this.teleportTo(tx, ty);
   }
 
-  public warpToAlly(targetPlayerId: string): void {
-    if (this.phase !== 'playing') return;
-    if (this.playMode !== 'online') return;
-    if (this.onlineStatus !== 'connected') {
-      this.showToast('サーバーへ接続中です');
-      return;
+  public warpToAlly(targetPlayerId: string): { ok: boolean; error?: string } {
+    if (this.phase !== 'playing') {
+      return { ok: false, error: 'プレイ中のみワープできます' };
     }
-    this.netClient.send({ type: 'warp_ally', targetPlayerId });
+    if (this.playMode !== 'online') {
+      return { ok: false, error: 'オンラインモード専用機能です' };
+    }
+    if (this.onlineStatus !== 'connected') {
+      const msg = 'サーバーへ接続中です';
+      this.showToast(msg);
+      return { ok: false, error: msg };
+    }
+    if (this.onlineSelfDead || this.player.hp <= 0) {
+      const msg = '戦闘不能中はワープできません';
+      this.showToast(msg);
+      return { ok: false, error: msg };
+    }
+    const ally = this.onlineAllies.find((a) => a.playerId === targetPlayerId);
+    if (!ally) {
+      const msg = '対象の味方が見つかりません';
+      this.showToast(msg);
+      return { ok: false, error: msg };
+    }
+    const sent = this.netClient.send({ type: 'warp_ally', targetPlayerId });
+    if (!sent) {
+      const msg = 'ワープ要求を送信できませんでした';
+      this.showToast(msg);
+      return { ok: false, error: msg };
+    }
+    return { ok: true };
   }
 
   private consumeOnlineItem(itemId: string): void {
@@ -2678,6 +2705,10 @@ export class GameEngine {
   }
 
   public async resetWorldWithSeed(seed: number, enterPlaying = true): Promise<void> {
+    if (isOnlineActionBlocked(this.playMode, 'resetWorld')) {
+      this.showToast('オンラインモードではワールド初期化は利用できません');
+      return;
+    }
     const myGen = ++this.bootstrapGeneration;
     this.audio.unlock();
     this.worldConfig = {
@@ -2983,6 +3014,10 @@ export class GameEngine {
   }
 
   public swapSlots(a: SlotLocationRef, b: SlotLocationRef): void {
+    if (this.playMode === 'online' && (a.container === 'pouch' || b.container === 'pouch')) {
+      this.showToast('オンラインモードでは専用ポーチは利用できません');
+      return;
+    }
     // Online server-authoritative chest transfers prevent item duplication & desync
     if (this.playMode === 'online' && (a.container === 'chest' || b.container === 'chest')) {
       const validContainer = (ref: SlotLocationRef) =>
@@ -3813,6 +3848,10 @@ export class GameEngine {
   }
 
   public grantDevCombatKit(): void {
+    if (isOnlineActionBlocked(this.playMode, 'debugCheat')) {
+      this.showToast('オンラインモードではデバッグ付与は利用できません');
+      return;
+    }
     addItemToPlayer(this.player, 'iron_sword', 1);
     addItemToPlayer(this.player, 'arcane_staff', 1);
     addItemToPlayer(this.player, 'iron_shield', 1);
@@ -3854,6 +3893,10 @@ export class GameEngine {
   }
 
   public grantAutomationKit(): void {
+    if (isOnlineActionBlocked(this.playMode, 'debugCheat')) {
+      this.showToast('オンラインモードではデバッグ付与は利用できません');
+      return;
+    }
     addItemToPlayer(this.player, 'generator', 4);
     addItemToPlayer(this.player, 'wire', 60);
     addItemToPlayer(this.player, 'drill', 8);
@@ -3979,6 +4022,10 @@ export class GameEngine {
   }
 
   public simulateAutomationOffline(hours = 1): void {
+    if (isOnlineActionBlocked(this.playMode, 'debugCheat')) {
+      this.showToast('オンラインモードではオフライン精算は利用できません');
+      return;
+    }
     const dtSec = Math.max(60, hours * 3600);
     this.automation.settleElapsedTime(dtSec, this.getAutomationTickContext());
     this.playTimeSec += dtSec;
@@ -4047,6 +4094,10 @@ export class GameEngine {
   }
 
   public grantPhase5Kit(): void {
+    if (isOnlineActionBlocked(this.playMode, 'debugCheat')) {
+      this.showToast('オンラインモードではデバッグ付与は利用できません');
+      return;
+    }
     for (const entry of PHASE5_KIT_ITEMS) {
       addItemToPlayer(this.player, entry.itemId, entry.count);
     }
@@ -4312,6 +4363,10 @@ export class GameEngine {
   }
 
   public setTimeScale(scale: number): void {
+    if (isOnlineActionBlocked(this.playMode, 'debugCheat')) {
+      this.showToast('オンラインモードでは時間倍率の変更はできません');
+      return;
+    }
     this.timeScale = scale;
     this.logicAccum = 0;
     this.showToast(`時間倍率: ${scale}x`);
@@ -4458,6 +4513,10 @@ export class GameEngine {
   }
 
   public async exportSaveFile(): Promise<void> {
+    if (isOnlineActionBlocked(this.playMode, 'exportSave')) {
+      this.showToast('オンラインモードではセーブ書き出しは利用できません');
+      return;
+    }
     await this.saveAll(false);
     const result = await this.persistence.exportGzipBundle(
       WORLD_ID,
@@ -4471,6 +4530,10 @@ export class GameEngine {
   }
 
   public async importSaveFile(file: File): Promise<void> {
+    if (isOnlineActionBlocked(this.playMode, 'importSave')) {
+      this.showToast('オンラインモードではセーブ復元は利用できません');
+      return;
+    }
     try {
       // Phase 1: Strictly parse, validate, and construct all normalized state in memory BEFORE
       // touching any existing save data or live engine fields (non-destructive on failure).
@@ -4641,7 +4704,7 @@ export class GameEngine {
     }
   }
 
-  private showToast(msg: string): void {
+  public showToast(msg: string): void {
     this.toastMessage = msg;
     this.toastUntilSec = this.elapsedRealSec + 2.8;
     this.emitHud(true);

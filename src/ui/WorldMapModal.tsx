@@ -4,6 +4,7 @@ import { computePinchZoom } from '../simulation/TouchControlMath';
 import { getBiomeAt } from '../simulation/WorldGenerator';
 import { BossStatusSummary, WorldMapMarker } from '../types/entity';
 import { CHUNK_SIZE, WorldConfig } from '../types/world';
+import { computeMapCanvasMetrics, mapClientToWorldTile } from './uiGuards';
 
 export interface WorldMapExploredChunk {
   cx: number;
@@ -24,10 +25,12 @@ export interface WorldMapData {
   allies?: AllyMapMarker[];
 }
 
+export type WarpAllyResult = boolean | { ok: boolean; error?: string } | void;
+
 interface WorldMapModalProps {
   getWorldMapData: () => WorldMapData | null;
   getWorldMapRevision: () => number;
-  onWarpAlly?: (playerId: string) => void;
+  onWarpAlly?: (playerId: string) => WarpAllyResult;
   onClose: () => void;
 }
 
@@ -83,6 +86,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
   const dataRef = useRef<WorldMapData | null>(null);
   const lastPulledRevRef = useRef<number>(-1);
   const rafHandleRef = useRef<number>(0);
+  const [warpError, setWarpError] = useState<string | null>(null);
 
   // Pull initial world map snapshot once on mount
   const [mapMeta, setMapMeta] = useState<{
@@ -168,12 +172,25 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const rect = canvas.getBoundingClientRect();
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const metrics = computeMapCanvasMetrics(
+      rect.width > 1 ? rect.width : 1080,
+      rect.height > 1 ? rect.height : 580,
+      dpr,
+    );
+    if (canvas.width !== metrics.width || canvas.height !== metrics.height) {
+      canvas.width = metrics.width;
+      canvas.height = metrics.height;
+    }
+    ctx.setTransform(metrics.dpr, 0, 0, metrics.dpr, 0, 0);
+
     const { centerX, centerY, zoom } = cameraRef.current;
     const { showChunkGrid: drawChunkGrid, showMobGrid: drawMobGrid, showBossRings: drawBossRings } =
       togglesRef.current;
 
-    const width = canvas.width;
-    const height = canvas.height;
+    const width = metrics.cssWidth;
+    const height = metrics.cssHeight;
     const halfW = width / 2;
     const halfH = height / 2;
 
@@ -548,12 +565,9 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     const canvas = canvasRef.current;
     const drag = dragRef.current;
     if (drag && drag.active && drag.pointerId === e.pointerId && canvas) {
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
       const z = cameraRef.current.zoom;
-      const dx = ((e.clientX - drag.startX) * scaleX) / z;
-      const dy = ((e.clientY - drag.startY) * scaleY) / z;
+      const dx = (e.clientX - drag.startX) / z;
+      const dy = (e.clientY - drag.startY) / z;
       cameraRef.current.centerX = drag.origCenterX - dx;
       cameraRef.current.centerY = drag.origCenterY - dy;
       scheduleDraw();
@@ -567,11 +581,7 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     const hoverEl = hoverTextRef.current;
     if (canvas && data && hoverEl) {
       const rect = canvas.getBoundingClientRect();
-      const px = ((e.clientX - rect.left) / rect.width) * canvas.width;
-      const py = ((e.clientY - rect.top) / rect.height) * canvas.height;
-      const { centerX, centerY, zoom } = cameraRef.current;
-      const tx = Math.floor(centerX + (px - canvas.width / 2) / zoom);
-      const ty = Math.floor(centerY + (py - canvas.height / 2) / zoom);
+      const { tx, ty } = mapClientToWorldTile(e.clientX, e.clientY, rect, cameraRef.current);
       const prev = lastHoverTileRef.current;
       if (prev && prev.tx === tx && prev.ty === ty) return;
       lastHoverUpdateMsRef.current = nowMs;
@@ -581,6 +591,19 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
       hoverEl.textContent = `座標 (${tx}, ${ty}) · コア距離 ${dist} · ${biome.name}`;
     }
   };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const handleResize = () => scheduleDraw();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(handleResize);
+      ro.observe(canvas);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [scheduleDraw]);
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     activePointersRef.current.delete(e.pointerId);
@@ -691,6 +714,15 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
               <div className="text-[10px] font-semibold text-[#7dd3fc] px-0.5">
                 オンライン味方 ({mapMeta.allies.length})
               </div>
+              {warpError && (
+                <div
+                  role="alert"
+                  data-testid="worldmap-warp-error"
+                  className="px-2 py-1 rounded text-[10px] bg-[#361518] border border-[#ef4444]/60 text-[#fecaca]"
+                >
+                  {warpError}
+                </div>
+              )}
               <div className="space-y-1 max-h-40 overflow-y-auto">
                 {mapMeta.allies.map((ally) => {
                   const dist = Math.round(
@@ -723,7 +755,16 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
                           type="button"
                           data-testid={`map-warp-ally-${ally.playerId}`}
                           onClick={() => {
-                            onWarpAlly(ally.playerId);
+                            const res = onWarpAlly(ally.playerId);
+                            if (res === false) {
+                              setWarpError('ワープに失敗しました');
+                              return;
+                            }
+                            if (typeof res === 'object' && res !== null && !res.ok) {
+                              setWarpError(res.error ?? 'ワープに失敗しました');
+                              return;
+                            }
+                            setWarpError(null);
                             onClose();
                           }}
                           className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-[#143047] hover:bg-[#1c4464] border border-[#38bdf8]/45 text-[#bae6fd] shrink-0 cursor-pointer"

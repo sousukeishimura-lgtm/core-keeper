@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { HudSnapshot } from '../types/entity';
 
 export type TouchControlMode = 'auto' | 'on' | 'off';
@@ -35,6 +35,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onReturnTitle,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   return (
     <div
@@ -148,12 +149,45 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onResetWorld}
+                  data-testid="pause-reset-world-btn"
+                  onClick={() => setConfirmReset(true)}
                   className="py-2 px-3 text-sm font-medium text-[#f0b4a8] bg-[#2a1818] hover:bg-[#3a2020] border border-[#a84a3e]/40 rounded-md cursor-pointer transition-colors"
                 >
                   ワールド初期化
                 </button>
               </div>
+
+              {confirmReset && (
+                <div
+                  data-testid="pause-reset-confirm"
+                  className="p-3 rounded-md bg-[#2a1414] border border-[#ef4444]/60 space-y-2"
+                >
+                  <p className="text-xs text-[#fecaca]">
+                    現在のローカルワールドと持ち物が完全に消去されます。本当に初期化しますか？
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      data-testid="pause-reset-confirm-cancel"
+                      onClick={() => setConfirmReset(false)}
+                      className="py-1.5 px-2 text-xs font-medium text-[#d6ceb9] bg-[#1a202b] hover:bg-[#242c3b] rounded cursor-pointer"
+                    >
+                      キャンセル
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="pause-reset-confirm-exec"
+                      onClick={() => {
+                        setConfirmReset(false);
+                        onResetWorld();
+                      }}
+                      className="py-1.5 px-2 text-xs font-bold text-white bg-[#dc2626] hover:bg-[#ef4444] rounded cursor-pointer"
+                    >
+                      本当に初期化する
+                    </button>
+                  </div>
+                </div>
+              )}
             </>
           )}
 

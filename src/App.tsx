@@ -20,6 +20,7 @@ import { TitleOverlay } from './ui/TitleOverlay';
 import { WorldMapModal } from './ui/WorldMapModal';
 import { AllyEdgeIndicators } from './ui/AllyEdgeIndicators';
 import { ChatBox } from './ui/ChatBox';
+import { safeLocalStorageSet, setLocalStorageErrorHandler } from './storage/safeLocalStorage';
 
 const TOUCH_MODE_STORAGE_KEY = 'abyssal_touch_mode';
 
@@ -172,13 +173,18 @@ export default function App() {
     setTouchMode((prev) => {
       const next: TouchControlMode =
         prev === 'auto' ? 'on' : prev === 'on' ? 'off' : 'auto';
-      try {
-        window.localStorage.setItem(TOUCH_MODE_STORAGE_KEY, next);
-      } catch {
-        // Ignore storage errors
-      }
+      safeLocalStorageSet(TOUCH_MODE_STORAGE_KEY, next);
       return next;
     });
+  }, []);
+
+  useEffect(() => {
+    setLocalStorageErrorHandler((msg) => {
+      engineRef.current?.showToast(msg);
+    });
+    return () => {
+      setLocalStorageErrorHandler(null);
+    };
   }, []);
 
   useEffect(() => {
@@ -522,10 +528,18 @@ export default function App() {
             <button
               type="button"
               data-start="true"
+              data-testid="gameover-respawn-btn"
+              disabled={hud.playMode === 'online' && hud.onlineStatus !== 'connected'}
               onClick={() => engineRef.current?.respawnAtCore()}
-              className="w-full min-h-[44px] py-2.5 px-4 text-sm font-bold text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] rounded-md cursor-pointer transition-colors"
+              className={`w-full min-h-[44px] py-2.5 px-4 text-sm font-bold rounded-md transition-colors ${
+                hud.playMode === 'online' && hud.onlineStatus !== 'connected'
+                  ? 'bg-[#2a2f3a] text-[#8f8778] cursor-not-allowed'
+                  : 'text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] cursor-pointer'
+              }`}
             >
-              コア聖域で復活する
+              {hud.playMode === 'online' && hud.onlineStatus !== 'connected'
+                ? 'サーバー再接続待機中...'
+                : 'コア聖域で復活する'}
             </button>
           </div>
         </div>
@@ -533,6 +547,7 @@ export default function App() {
 
       {showDebug && (
         <DebugOverlay
+          playMode={hud.playMode}
           metrics={debugMetrics}
           bossSummaries={hud.bossSummaries}
           onSetTimeScale={(scale) => engineRef.current?.setTimeScale(scale)}

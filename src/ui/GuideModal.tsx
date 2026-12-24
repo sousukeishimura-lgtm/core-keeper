@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { evaluateBeginnerGuide } from '../simulation/BeginnerGuide';
 import { ActiveModal, HudSnapshot } from '../types/entity';
+import { isOnlineModalSupported } from './uiGuards';
 
 export type GuideTabId = 'steps' | 'controls' | 'systems' | 'automation';
 
@@ -156,15 +157,16 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                           >
                             {step.completed ? '完了' : step.progressText}
                           </span>
-                          {step.targetModal && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenModal(step.targetModal!)}
-                              className="px-2.5 py-1 text-[11px] font-semibold rounded bg-[#1d2535] hover:bg-[#283347] border border-[#c89a4b]/40 text-[#f5e7c9] cursor-pointer whitespace-nowrap"
-                            >
-                              {step.actionLabel}
-                            </button>
-                          )}
+                          {step.targetModal &&
+                            (hud.playMode !== 'online' || isOnlineModalSupported(step.targetModal)) && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenModal(step.targetModal!)}
+                                className="px-2.5 py-1 text-[11px] font-semibold rounded bg-[#1d2535] hover:bg-[#283347] border border-[#c89a4b]/40 text-[#f5e7c9] cursor-pointer whitespace-nowrap"
+                              >
+                                {step.actionLabel}
+                              </button>
+                            )}
                         </div>
                       </div>
                       <p className="mt-1.5 text-[11px] sm:text-xs text-[#b9b09e] leading-relaxed">
@@ -226,6 +228,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                         <dd className="font-mono-num text-[#f5ecd7]">Spaceキー長押し（盾装備時）</dd>
                       </div>
                       <div className="flex justify-between gap-2">
+                        <dt className="text-[#a9a08d]">回避ダッシュ（短時間無敵）</dt>
+                        <dd className="font-mono-num text-[#7dd3fc]">Shift キー</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
                         <dt className="text-[#a9a08d]">ホットバー選択</dt>
                         <dd className="font-mono-num text-[#f5ecd7]">1〜9, 0 / ホイール</dd>
                       </div>
@@ -236,6 +242,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                       <div className="flex justify-between gap-2">
                         <dt className="text-[#a9a08d]">装備セット切替</dt>
                         <dd className="font-mono-num text-[#f5ecd7]">Q キー</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-[#a9a08d]">コア聖域へ帰還ワープ</dt>
+                        <dd className="font-mono-num text-[#7dd3fc]">Home キー</dd>
                       </div>
                     </dl>
                   </div>
@@ -268,7 +278,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                         <dd className="font-mono-num text-[#d8b4fe]">V</dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-[#a9a08d]">全20体ボス・コア・魂</dt>
+                        <dt className="text-[#a9a08d]">ボス・コア・魂</dt>
                         <dd className="font-mono-num text-[#7dd3fc]">B</dd>
                       </div>
                       <div className="flex justify-between gap-2">
@@ -276,8 +286,12 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                         <dd className="font-mono-num text-[#34d399]">M</dd>
                       </div>
                       <div className="flex justify-between gap-2">
+                        <dt className="text-[#a9a08d]">オンラインチャット / ミュート</dt>
+                        <dd className="font-mono-num text-[#f5ecd7]">Enter / N</dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
                         <dt className="text-[#a9a08d]">冒険ガイド / 保存 / ポーズ</dt>
-                        <dd className="font-mono-num text-[#f5ecd7]">H / Ctrl+S / Esc</dd>
+                        <dd className="font-mono-num text-[#f5ecd7]">H / Ctrl+S / Esc・P</dd>
                       </div>
                     </dl>
                   </div>
@@ -355,17 +369,19 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                   <h3 className="text-xs sm:text-sm font-bold text-[#a5f3fc]">
                     完全自動採掘・精錬ラインの基本形
                   </h3>
-                  <button
-                    type="button"
-                    data-testid="guide-build-demo-btn"
-                    onClick={() => {
-                      onBuildDemoFactory();
-                      onClose();
-                    }}
-                    className="px-3 py-1.5 rounded text-xs font-semibold bg-[#1b3328] hover:bg-[#244536] border border-[#34d399]/50 text-[#a7f3d0] cursor-pointer whitespace-nowrap"
-                  >
-                    聖域横にサンプル工場を作って見る
-                  </button>
+                  {hud.playMode !== 'online' && (
+                    <button
+                      type="button"
+                      data-testid="guide-build-demo-btn"
+                      onClick={() => {
+                        onBuildDemoFactory();
+                        onClose();
+                      }}
+                      className="px-3 py-1.5 rounded text-xs font-semibold bg-[#1b3328] hover:bg-[#244536] border border-[#34d399]/50 text-[#a7f3d0] cursor-pointer whitespace-nowrap"
+                    >
+                      聖域横にサンプル工場を作って見る
+                    </button>
+                  )}
                 </div>
 
                 {/* Clear Visual Pipeline Flow */}

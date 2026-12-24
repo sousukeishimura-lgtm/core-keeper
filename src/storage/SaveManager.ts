@@ -1,5 +1,6 @@
 import { SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
+import { safeLocalStorageSet } from './safeLocalStorage';
 
 const DB_NAME = 'abyssal_core_db';
 const DB_VERSION = 1;
@@ -138,11 +139,7 @@ export class SaveManager {
   }
 
   public saveSettings(settings: LocalSettings): void {
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    } catch {
-      // Ignore quota errors
-    }
+    safeLocalStorageSet(SETTINGS_KEY, JSON.stringify(settings));
   }
 
   public async saveWorldMeta(meta: SavedWorldMeta): Promise<boolean> {

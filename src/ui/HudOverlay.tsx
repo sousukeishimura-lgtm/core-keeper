@@ -512,18 +512,20 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                   <span className="font-display text-xs font-bold leading-none">K</span>
                   <span className="text-[9px] leading-tight">スキル</span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="hud-cooking-btn"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    onToggleCooking();
-                  }}
-                  className="w-11 h-11 rounded bg-[#141925] border border-[#fb923c]/40 flex flex-col items-center justify-center text-[#fb923c] cursor-pointer"
-                >
-                  <span className="font-display text-xs font-bold leading-none">O</span>
-                  <span className="text-[9px] leading-tight">調理</span>
-                </button>
+                {hud.playMode !== 'online' && (
+                  <button
+                    type="button"
+                    data-testid="hud-cooking-btn"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onToggleCooking();
+                    }}
+                    className="w-11 h-11 rounded bg-[#141925] border border-[#fb923c]/40 flex flex-col items-center justify-center text-[#fb923c] cursor-pointer"
+                  >
+                    <span className="font-display text-xs font-bold leading-none">O</span>
+                    <span className="text-[9px] leading-tight">調理</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="hud-worldmap-btn"
@@ -538,6 +540,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                 </button>
                 <button
                   type="button"
+                  data-testid="hud-arena-btn"
                   onClick={() => {
                     setMobileMenuOpen(false);
                     onToggleCoreModal();
@@ -545,44 +548,36 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                   className="w-11 h-11 rounded bg-[#141925] border border-[#38bdf8]/40 flex flex-col items-center justify-center text-[#7dd3fc] cursor-pointer"
                 >
                   <span className="font-display text-xs font-bold leading-none">B</span>
-                  <span className="text-[9px] leading-tight">コア</span>
+                  <span className="text-[9px] leading-tight">コア/ボス</span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="hud-automation-btn"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    onToggleAutomation();
-                  }}
-                  className="w-11 h-11 rounded bg-[#141925] border border-[#06b6d4]/50 flex flex-col items-center justify-center text-[#22d3ee] cursor-pointer"
-                >
-                  <span className="font-display text-xs font-bold leading-none">U</span>
-                  <span className="text-[9px] leading-tight">自動化</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="hud-ranch-btn"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    onToggleRanch();
-                  }}
-                  className="w-11 h-11 rounded bg-[#141925] border border-[#c084fc]/50 flex flex-col items-center justify-center text-[#d8b4fe] cursor-pointer"
-                >
-                  <span className="font-display text-xs font-bold leading-none">V</span>
-                  <span className="text-[9px] leading-tight">牧場</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="hud-arena-btn"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    onToggleCoreModal();
-                  }}
-                  className="w-11 h-11 rounded bg-[#231622] border border-[#f43f5e]/50 flex flex-col items-center justify-center text-[#fda4af] cursor-pointer"
-                >
-                  <span className="font-display text-xs font-bold leading-none">B</span>
-                  <span className="text-[9px] leading-tight">アリーナ</span>
-                </button>
+                {hud.playMode !== 'online' && (
+                  <button
+                    type="button"
+                    data-testid="hud-automation-btn"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onToggleAutomation();
+                    }}
+                    className="w-11 h-11 rounded bg-[#141925] border border-[#06b6d4]/50 flex flex-col items-center justify-center text-[#22d3ee] cursor-pointer"
+                  >
+                    <span className="font-display text-xs font-bold leading-none">U</span>
+                    <span className="text-[9px] leading-tight">自動化</span>
+                  </button>
+                )}
+                {hud.playMode !== 'online' && (
+                  <button
+                    type="button"
+                    data-testid="hud-ranch-btn"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      onToggleRanch();
+                    }}
+                    className="w-11 h-11 rounded bg-[#141925] border border-[#c084fc]/50 flex flex-col items-center justify-center text-[#d8b4fe] cursor-pointer"
+                  >
+                    <span className="font-display text-xs font-bold leading-none">V</span>
+                    <span className="text-[9px] leading-tight">牧場</span>
+                  </button>
+                )}
                 {onWarpHome && (
                   <button
                     type="button"
@@ -721,8 +716,8 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
               <button
                 type="button"
                 tabIndex={-1}
-                aria-label="ボス・コア追跡 (B)"
-                title="第1幕ボス・コア奉納 (B)"
+                aria-label="ボス・コア・魂 (B)"
+                title="ボス・コア・魂 (B)"
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onToggleCoreModal();
@@ -737,7 +732,7 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                 tabIndex={-1}
                 data-testid="hud-guide-btn"
                 aria-label="冒険ガイド・操作マニュアル (H)"
-                title="冒険ガイド・操作説明 (H / ?)"
+                title="冒険ガイド・操作マニュアル (H / ?)"
                 onClick={(e) => {
                   e.currentTarget.blur();
                   onToggleGuide();
@@ -765,20 +760,22 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                 <span className="font-display text-xs font-bold">K</span>
               </button>
 
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-cooking-btn"
-                aria-label="調理鍋・料理図鑑 (O)"
-                title="2スロット調理鍋・図鑑 (O)"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleCooking();
-                }}
-                className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#fb923c] hover:text-[#fdba74] hover:border-[#fb923c]/70 transition-colors cursor-pointer"
-              >
-                <span className="font-display text-xs font-bold">O</span>
-              </button>
+              {hud.playMode !== 'online' && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-cooking-btn"
+                  aria-label="調理鍋・料理図鑑 (O)"
+                  title="2スロット調理鍋・図鑑 (O)"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleCooking();
+                  }}
+                  className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#fb923c] hover:text-[#fdba74] hover:border-[#fb923c]/70 transition-colors cursor-pointer"
+                >
+                  <span className="font-display text-xs font-bold">O</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -795,38 +792,42 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
                 <span className="font-display text-xs font-bold">M</span>
               </button>
 
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-automation-btn"
-                aria-label="電力・自動化管理 (U)"
-                title="電力ネットワーク・自動化管理 (U)"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleAutomation();
-                }}
-                className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#22d3ee] hover:text-[#a5f3fc] hover:border-[#22d3ee]/70 transition-colors cursor-pointer"
-              >
-                <span className="font-display text-xs font-bold">U</span>
-              </button>
+              {hud.playMode !== 'online' && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-automation-btn"
+                  aria-label="電力・自動化管理 (U)"
+                  title="電力ネットワーク・自動化管理 (U)"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleAutomation();
+                  }}
+                  className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#22d3ee] hover:text-[#a5f3fc] hover:border-[#22d3ee]/70 transition-colors cursor-pointer"
+                >
+                  <span className="font-display text-xs font-bold">U</span>
+                </button>
+              )}
             </div>
 
             {/* System Controls (Ranch / Save / Mute / Pause) */}
             <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                tabIndex={-1}
-                data-testid="hud-ranch-btn"
-                aria-label="牧場管理・全7種家畜 (V)"
-                title="牧場管理・全7種家畜 (V)"
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleRanch();
-                }}
-                className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#d8b4fe] hover:text-[#f3e8ff] hover:border-[#c084fc]/70 transition-colors cursor-pointer"
-              >
-                <span className="font-display text-xs font-bold">V</span>
-              </button>
+              {hud.playMode !== 'online' && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-ranch-btn"
+                  aria-label="牧場管理・全7種家畜 (V)"
+                  title="牧場管理・全7種家畜 (V)"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onToggleRanch();
+                  }}
+                  className="abyss-panel w-9 h-9 rounded flex items-center justify-center text-[#d8b4fe] hover:text-[#f3e8ff] hover:border-[#c084fc]/70 transition-colors cursor-pointer"
+                >
+                  <span className="font-display text-xs font-bold">V</span>
+                </button>
+              )}
 
               <button
                 type="button"

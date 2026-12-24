@@ -5,6 +5,7 @@ import {
   ServerToClientMessage,
   sanitizeNickname,
 } from '../../shared/protocol';
+import { safeLocalStorageSet } from '../storage/safeLocalStorage';
 
 const AUTH_STORAGE_PREFIX = 'abyssal_online_auth_v1';
 
@@ -65,11 +66,7 @@ export function saveStoredOnlineIdentity(
   identity: StoredOnlineIdentity,
 ): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(getAuthStorageKey(profile), JSON.stringify(identity));
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeLocalStorageSet(getAuthStorageKey(profile), JSON.stringify(identity));
 }
 
 export interface NetClientOptions {

@@ -36,8 +36,10 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
     return 'online';
   });
   const [nicknameInput, setNicknameInput] = useState(initialOnlineNickname);
+  const nicknameInitializedRef = useRef(Boolean(initialOnlineNickname));
   const [seedInput, setSeedInput] = useState(String(seed));
   const [showNewWorld, setShowNewWorld] = useState(false);
+  const [confirmNewWorld, setConfirmNewWorld] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -45,10 +47,11 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   }, [selectedMode, onModeChange]);
 
   useEffect(() => {
-    if (initialOnlineNickname && !nicknameInput) {
+    if (!nicknameInitializedRef.current && initialOnlineNickname) {
+      nicknameInitializedRef.current = true;
       setNicknameInput(initialOnlineNickname);
     }
-  }, [initialOnlineNickname, nicknameInput]);
+  }, [initialOnlineNickname]);
 
   const handlePrimaryStart = () => {
     if (hasExistingSave) {
@@ -64,14 +67,23 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
     onStartOnline(nicknameInput.trim());
   };
 
-  const handleCreateNew = () => {
+  const executeCreateNew = () => {
     const parsed = parseInt(seedInput, 10);
     const nextSeed =
       Number.isFinite(parsed) && parsed > 0
         ? parsed
         : Math.floor(Math.random() * 89999999 + 10000000);
     setSeedInput(String(nextSeed));
+    setConfirmNewWorld(false);
     onNewWorld(nextSeed);
+  };
+
+  const handleCreateNew = () => {
+    if (hasExistingSave && !confirmNewWorld) {
+      setConfirmNewWorld(true);
+      return;
+    }
+    executeCreateNew();
   };
 
   return (
@@ -193,7 +205,10 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                   type="text"
                   maxLength={20}
                   value={nicknameInput}
-                  onChange={(e) => setNicknameInput(e.target.value)}
+                  onChange={(e) => {
+                    nicknameInitializedRef.current = true;
+                    setNicknameInput(e.target.value);
+                  }}
                   placeholder="探索者名を入力 (空欄で自動)"
                   className="w-full min-h-[44px] px-3 py-2 text-sm bg-[#0f131b] text-[#f5ecd7] placeholder-[#7d7669] border border-[#8c7e66]/50 rounded-md focus:outline-none focus:border-[#38bdf8]"
                 />
@@ -279,13 +294,40 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                       </button>
                     </div>
                   </label>
-                  <button
-                    type="button"
-                    onClick={handleCreateNew}
-                    className="w-full py-2 px-4 text-sm font-semibold text-[#f5ecd7] bg-[#2a394a] hover:bg-[#35495e] border border-[#38bdf8]/45 rounded cursor-pointer whitespace-nowrap"
-                  >
-                    このシードで新規作成
-                  </button>
+                  {confirmNewWorld ? (
+                    <div
+                      data-testid="title-new-world-confirm"
+                      className="p-2.5 rounded bg-[#2a1414] border border-[#ef4444]/60 space-y-2"
+                    >
+                      <p className="text-xs text-[#fecaca]">
+                        既存セーブを上書きして新規ワールドを作成しますか？
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmNewWorld(false)}
+                          className="py-1.5 px-2 text-xs font-medium text-[#d6ceb9] bg-[#1a202b] hover:bg-[#242c3b] rounded cursor-pointer"
+                        >
+                          キャンセル
+                        </button>
+                        <button
+                          type="button"
+                          onClick={executeCreateNew}
+                          className="py-1.5 px-2 text-xs font-bold text-white bg-[#dc2626] hover:bg-[#ef4444] rounded cursor-pointer"
+                        >
+                          上書き作成
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleCreateNew}
+                      className="w-full py-2 px-4 text-sm font-semibold text-[#f5ecd7] bg-[#2a394a] hover:bg-[#35495e] border border-[#38bdf8]/45 rounded cursor-pointer whitespace-nowrap"
+                    >
+                      このシードで新規作成
+                    </button>
+                  )}
                 </div>
               )}
             </div>
