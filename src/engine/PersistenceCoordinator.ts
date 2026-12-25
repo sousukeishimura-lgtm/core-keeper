@@ -356,8 +356,14 @@ export class PersistenceCoordinator {
             }
           });
       }, OPFS_SAVE_TIMEOUT_MS);
-      if (typeof (timer as { unref?: () => void }).unref === 'function') {
-        (timer as { unref: () => void }).unref();
+      const timerCandidate: unknown = timer;
+      if (
+        typeof timerCandidate === 'object' &&
+        timerCandidate !== null &&
+        'unref' in timerCandidate &&
+        typeof timerCandidate.unref === 'function'
+      ) {
+        timerCandidate.unref();
       }
       this.inFlightOpfsSaves.set(key, {
         worldId,

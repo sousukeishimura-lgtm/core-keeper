@@ -82,39 +82,6 @@ export function overlayToDeviceKind(overlayId: OverlayId): AutomationDeviceKind 
   }
 }
 
-export function deviceKindToOverlay(kind: AutomationDeviceKind): OverlayId {
-  switch (kind) {
-    case 'wire':
-      return OverlayId.Wire;
-    case 'generator':
-      return OverlayId.Generator;
-    case 'lever':
-      return OverlayId.Lever;
-    case 'pressure_plate':
-      return OverlayId.PressurePlate;
-    case 'kinetic_dynamo':
-      return OverlayId.KineticDynamo;
-    case 'logic_circuit':
-      return OverlayId.LogicCircuit;
-    case 'cross_circuit':
-      return OverlayId.CrossCircuit;
-    case 'delay_circuit':
-      return OverlayId.DelayCircuit;
-    case 'electric_lamp':
-      return OverlayId.ElectricLamp;
-    case 'electric_door':
-      return OverlayId.ElectricDoor;
-    case 'conveyor':
-      return OverlayId.Conveyor;
-    case 'drill':
-      return OverlayId.Drill;
-    case 'robot_arm':
-      return OverlayId.RobotArm;
-    case 'fish_trap':
-      return OverlayId.FishTrap;
-  }
-}
-
 export function boulderOverlayToOre(overlayId: OverlayId): string | null {
   const map = AUTOMATION_CONFIG.boulderOreMap as Record<string, string>;
   return map[String(overlayId)] ?? null;

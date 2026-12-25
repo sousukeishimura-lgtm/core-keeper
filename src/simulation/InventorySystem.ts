@@ -353,14 +353,6 @@ export function addCookedDishToPlayerRemaining(
   return addCookedDishToPlayerDetailed(player, dish, count).remaining;
 }
 
-export function addCookedDishToPlayer(
-  player: PlayerState,
-  dish: CookedDishData,
-  count: number,
-): boolean {
-  return addCookedDishToPlayerDetailed(player, dish, count).added > 0;
-}
-
 /**
  * Checks whether two inventory slots can safely be merged into one stack
  * without losing distinct cookedData or durability/reinforcement metadata.
