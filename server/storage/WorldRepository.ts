@@ -68,6 +68,22 @@ export function verifyTokenHashConstantTime(expectedHex: string, actualHex: stri
 }
 
 /**
+ * Validates that a persisted or cloud-supplied schema_version string is a safe
+ * integer between 1 and SCHEMA_VERSION (inclusive). Rejects future/corrupt schemas.
+ */
+export function validateSchemaVersion(rawVersion: string): number {
+  const trimmed = rawVersion.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Unsupported database schema_version: ${rawVersion} (max supported: ${SCHEMA_VERSION})`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > SCHEMA_VERSION) {
+    throw new Error(`Unsupported database schema_version: ${rawVersion} (max supported: ${SCHEMA_VERSION})`);
+  }
+  return parsed;
+}
+
+/**
  * Single-file SQLite repository using Node.js built-in `node:sqlite` in WAL mode.
  * Supports atomic dirty-set batch flushing, strict parameterized queries, and
  * optional write-behind Cloud Firestore persistence.
@@ -164,9 +180,18 @@ export class WorldRepository {
     );
     this.stmtDeleteWorldDrop = this.db.prepare('DELETE FROM world_drops WHERE id = ?');
 
-    if (this.getMeta('schema_version') === null) {
+    const existingSchemaVersion = this.getMeta('schema_version');
+    if (existingSchemaVersion === null) {
       // Seed local schema_version directly without enqueueing a cloud write before hydrateFromCloud().
       this.stmtUpsertMeta.run('schema_version', String(SCHEMA_VERSION));
+    } else {
+      try {
+        validateSchemaVersion(existingSchemaVersion);
+      } catch (err) {
+        this.closed = true;
+        this.db.close();
+        throw err;
+      }
     }
   }
 
@@ -191,6 +216,10 @@ export class WorldRepository {
       snapshot.players.length === 0
     ) {
       return false;
+    }
+
+    if (snapshot.meta.schema_version !== undefined) {
+      validateSchemaVersion(snapshot.meta.schema_version);
     }
 
     let hydratedChunks = 0;

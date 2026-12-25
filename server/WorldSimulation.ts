@@ -135,6 +135,50 @@ const INNER_BARRIER_BIOMES = new Set([
   'ancient_stone',
 ]);
 
+export type WorldMetaKey =
+  | 'world_tick'
+  | 'seed'
+  | 'defeated_bosses'
+  | 'socketed_cores'
+  | 'great_barrier_unlocked';
+
+export function buildChunkSpatialBuckets<T extends { x: number; y: number }>(
+  entities: Iterable<T>,
+): Map<string, T[]> {
+  const buckets = new Map<string, T[]>();
+  for (const entity of entities) {
+    const cKey = serverChunkKey(
+      serverChunkCoord(Math.floor(entity.x)),
+      serverChunkCoord(Math.floor(entity.y)),
+    );
+    let bucket = buckets.get(cKey);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(cKey, bucket);
+    }
+    bucket.push(entity);
+  }
+  return buckets;
+}
+
+export function collectSubscribedFromChunkBuckets<T>(
+  buckets: ReadonlyMap<string, readonly T[]>,
+  subscribedKeys: Iterable<string>,
+  exclude?: (item: T) => boolean,
+): T[] {
+  const out: T[] = [];
+  for (const cKey of subscribedKeys) {
+    const bucket = buckets.get(cKey);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i++) {
+      const item = bucket[i];
+      if (exclude && exclude(item)) continue;
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 interface InventoryConservationBucket {
   totalCount: number;
   durabilities: number[];
@@ -499,11 +543,21 @@ export class WorldSimulation {
   private worldTick: number;
   private greatBarrierUnlocked: boolean;
   private simTimeSec = 0;
-  private dirtyMeta = false;
+  private readonly dirtyMetaKeys = new Set<WorldMetaKey>();
   private lastAlliesOnlineCount = -1;
   private lastAutoSaveMs = this.clockOriginWallMs;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private consecutiveTickErrors = 0;
+
+  private markMetaDirty(...keys: WorldMetaKey[]): void {
+    for (const key of keys) {
+      this.dirtyMetaKeys.add(key);
+    }
+  }
+
+  public getDirtyMetaKeys(): ReadonlySet<WorldMetaKey> {
+    return this.dirtyMetaKeys;
+  }
 
   /**
    * Returns a per-instance monotonic epoch-like timestamp in milliseconds.
@@ -544,8 +598,9 @@ export class WorldSimulation {
         // Ignore corrupt saved cores list
       }
     }
-    if (ARC1_CORE_IDS.every((id) => this.socketedCoreIds.has(id))) {
+    if (!this.greatBarrierUnlocked && ARC1_CORE_IDS.every((id) => this.socketedCoreIds.has(id))) {
       this.greatBarrierUnlocked = true;
+      this.markMetaDirty('great_barrier_unlocked');
     }
     this.generator = new ServerWorldGenerator(seed);
 
@@ -673,7 +728,7 @@ export class WorldSimulation {
           return rem;
         },
         onDefeatedBossChanged: () => {
-          this.dirtyMeta = true;
+          this.markMetaDirty('defeated_bosses');
         },
         onSaveImportantDrop: (drop) => {
           const meta: OnlineDropSlotMeta = {};
@@ -1727,8 +1782,9 @@ export class WorldSimulation {
       ARC1_CORE_IDS.every((id) => this.socketedCoreIds.has(id));
     if (unlockedNow) {
       this.greatBarrierUnlocked = true;
+      this.markMetaDirty('great_barrier_unlocked');
     }
-    this.dirtyMeta = true;
+    this.markMetaDirty('socketed_cores');
     this.commitPlayerInventory(rt, true);
 
     const coreName = getItemDef(coreItemId)?.name ?? coreItemId;
@@ -2657,7 +2713,7 @@ export class WorldSimulation {
     if (hasActiveWorld) {
       this.worldTick++;
       this.simTimeSec += SERVER_TICK_DT;
-      this.dirtyMeta = true;
+      this.markMetaDirty('world_tick');
     }
 
     // 1. Process player inputs with strict movement dt credit budget (C-3) & lava hazards (H-1)
@@ -2917,35 +2973,32 @@ export class WorldSimulation {
       }
 
       const aoiBuckets = this.combat.buildAoiSnapshotBuckets();
+      const allRemoteSnapshots: RemotePlayerSnapshot[] = [];
+      for (const other of this.players.values()) {
+        allRemoteSnapshots.push({
+          playerId: other.record.playerId,
+          nickname: other.record.nickname,
+          color: other.color,
+          x: other.record.x,
+          y: other.record.y,
+          facingX: other.facingX,
+          facingY: other.facingY,
+          swinging: other.swingUntilMs > nowMs,
+          dashing: other.dashActiveSec > 0,
+          blocking: other.blocking,
+          dead: other.record.hp <= 0,
+          appearance: other.cachedAppearance,
+        });
+      }
+      const playersByChunk = buildChunkSpatialBuckets(allRemoteSnapshots);
 
       for (const viewer of this.players.values()) {
         const subscribedKeys = this.projector.getPlayerSubscribedKeys(viewer.record.playerId);
-
-        const visibleRemotes: RemotePlayerSnapshot[] = [];
-        for (const other of this.players.values()) {
-          if (other.record.playerId === viewer.record.playerId) continue;
-          const otherChunkKey = serverChunkKey(
-            serverChunkCoord(Math.floor(other.record.x)),
-            serverChunkCoord(Math.floor(other.record.y)),
-          );
-          if (!this.projector.isSubscribed(viewer.record.playerId, otherChunkKey)) {
-            continue;
-          }
-          visibleRemotes.push({
-            playerId: other.record.playerId,
-            nickname: other.record.nickname,
-            color: other.color,
-            x: other.record.x,
-            y: other.record.y,
-            facingX: other.facingX,
-            facingY: other.facingY,
-            swinging: other.swingUntilMs > nowMs,
-            dashing: other.dashActiveSec > 0,
-            blocking: other.blocking,
-            dead: other.record.hp <= 0,
-            appearance: other.cachedAppearance,
-          });
-        }
+        const visibleRemotes = collectSubscribedFromChunkBuckets(
+          playersByChunk,
+          subscribedKeys,
+          (other) => other.playerId === viewer.record.playerId,
+        );
 
         const viewerEnemies = [];
         const viewerProjectiles = [];
@@ -3138,7 +3191,7 @@ export class WorldSimulation {
       this.dirtyPlayers.size === 0 &&
       this.dirtyContainers.size === 0 &&
       this.deletedContainerIds.size === 0 &&
-      !this.dirtyMeta
+      this.dirtyMetaKeys.size === 0
     ) {
       return 0;
     }
@@ -3213,15 +3266,29 @@ export class WorldSimulation {
       deletedIds.push(cid);
     }
 
-    const meta = this.dirtyMeta
-      ? {
-          world_tick: String(this.worldTick),
-          seed: String(this.getSeed()),
-          defeated_bosses: JSON.stringify(this.combat.getDefeatedBossIds()),
-          socketed_cores: JSON.stringify(this.getSocketedCoreIds()),
-          great_barrier_unlocked: this.greatBarrierUnlocked ? '1' : '0',
+    let meta: Record<string, string> | undefined;
+    if (this.dirtyMetaKeys.size > 0) {
+      meta = {};
+      for (const key of this.dirtyMetaKeys) {
+        switch (key) {
+          case 'world_tick':
+            meta.world_tick = String(this.worldTick);
+            break;
+          case 'seed':
+            meta.seed = String(this.getSeed());
+            break;
+          case 'defeated_bosses':
+            meta.defeated_bosses = JSON.stringify(this.combat.getDefeatedBossIds());
+            break;
+          case 'socketed_cores':
+            meta.socketed_cores = JSON.stringify(this.getSocketedCoreIds());
+            break;
+          case 'great_barrier_unlocked':
+            meta.great_barrier_unlocked = this.greatBarrierUnlocked ? '1' : '0';
+            break;
         }
-      : undefined;
+      }
+    }
 
     const ops = this.repo.flushDirtyBatch({
       meta,
@@ -3241,7 +3308,7 @@ export class WorldSimulation {
     for (const cid of deletedIds) {
       this.deletedContainerIds.delete(cid);
     }
-    this.dirtyMeta = false;
+    this.dirtyMetaKeys.clear();
     return ops;
   }
 
@@ -3383,7 +3450,7 @@ export class WorldSimulation {
     for (const pid of this.players.keys()) {
       this.dirtyPlayers.add(pid);
     }
-    this.dirtyMeta = true;
+    this.markMetaDirty('world_tick');
     return this.flushDirty(nowMs);
   }
 }

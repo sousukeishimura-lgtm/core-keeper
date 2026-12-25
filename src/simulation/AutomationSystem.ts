@@ -230,6 +230,10 @@ function isPowerConsumerOrWire(kind: AutomationDeviceKind): boolean {
   return isPassiveConductor(kind) || kind === 'cross_circuit';
 }
 
+const DIRS_ALL: readonly Direction[] = [0, 1, 2, 3];
+const DIRS_NS: readonly Direction[] = [0, 2];
+const DIRS_EW: readonly Direction[] = [1, 3];
+
 export class AutomationSystem {
   public devices = new Map<string, AutomationDevice>();
   public boulders = new Map<string, OreBoulderEntity>();
@@ -238,6 +242,11 @@ export class AutomationSystem {
 
   private doorLampState = new Map<string, number>();
   private trapRollCounter = 0;
+  private readonly bfsDevQueue: AutomationDevice[] = [];
+  private readonly bfsAxisQueue: number[] = [];
+  private readonly bfsStrengthQueue: number[] = [];
+  private readonly logicOutputsScratch = new Map<string, number>();
+  private readonly logicDevicesScratch: AutomationDevice[] = [];
 
   public clear(): void {
     this.devices.clear();
@@ -418,7 +427,43 @@ export class AutomationSystem {
    */
   public evaluatePowerNetwork(): void {
     // Keep track of logic circuit outputs across relaxation passes
-    const logicOutputs = new Map<string, number>();
+    const logicOutputs = this.logicOutputsScratch;
+    const logicDevices = this.logicDevicesScratch;
+    logicOutputs.clear();
+    logicDevices.length = 0;
+
+    const qDev = this.bfsDevQueue;
+    const qAxis = this.bfsAxisQueue;
+    const qStrength = this.bfsStrengthQueue;
+
+    const enqueue = (dev: AutomationDevice, axis: 0 | 1 | 2, strength: number) => {
+      if (strength <= 0) return;
+      if (dev.kind === 'cross_circuit') {
+        if (axis === 1) {
+          if (strength <= (dev.powerNS ?? 0)) return;
+          dev.powerNS = strength;
+          dev.power = Math.max(dev.powerNS, dev.powerEW ?? 0);
+          qDev.push(dev);
+          qAxis.push(1);
+          qStrength.push(strength);
+        } else if (axis === 2) {
+          if (strength <= (dev.powerEW ?? 0)) return;
+          dev.powerEW = strength;
+          dev.power = Math.max(dev.powerNS ?? 0, dev.powerEW);
+          qDev.push(dev);
+          qAxis.push(2);
+          qStrength.push(strength);
+        }
+        return;
+      }
+      if (isPassiveConductor(dev.kind)) {
+        if (strength <= dev.power) return;
+        dev.power = strength;
+        qDev.push(dev);
+        qAxis.push(0);
+        qStrength.push(strength);
+      }
+    };
 
     const maxPasses = 8;
     for (let pass = 0; pass < maxPasses; pass++) {
@@ -429,6 +474,7 @@ export class AutomationSystem {
           dev.powerNS = 0;
           dev.powerEW = 0;
         } else if (dev.kind === 'logic_circuit') {
+          if (pass === 0) logicDevices.push(dev);
           dev.power = logicOutputs.get(dev.key) ?? 0;
         } else if (dev.kind === 'delay_circuit') {
           dev.power = dev.delayOutput ?? 0;
@@ -437,59 +483,32 @@ export class AutomationSystem {
         }
       }
 
-      // Queue entries: { dev, axis: 'all' | 'ns' | 'ew', strength }
-      interface QueueNode {
-        dev: AutomationDevice;
-        axis: 'all' | 'ns' | 'ew';
-        strength: number;
-      }
-      const queue: QueueNode[] = [];
-
-      const enqueue = (dev: AutomationDevice, axis: 'all' | 'ns' | 'ew', strength: number) => {
-        if (strength <= 0) return;
-        if (dev.kind === 'cross_circuit') {
-          if (axis === 'ns') {
-            if (strength <= (dev.powerNS ?? 0)) return;
-            dev.powerNS = strength;
-            dev.power = Math.max(dev.powerNS, dev.powerEW ?? 0);
-            queue.push({ dev, axis: 'ns', strength });
-          } else if (axis === 'ew') {
-            if (strength <= (dev.powerEW ?? 0)) return;
-            dev.powerEW = strength;
-            dev.power = Math.max(dev.powerNS ?? 0, dev.powerEW);
-            queue.push({ dev, axis: 'ew', strength });
-          }
-          return;
-        }
-        if (isPassiveConductor(dev.kind)) {
-          if (strength <= dev.power) return;
-          dev.power = strength;
-          queue.push({ dev, axis: 'all', strength });
-        }
-      };
+      qDev.length = 0;
+      qAxis.length = 0;
+      qStrength.length = 0;
 
       // Seed direct power sources & active gate outputs
       for (const dev of this.devices.values()) {
         if (dev.kind === 'generator') {
-          enqueue(dev, 'all', AUTOMATION_CONFIG.power.generatorStrength);
+          enqueue(dev, 0, AUTOMATION_CONFIG.power.generatorStrength);
         } else if (dev.kind === 'lever' && dev.leverOn) {
-          enqueue(dev, 'all', AUTOMATION_CONFIG.power.leverStrength);
+          enqueue(dev, 0, AUTOMATION_CONFIG.power.leverStrength);
         } else if (dev.kind === 'pressure_plate' && dev.platePressed) {
-          enqueue(dev, 'all', AUTOMATION_CONFIG.power.pressurePlateStrength);
+          enqueue(dev, 0, AUTOMATION_CONFIG.power.pressurePlateStrength);
         } else if (dev.kind === 'kinetic_dynamo' && (dev.pulseTimer ?? 0) > 0) {
-          enqueue(dev, 'all', AUTOMATION_CONFIG.power.kineticDynamoStrength);
+          enqueue(dev, 0, AUTOMATION_CONFIG.power.kineticDynamoStrength);
         } else if (dev.kind === 'logic_circuit' && dev.power > 0) {
           // Emit into front tile in direction dev.dir (already attenuated by -1 at gate output)
           const nx = dev.tx + DIR_DX[dev.dir];
           const ny = dev.ty + DIR_DY[dev.dir];
           const target = this.devices.get(tileKey(nx, ny));
           if (target && isPowerConsumerOrWire(target.kind)) {
-            const targetAxis =
+            const targetAxis: 0 | 1 | 2 =
               target.kind === 'cross_circuit'
                 ? dev.dir === 0 || dev.dir === 2
-                  ? 'ns'
-                  : 'ew'
-                : 'all';
+                  ? 1
+                  : 2
+                : 0;
             enqueue(target, targetAxis, dev.power);
           }
         } else if (dev.kind === 'delay_circuit' && (dev.delayOutput ?? 0) > 0) {
@@ -498,12 +517,12 @@ export class AutomationSystem {
           const ny = dev.ty + DIR_DY[dev.dir];
           const target = this.devices.get(tileKey(nx, ny));
           if (target && isPowerConsumerOrWire(target.kind)) {
-            const targetAxis =
+            const targetAxis: 0 | 1 | 2 =
               target.kind === 'cross_circuit'
                 ? dev.dir === 0 || dev.dir === 2
-                  ? 'ns'
-                  : 'ew'
-                : 'all';
+                  ? 1
+                  : 2
+                : 0;
             enqueue(target, targetAxis, outVal);
           }
         }
@@ -511,12 +530,14 @@ export class AutomationSystem {
 
       // Max-strength BFS propagation
       let head = 0;
-      while (head < queue.length) {
-        const cur = queue[head++];
-        const { dev, axis, strength } = cur;
+      while (head < qDev.length) {
+        const dev = qDev[head];
+        const axis = qAxis[head];
+        const strength = qStrength[head];
+        head++;
         // Skip stale queue entries
         if (dev.kind === 'cross_circuit') {
-          const currentAxisStrength = axis === 'ns' ? (dev.powerNS ?? 0) : (dev.powerEW ?? 0);
+          const currentAxisStrength = axis === 1 ? (dev.powerNS ?? 0) : (dev.powerEW ?? 0);
           if (strength < currentAxisStrength) continue;
         } else if (strength < dev.power) {
           continue;
@@ -525,32 +546,36 @@ export class AutomationSystem {
         const nextStrength = strength - 1;
         if (nextStrength <= 0) continue;
 
-        const dirs: Direction[] =
+        const dirs =
           dev.kind === 'cross_circuit'
-            ? axis === 'ns'
-              ? [0, 2]
-              : [1, 3]
-            : [0, 1, 2, 3];
+            ? axis === 1
+              ? DIRS_NS
+              : DIRS_EW
+            : DIRS_ALL;
 
-        for (const d of dirs) {
+        for (let di = 0; di < dirs.length; di++) {
+          const d = dirs[di];
           const nx = dev.tx + DIR_DX[d];
           const ny = dev.ty + DIR_DY[d];
           const neighbor = this.devices.get(tileKey(nx, ny));
           if (!neighbor || !isPowerConsumerOrWire(neighbor.kind)) continue;
-          const targetAxis =
+          const targetAxis: 0 | 1 | 2 =
             neighbor.kind === 'cross_circuit'
               ? d === 0 || d === 2
-                ? 'ns'
-                : 'ew'
-              : 'all';
+                ? 1
+                : 2
+              : 0;
           enqueue(neighbor, targetAxis, nextStrength);
         }
       }
 
+      if (logicDevices.length === 0) break;
+
       // Evaluate all logic circuits from current settled passive field
       let anyLogicChanged = false;
-      for (const dev of this.devices.values()) {
-        if (dev.kind !== 'logic_circuit') continue;
+      const required = AUTOMATION_CONFIG.power.logicRequiredPoweredInputs;
+      for (let li = 0; li < logicDevices.length; li++) {
+        const dev = logicDevices[li];
         let poweredCount = 0;
         let maxInput = 0;
         for (let d = 0; d < 4; d++) {
@@ -566,7 +591,6 @@ export class AutomationSystem {
             if (sig > maxInput) maxInput = sig;
           }
         }
-        const required = AUTOMATION_CONFIG.power.logicRequiredPoweredInputs;
         const newOut = poweredCount === required ? Math.max(0, maxInput - 1) : 0;
         const prevOut = logicOutputs.get(dev.key) ?? 0;
         if (newOut !== prevOut) {
@@ -578,6 +602,13 @@ export class AutomationSystem {
 
       if (!anyLogicChanged) break;
     }
+
+    // Release temporary device references kept in scratch queues
+    qDev.length = 0;
+    qAxis.length = 0;
+    qStrength.length = 0;
+    logicDevices.length = 0;
+    logicOutputs.clear();
 
     // Track whether any electric_door open/closed state or electric_lamp power changed
     let lightingChanged = false;
@@ -600,7 +631,7 @@ export class AutomationSystem {
       }
     }
     if (activeDoorLampCount !== this.doorLampState.size) {
-      for (const key of Array.from(this.doorLampState.keys())) {
+      for (const key of this.doorLampState.keys()) {
         const dev = this.devices.get(key);
         if (!dev || (dev.kind !== 'electric_door' && dev.kind !== 'electric_lamp')) {
           this.doorLampState.delete(key);
@@ -813,14 +844,16 @@ export class AutomationSystem {
     for (const dev of this.devices.values()) {
       if (dev.kind !== 'fish_trap') continue;
       if (!dev.trapStorage) dev.trapStorage = {};
-      const currentTotal = Object.values(dev.trapStorage).reduce((s, c) => s + c, 0);
+      let currentTotal = 0;
+      for (const itemKey in dev.trapStorage) {
+        currentTotal += dev.trapStorage[itemKey];
+      }
       if (currentTotal >= trapMax) continue;
 
       dev.workAccum = (dev.workAccum ?? 0) + dtSec;
       while (dev.workAccum >= trapInterval) {
         dev.workAccum -= trapInterval;
-        const storedNow = Object.values(dev.trapStorage).reduce((s, c) => s + c, 0);
-        if (storedNow >= trapMax) break;
+        if (currentTotal >= trapMax) break;
         // Deterministic weighted selection
         this.trapRollCounter = (this.trapRollCounter + 1) % 10000;
         const roll = ((this.trapRollCounter * 37 + dev.tx * 13 + dev.ty * 29) % totalWeight + totalWeight) % totalWeight;
@@ -834,20 +867,37 @@ export class AutomationSystem {
           }
         }
         dev.trapStorage[picked] = (dev.trapStorage[picked] ?? 0) + 1;
+        currentTotal++;
       }
     }
 
     // 6. Conveyor Belts (power-free item movement)
     this.stepConveyors(dtSec, ctx.droppedItems, isMacroStep, ctx.getWallAt);
 
-    // Build chest tile lookup once for Robot Arms
+    // Check if any powered robot_arm exists before allocating tile lookup maps
     const armCycle = AUTOMATION_CONFIG.logistics.robotArmCycleSec;
-    const chestByTile = new Map<string, ChestEntity>();
-    for (const ch of ctx.chests.values()) {
-      chestByTile.set(tileKey(ch.tx, ch.ty), ch);
+    let hasPoweredArm = false;
+    for (const dev of this.devices.values()) {
+      if (dev.kind === 'robot_arm' && dev.power > 0) {
+        hasPoweredArm = true;
+        break;
+      }
     }
 
+    let chestByTile: Map<string, ChestEntity> | null = null;
+    const ensureChestByTile = (): Map<string, ChestEntity> => {
+      if (!chestByTile) {
+        chestByTile = new Map<string, ChestEntity>();
+        for (const ch of ctx.chests.values()) {
+          chestByTile.set(tileKey(ch.tx, ch.ty), ch);
+        }
+      }
+      return chestByTile;
+    };
+
     const runRobotArmsBatch = (addDt: boolean) => {
+      if (!hasPoweredArm) return;
+      const chestsMap = ensureChestByTile();
       const dropsByTile = new Map<string, DroppedItem[]>();
       for (let i = 0; i < ctx.droppedItems.length; i++) {
         const drop = ctx.droppedItems[i];
@@ -868,7 +918,7 @@ export class AutomationSystem {
         const maxCycles = Math.floor((dev.workAccum ?? 0) / armCycle);
         let movedCount = 0;
         for (let c = 0; c < maxCycles; c++) {
-          if (this.tryRobotArmTransfer(dev, ctx, chestByTile, dropsByTile)) {
+          if (this.tryRobotArmTransfer(dev, ctx, chestsMap, dropsByTile)) {
             movedCount++;
           } else {
             break;
@@ -884,7 +934,7 @@ export class AutomationSystem {
     };
 
     // In macro steps, feed furnaces BEFORE smelting so ores mined on this step can smelt & be extracted cleanly
-    if (isMacroStep) {
+    if (isMacroStep && hasPoweredArm) {
       runRobotArmsBatch(true);
     }
 
@@ -916,14 +966,16 @@ export class AutomationSystem {
 
     // 8. Robot Arms (strict 1-tile gap pickup behind arm, dropoff 1 tile ahead)
     if (isMacroStep) {
-      // Finish any remaining arm transfer budget for newly smelted ingots
-      runRobotArmsBatch(false);
-      for (const dev of this.devices.values()) {
-        if (dev.kind === 'robot_arm' && dev.power > 0) {
-          dev.workAccum = Math.min(dev.workAccum ?? 0, armCycle);
+      if (hasPoweredArm) {
+        // Finish any remaining arm transfer budget for newly smelted ingots
+        runRobotArmsBatch(false);
+        for (const dev of this.devices.values()) {
+          if (dev.kind === 'robot_arm' && dev.power > 0) {
+            dev.workAccum = Math.min(dev.workAccum ?? 0, armCycle);
+          }
         }
       }
-    } else {
+    } else if (hasPoweredArm) {
       runRobotArmsBatch(true);
     }
   }

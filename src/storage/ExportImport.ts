@@ -7,6 +7,7 @@ import {
   sanitizeFoodBuffSpec,
   sanitizeInventorySlotShared,
   sanitizeStringArray,
+  stripControlAndBidi,
 } from '../../shared/protocol';
 import { ALL_SKILLS, CATTLE_CONFIG, CATTLE_SPECIES_DEFS, getItemDef } from '../data/registry';
 import { normalizePouches } from '../simulation/InventorySystem';
@@ -629,7 +630,7 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
         )
         .map((m) => ({
           ...m,
-          label: m.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40),
+          label: stripControlAndBidi(m.label).trim().slice(0, 40),
         }))
     : undefined;
 

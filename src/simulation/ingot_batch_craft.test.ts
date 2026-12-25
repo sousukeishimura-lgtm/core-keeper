@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { WorldRepository } from '../../server/storage/WorldRepository';
 import { WorldSimulation } from '../../server/WorldSimulation';
@@ -58,9 +59,10 @@ function makeTestPlayer(): PlayerState {
 }
 
 function tempDbPath(label: string): string {
-  const dir = path.resolve(process.cwd(), 'data', 'test-tmp');
-  fs.mkdirSync(dir, { recursive: true });
-  return path.join(dir, `ingot-batch-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`);
+  return path.join(
+    os.tmpdir(),
+    `ingot-batch-${label}-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.sqlite`,
+  );
 }
 
 function cleanupSqliteFiles(dbPath: string): void {
@@ -134,7 +136,7 @@ test('craftAllIngotsFromInventory batch-smelts multiple ore types across hotbar,
 
 test('Online WorldSimulation enforces Furnace for batch ingot crafting and ReinforceBench for repair/reinforce', () => {
   const dbPath = tempDbPath('stations');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {

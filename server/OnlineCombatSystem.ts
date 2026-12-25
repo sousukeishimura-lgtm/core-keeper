@@ -48,6 +48,52 @@ import type {
 import type { CookedDishData } from '../src/types/item';
 import { OverlayId, WallId, type WorldConfig, getOverlayId, getWallId } from '../src/types/world';
 
+export const ONLINE_SPATIAL_CELL_SIZE = 8;
+
+function spatialCellKey(cx: number, cy: number): string {
+  return `${cx},${cy}`;
+}
+
+export function buildSpatialGrid<T extends { x: number; y: number }>(
+  items: readonly T[],
+  cellSize = ONLINE_SPATIAL_CELL_SIZE,
+): Map<string, T[]> {
+  const grid = new Map<string, T[]>();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const cx = Math.floor(item.x / cellSize);
+    const cy = Math.floor(item.y / cellSize);
+    const key = spatialCellKey(cx, cy);
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(item);
+  }
+  return grid;
+}
+
+export function forEachSpatialNeighbor<T>(
+  grid: ReadonlyMap<string, readonly T[]>,
+  x: number,
+  y: number,
+  visitor: (item: T) => boolean | void,
+  cellSize = ONLINE_SPATIAL_CELL_SIZE,
+): void {
+  const cx = Math.floor(x / cellSize);
+  const cy = Math.floor(y / cellSize);
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const bucket = grid.get(spatialCellKey(cx + ox, cy + oy));
+      if (!bucket) continue;
+      for (let i = 0; i < bucket.length; i++) {
+        if (visitor(bucket[i]) === false) return;
+      }
+    }
+  }
+}
+
 export interface OnlineCombatPlayerView {
   playerId: string;
   x: number;
@@ -543,10 +589,11 @@ export class OnlineCombatSystem {
     for (const p of this.host.getPlayers()) {
       if (!p.dead && p.hp > 0) alivePlayers.push(p);
     }
+    const playerGrid = buildSpatialGrid(alivePlayers);
     this.evaluateSpawnsIfDue(alivePlayers);
-    this.stepEnemies(dt, alivePlayers);
-    this.stepProjectiles(dt, alivePlayers);
-    this.stepDrops(dt, alivePlayers);
+    this.stepEnemies(dt, alivePlayers, playerGrid);
+    this.stepProjectiles(dt, playerGrid);
+    this.stepDrops(dt, alivePlayers, playerGrid);
   }
 
   private canEnemyOccupy(wx: number, wy: number, radius: number): boolean {
@@ -571,6 +618,38 @@ export class OnlineCombatSystem {
       }
     }
     return best ? { player: best, dist: Math.sqrt(bestDistSq), dx: bestDx, dy: bestDy } : null;
+  }
+
+  private findNearestPlayerInGrid(
+    x: number,
+    y: number,
+    playerGrid: ReadonlyMap<string, readonly OnlineCombatPlayerView[]>,
+  ): { player: OnlineCombatPlayerView; dist: number; dx: number; dy: number } | null {
+    const state: {
+      player: OnlineCombatPlayerView | null;
+      distSq: number;
+      dx: number;
+      dy: number;
+    } = {
+      player: null,
+      distSq: Number.POSITIVE_INFINITY,
+      dx: 0,
+      dy: 0,
+    };
+    forEachSpatialNeighbor(playerGrid, x, y, (p) => {
+      const dx = p.x - x;
+      const dy = p.y - y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < state.distSq) {
+        state.distSq = dSq;
+        state.player = p;
+        state.dx = dx;
+        state.dy = dy;
+      }
+    });
+    return state.player
+      ? { player: state.player, dist: Math.sqrt(state.distSq), dx: state.dx, dy: state.dy }
+      : null;
   }
 
   private evaluateSpawnsIfDue(alivePlayers: OnlineCombatPlayerView[]): void {
@@ -642,11 +721,18 @@ export class OnlineCombatSystem {
     this.spawnPlayerCursor = (startIdx + 1) % playerCount;
   }
 
-  private stepEnemies(dt: number, alivePlayers: OnlineCombatPlayerView[]): void {
+  private stepEnemies(
+    dt: number,
+    alivePlayers: OnlineCombatPlayerView[],
+    playerGrid: ReadonlyMap<string, readonly OnlineCombatPlayerView[]>,
+  ): void {
     let activeAttackTokens = 0;
+    const activeEnemies: EnemyInstance[] = [];
     for (const e of this.enemies) {
       if (e.state === 'windup' || e.state === 'attack') activeAttackTokens++;
+      if (e.state !== 'dying') activeEnemies.push(e);
     }
+    const enemyGrid = buildSpatialGrid(activeEnemies);
 
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
@@ -712,12 +798,12 @@ export class OnlineCombatSystem {
         if (e.policy === 'boss_worm' || this.canEnemyOccupy(nextX, nextY, e.radius * 0.7)) {
           e.x = nextX; e.y = nextY;
         }
-        for (const p of alivePlayers) {
-          if (p.invulnSec > 0) continue;
+        forEachSpatialNeighbor(playerGrid, e.x, e.y, (p) => {
+          if (p.invulnSec > 0) return;
           if (Math.hypot(p.x - e.x, p.y - e.y) <= e.radius + ONLINE_PLAYER_RADIUS + 0.35) {
             this.applyDamageToPlayer(p, e.damage, false);
           }
-        }
+        });
         if (e.stateTimer <= 0) {
           e.state = 'recover';
           e.stateTimer = 0.35;
@@ -760,13 +846,11 @@ export class OnlineCombatSystem {
           targetVy = (ny * 0.75 + Math.sin(e.orbitAngle) * 0.45) * e.speed;
         }
 
-        // Zero-allocation scalar soft separation force so packs fan out and flank instead of stacking
+        // Spatial-grid soft separation force so packs fan out and flank instead of stacking
         let sepX = 0;
         let sepY = 0;
-        for (let j = 0; j < this.enemies.length; j++) {
-          if (j === i) continue;
-          const other = this.enemies[j];
-          if (other.state === 'dying') continue;
+        forEachSpatialNeighbor(enemyGrid, e.x, e.y, (other) => {
+          if (other.uid === e.uid || other.state === 'dying') return;
           const ox = e.x - other.x;
           const oy = e.y - other.y;
           const minDist = e.radius + other.radius + 0.35;
@@ -782,7 +866,7 @@ export class OnlineCombatSystem {
               sepY += (i & 2 ? 1 : -1) * 1.2;
             }
           }
-        }
+        });
         targetVx += sepX;
         targetVy += sepY;
 
@@ -798,12 +882,12 @@ export class OnlineCombatSystem {
           if (this.canEnemyOccupy(e.x, my, e.radius * 0.65)) e.y = my;
         }
 
-        for (const p of alivePlayers) {
-          if (p.dead || p.hp <= 0 || p.invulnSec > 0) continue;
+        forEachSpatialNeighbor(playerGrid, e.x, e.y, (p) => {
+          if (p.dead || p.hp <= 0 || p.invulnSec > 0) return;
           if (Math.hypot(p.x - e.x, p.y - e.y) <= e.radius + ONLINE_PLAYER_RADIUS + 0.12) {
             this.applyDamageToPlayer(p, computeEnemyContactDamage(e.damage, stageMult.contactDmgMult), false);
           }
-        }
+        });
       } else {
         e.state = 'idle'; e.vx *= 0.8; e.vy *= 0.8;
       }
@@ -878,7 +962,17 @@ export class OnlineCombatSystem {
     });
   }
 
-  private stepProjectiles(dt: number, alivePlayers: OnlineCombatPlayerView[]): void {
+  private stepProjectiles(
+    dt: number,
+    playerGrid: ReadonlyMap<string, readonly OnlineCombatPlayerView[]>,
+  ): void {
+    const activeEnemies: EnemyInstance[] = [];
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.hp > 0 && e.state !== 'dying') activeEnemies.push(e);
+    }
+    const enemyGrid = buildSpatialGrid(activeEnemies);
+
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
       p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
@@ -894,28 +988,35 @@ export class OnlineCombatSystem {
 
       if (p.fromPlayer) {
         let hit = false;
-        for (const e of this.enemies) {
-          if (e.hp <= 0 || e.state === 'dying') continue;
+        forEachSpatialNeighbor(enemyGrid, p.x, p.y, (e) => {
+          if (e.hp <= 0 || e.state === 'dying') return;
           if (Math.hypot(e.x - p.x, e.y - p.y) <= e.radius + p.radius) {
             this.damageEnemy(e, p.damage, Boolean(p.isCrit), p.vx, p.vy, p.ownerPlayerId);
-            hit = true; break;
+            hit = true;
+            return false;
           }
-        }
+        });
         if (hit) this.projectiles.splice(i, 1);
       } else {
-        for (const pl of alivePlayers) {
-          if (pl.dead || pl.hp <= 0 || pl.invulnSec > 0) continue;
+        let hitPlayer = false;
+        forEachSpatialNeighbor(playerGrid, p.x, p.y, (pl) => {
+          if (pl.dead || pl.hp <= 0 || pl.invulnSec > 0) return;
           if (Math.hypot(pl.x - p.x, pl.y - p.y) <= ONLINE_PLAYER_RADIUS + p.radius) {
             this.applyDamageToPlayer(pl, p.damage, Boolean(p.armorIgnoring));
-            this.projectiles.splice(i, 1);
-            break;
+            hitPlayer = true;
+            return false;
           }
-        }
+        });
+        if (hitPlayer) this.projectiles.splice(i, 1);
       }
     }
   }
 
-  private stepDrops(dt: number, alivePlayers: OnlineCombatPlayerView[]): void {
+  private stepDrops(
+    dt: number,
+    alivePlayers: OnlineCombatPlayerView[],
+    playerGrid: ReadonlyMap<string, readonly OnlineCombatPlayerView[]>,
+  ): void {
     for (let i = this.drops.length - 1; i >= 0; i--) {
       const d = this.drops[i];
       d.age += dt;
@@ -941,7 +1042,7 @@ export class OnlineCombatSystem {
       d.vx *= 0.84;
       d.vy *= 0.84;
       if (d.age <= 0.18 || alivePlayers.length === 0) continue;
-      const nearest = this.findNearestPlayer(d.x, d.y, alivePlayers);
+      const nearest = this.findNearestPlayerInGrid(d.x, d.y, playerGrid);
       if (!nearest) continue;
       const { player: p, dist, dx, dy } = nearest;
       if (dist < 2.3) {

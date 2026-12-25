@@ -361,7 +361,7 @@ test('[M-4][M-5] WorldSessionManager ignores deprecated sync_inventory and rejec
       Buffer.from(
         JSON.stringify({
           type: 'sync_inventory',
-          inventoryState: { hotbar: [createInventorySlot('void_blade', 1)] },
+          inventoryState: { hotbar: [createInventorySlot('solar_greatsword', 1)] },
         }),
       ),
     );

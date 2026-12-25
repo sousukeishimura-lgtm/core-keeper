@@ -17,7 +17,7 @@ test('extractPlayerAppearance reads held item and excludes broken armor/shield',
   const loadout = createEmptyLoadout();
   loadout.helmet = { itemId: 'copper_helm', count: 1, durability: 20, maxDurability: 50 };
   loadout.chest = { itemId: 'copper_chest', count: 1, durability: 0, maxDurability: 50 };
-  loadout.offhand = { itemId: 'wood_shield', count: 1, durability: 10, maxDurability: 40 };
+  loadout.offhand = { itemId: 'wooden_shield', count: 1, durability: 10, maxDurability: 40 };
 
   const hotbar = [
     { itemId: 'copper_pickaxe', count: 1 },
@@ -28,9 +28,9 @@ test('extractPlayerAppearance reads held item and excludes broken armor/shield',
   assert.equal(app.heldItemId, 'torch');
   assert.equal(app.helmetItemId, 'copper_helm');
   assert.equal(app.chestItemId, null); // broken excluded
-  assert.equal(app.shieldItemId, 'wood_shield');
+  assert.equal(app.shieldItemId, 'wooden_shield');
   assert.equal(app.legsItemId, null);
-  assert.equal(appearanceKey(app), 'torch|wood_shield|copper_helm||');
+  assert.equal(appearanceKey(app), 'torch|wooden_shield|copper_helm||');
 });
 
 test('sanitizePlayerAppearance rejects invalid item strings cleanly', () => {

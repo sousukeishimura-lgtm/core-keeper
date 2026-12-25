@@ -363,7 +363,7 @@ test('[Unit 12a][P2-15] online display attack excludes unmanaged hunger bonus an
       maxDurability: swordDef.maxDurability,
     };
     rt.inventoryState.hotbar[1] = {
-      itemId: 'cooked_dish',
+      itemId: 'cooked_meal',
       count: 1,
       cookedData,
     };

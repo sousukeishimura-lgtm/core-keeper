@@ -168,6 +168,12 @@ export function isStaticAssetRequestPath(reqPath: string): boolean {
   return path.posix.extname(reqPath).length > 0;
 }
 
+export const SECURITY_RESPONSE_HEADERS: Readonly<Record<string, string>> = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
 export async function createAbyssalServer(
   options: CreateServerOptions = {},
 ): Promise<AbyssalServerInstance> {
@@ -190,17 +196,18 @@ export async function createAbyssalServer(
 
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    for (const [name, value] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+      res.setHeader(name, value);
+    }
+    next();
+  });
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      onlinePlayers: simulation.getOnlinePlayerCount(),
-      loadedChunks: simulation.getLoadedChunkCount(),
-      dirtyChunks: simulation.getDirtyChunkCount(),
-      worldTick: simulation.getWorldTick(),
-      seed: simulation.getSeed(),
-      journalMode: repo.getJournalMode(),
+      status: 'ok',
     });
   });
 

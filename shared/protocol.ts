@@ -339,22 +339,28 @@ export type ServerToClientMessage =
       actionSeq?: number;
     };
 
+export const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+export function stripControlAndBidi(raw: string): string {
+  return raw.replace(CONTROL_AND_BIDI_RE, '');
+}
+
 export function sanitizeNickname(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  // Strip control characters and collapse whitespace; safe plain text for React text bindings
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  // Strip control & BiDi characters and collapse whitespace; safe plain text for React text bindings
+  const cleaned = stripControlAndBidi(raw).replace(/\s+/g, ' ').trim();
   return cleaned.slice(0, 20);
 }
 
 export function sanitizeChatText(raw: unknown, maxLen = 160): string {
   if (typeof raw !== 'string') return '';
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const cleaned = stripControlAndBidi(raw).trim();
   return cleaned.slice(0, maxLen);
 }
 
 export function sanitizeChestLabel(raw: unknown): string {
   if (typeof raw !== 'string') return '木製チェスト';
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+  const cleaned = stripControlAndBidi(raw).replace(/\s+/g, ' ').trim();
   return cleaned.slice(0, 20) || '木製チェスト';
 }
 
@@ -399,8 +405,11 @@ export function sanitizeStringArray(raw: unknown, maxItems = 64, maxLen = 64): s
   const out: string[] = [];
   for (const entry of raw) {
     if (out.length >= maxItems) break;
-    if (typeof entry === 'string' && entry.length > 0) {
-      out.push(entry.slice(0, maxLen));
+    if (typeof entry === 'string') {
+      const cleaned = stripControlAndBidi(entry).slice(0, maxLen);
+      if (cleaned.length > 0) {
+        out.push(cleaned);
+      }
     }
   }
   return out;
@@ -410,7 +419,9 @@ export function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.pairKey !== 'string' || obj.pairKey.length === 0) return null;
-  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
+  if (typeof obj.dishName !== 'string') return null;
+  const dishName = stripControlAndBidi(obj.dishName).trim().slice(0, 64);
+  if (dishName.length === 0) return null;
   if (
     !Array.isArray(obj.ingredientIds) ||
     obj.ingredientIds.length !== 2 ||
@@ -425,9 +436,12 @@ export function sanitizeCookedDishData(raw: unknown): CookedDishData | null {
     ? (obj.quality as FoodQuality)
     : 'normal';
   return {
-    pairKey: obj.pairKey.slice(0, 128),
-    ingredientIds: [obj.ingredientIds[0].slice(0, 64), obj.ingredientIds[1].slice(0, 64)],
-    dishName: obj.dishName.slice(0, 64),
+    pairKey: stripControlAndBidi(obj.pairKey).slice(0, 128),
+    ingredientIds: [
+      stripControlAndBidi(obj.ingredientIds[0]).slice(0, 64),
+      stripControlAndBidi(obj.ingredientIds[1]).slice(0, 64),
+    ],
+    dishName,
     quality,
     dualGoldenBonus: Boolean(obj.dualGoldenBonus),
     hungerRestore: finiteOr(obj.hungerRestore, 0, 0, 1000),

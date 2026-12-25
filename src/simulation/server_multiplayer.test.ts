@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import {
@@ -50,8 +51,8 @@ const WATER_TILE = packCell(GroundId.Water, WallId.None, OverlayId.None, 0, 0);
 const BRIDGE_WATER = packCell(GroundId.Water, WallId.None, OverlayId.WoodBridge, 0, 0);
 
 function tempDbPath(prefix: string): string {
-  const unique = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.sqlite`;
-  return path.resolve(process.cwd(), 'data', unique);
+  const unique = `${prefix}_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.sqlite`;
+  return path.join(os.tmpdir(), unique);
 }
 
 function cleanupSqliteFiles(dbPath: string): void {
@@ -114,7 +115,7 @@ test('PredictionBuffer: replays unacked inputs and snaps only beyond threshold',
 test('WorldRepository: WAL mode, hashed reconnect tokens (no plaintext), and reopen persistence', () => {
   const dbPath = tempDbPath('repo_test');
   try {
-    const repo = new WorldRepository({ dbPath });
+    const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     assert.equal(repo.getJournalMode().toLowerCase(), 'wal');
 
     const created = repo.createPlayer('Alice', 1.5, 2.5);
@@ -139,7 +140,7 @@ test('WorldRepository: WAL mode, hashed reconnect tokens (no plaintext), and reo
     repo.close();
 
     // Reopen DB and verify everything survived
-    const reopened = new WorldRepository({ dbPath });
+    const reopened = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     assert.equal(reopened.getMeta('seed'), '998877');
     assert.equal(reopened.getMeta('world_tick'), '42');
     const loadedChunk = reopened.loadChunk(1, -2);
@@ -179,7 +180,7 @@ test('ChunkProjector: computes exact 5x5 AOI enter/exit diffs and subscriber cou
 test('WorldSimulation: authoritative mining persists across DB restart & idle chunks unload', () => {
   const dbPath = tempDbPath('sim_test');
   try {
-    const repo1 = new WorldRepository({ dbPath });
+    const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim1 = new WorldSimulation(repo1);
     const created = repo1.createPlayer('Miner', 0.5, 3.2);
     const received: ServerToClientMessage[] = [];
@@ -218,7 +219,7 @@ test('WorldSimulation: authoritative mining persists across DB restart & idle ch
     repo1.close();
 
     // Restart simulation on the same SQLite DB and verify the mined wall is still gone
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     const cellAfterRestart = sim2.getTile(wallTx, wallTy);
     assert.equal(getWallId(cellAfterRestart), WallId.None);
@@ -301,6 +302,7 @@ test('End-to-end WebSocket server: 2-player sync, place broadcast, graceful shut
     const srv1 = await createAbyssalServer({
       port: 0,
       dbPath,
+      baseDataDir: os.tmpdir(),
       attachVite: false,
       registerSignalHandlers: false,
     });
@@ -365,6 +367,7 @@ test('End-to-end WebSocket server: 2-player sync, place broadcast, graceful shut
     const srv2 = await createAbyssalServer({
       port: 0,
       dbPath,
+      baseDataDir: os.tmpdir(),
       attachVite: false,
       registerSignalHandlers: false,
     });
@@ -411,6 +414,7 @@ test('Communication fixes: seamless rebind preserves live position, resets seq, 
     const srv = await createAbyssalServer({
       port: 0,
       dbPath,
+      baseDataDir: os.tmpdir(),
       attachVite: false,
       registerSignalHandlers: false,
     });
@@ -553,7 +557,7 @@ test('Communication fixes: seamless rebind preserves live position, resets seq, 
 test('WorldSimulation: AABB player overlap prevents trapping, idle ticks skip dirtyMeta, and unload resets cracks', () => {
   const dbPath = tempDbPath('sim_comm_fixes');
   try {
-    const repo = new WorldRepository({ dbPath });
+    const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim = new WorldSimulation(repo);
 
     // Idle server tick (0 players, 0 wallDamage) must not bump worldTick or trigger SQLite flush
@@ -617,7 +621,7 @@ test('WorldSimulation: AABB player overlap prevents trapping, idle ticks skip di
 test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/XP, NO_ITEM reject, sync sanitization, and great_barrier_unlocked', () => {
   const dbPath = tempDbPath('sim_audit_step12');
   try {
-    const repo = new WorldRepository({ dbPath });
+    const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     repo.flushDirtyBatch({ meta: { great_barrier_unlocked: '1' }, chunks: [], players: [] });
     const sim = new WorldSimulation(repo);
 
@@ -700,7 +704,7 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     sim.detachPlayer(p1.player.playerId);
     repo.close();
 
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     const reloaded = repo2.getPlayerByToken(p1.rawToken);
     assert.ok(reloaded);
@@ -728,7 +732,7 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
 test('Online Expansion: chat sanitization/cooldown, warp-home, off-AOI allies, combat drop->pickup->place, block speed, and respawn', () => {
   const dbPath = tempDbPath('sim_online_expansion');
   try {
-    const repo = new WorldRepository({ dbPath });
+    const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim = new WorldSimulation(repo);
 
     // Clear a small open test floor near sanctuary so combat & movement don't collide with walls
@@ -866,7 +870,7 @@ test('Online Expansion: chat sanitization/cooldown, warp-home, off-AOI allies, c
 test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-dupe race, SQLite persistence, and break spill/delete', () => {
   const dbPath = tempDbPath('sim_chest_sync');
   try {
-    const repo1 = new WorldRepository({ dbPath });
+    const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim1 = new WorldSimulation(repo1);
 
     // Clear sanctuary floor tiles
@@ -988,7 +992,7 @@ test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-
     sim1.flushAllSync();
     repo1.close();
 
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     const p1Re = repo2.getPlayerById(p1.player.playerId)!;
     const inboxRe: ServerToClientMessage[] = [];
@@ -1018,7 +1022,7 @@ test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-
     repo2.close();
 
     // Confirm deleted container does NOT resurrect after another restart
-    const repo3 = new WorldRepository({ dbPath });
+    const repo3 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     assert.equal(repo3.loadContainersInChunk(0, 0).length, 0);
     repo3.close();
   } finally {
@@ -1028,7 +1032,7 @@ test('Online Chest Sync: place, rename, swap, quick_transfer, deposit_all, anti-
 
 test('Fix Batch 1: spawn protection blocks walls at (0,3)/(1,3) while allowing torch at (0,3)', () => {
   const dbPath = tempDbPath('spawn-protect');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -1069,7 +1073,7 @@ test('Fix Batch 1: spawn protection blocks walls at (0,3)/(1,3) while allowing t
 
 test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item healing & once-only bonus', () => {
   const dbPath = tempDbPath('stats-cooked-use');
-  const repo1 = new WorldRepository({ dbPath });
+  const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim1 = new WorldSimulation(repo1);
 
   try {
@@ -1090,7 +1094,7 @@ test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item h
       permanentHpSourceIds: [],
       buffs: { damagePct: 0.1, durationSec: 90 },
     };
-    rt.inventoryState.inventory[0] = { itemId: 'cooked_dish', count: 2, cookedData: cookedDish };
+    rt.inventoryState.inventory[0] = { itemId: 'cooked_meal', count: 2, cookedData: cookedDish };
     rt.inventoryState.inventory[1] = { itemId: 'amber_larva', count: 2 };
     rt.inventoryState.inventory[2] = { itemId: 'copper_helm', count: 1, durability: 120, maxDurability: 120 };
     rt.inventoryState.inventory[3] = { itemId: 'copper_chest', count: 1, durability: 140, maxDurability: 140 };
@@ -1127,7 +1131,7 @@ test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item h
     sim1.flushAllSync();
     repo1.close();
 
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     const p1Re = repo2.getPlayerById(p1.player.playerId)!;
     const rtRe = sim2.attachPlayer(p1Re, p1.rawToken, () => {});
@@ -1142,7 +1146,7 @@ test('Fix Batch 1: gear maxHpBonus/armor, cookedData persistence, and use_item h
 
 test('Fix Batch 1: shieldless block, alive respawn, dead action guards, and staged enemy scaling', () => {
   const dbPath = tempDbPath('guards-scaling');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -1203,7 +1207,7 @@ test('Fix Batch 1: shieldless block, alive respawn, dead action guards, and stag
 
 test('Warp Arena & Warp Ally: barrier lock, unknown target, cooldown, dead guard, and safe landing', () => {
   const dbPath = tempDbPath('warp-arena-ally');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {

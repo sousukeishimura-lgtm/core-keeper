@@ -183,7 +183,7 @@ test('[Audit] InventorySystem craftRecipeBatch guards unknown output and preserv
   const cooked: CookedDishData = {
     pairKey: 'cave_berry+mushroom',
     dishName: 'Berry Stew',
-    ingredientIds: ['cave_berry', 'mushroom'],
+    ingredientIds: ['cave_berry', 'glow_mushroom'],
     quality: 'normal',
     dualGoldenBonus: false,
     hpRestore: 30,
@@ -196,7 +196,7 @@ test('[Audit] InventorySystem craftRecipeBatch guards unknown output and preserv
   p.hotbar.fill(null);
   p.inventory.fill(null);
   p.inventory[0] = createInventorySlot('wood_plank', 20);
-  p.inventory[1] = makeSlot('cooked_dish', 1, { cookedData: cooked });
+  p.inventory[1] = makeSlot('cooked_meal', 1, { cookedData: cooked });
 
   const baseRecipe = ALL_RECIPES.find((r) => r.outputItemId === 'torch')!;
   const badRecipe = { ...baseRecipe, outputItemId: 'nonexistent_item_id_xyz' };
@@ -326,7 +326,7 @@ test('[Audit] WorldSimulation sanitizes NaN DB records, invalid loadout items, a
       },
     };
     rt.record.hp = 50;
-    rt.inventoryState.inventory[0] = makeSlot('cooked_dish', 1, { cookedData: buffDish });
+    rt.inventoryState.inventory[0] = makeSlot('cooked_meal', 1, { cookedData: buffDish });
     assert.equal(sim.handleUseItem(p1.player.playerId, 'inventory', 0), true);
     assert.ok(rt.activeFoodBuff);
     assert.ok(rt.cachedCombatStats.armor >= 15);
@@ -347,7 +347,7 @@ test('[Audit] WorldSimulation sanitizes NaN DB records, invalid loadout items, a
     assert.equal(rt.cachedCombatStats.armor, 0);
 
     // Re-apply buff then respawn -> buff must be cleared immediately
-    rt.inventoryState.inventory[0] = makeSlot('cooked_dish', 1, { cookedData: buffDish });
+    rt.inventoryState.inventory[0] = makeSlot('cooked_meal', 1, { cookedData: buffDish });
     assert.equal(sim.handleUseItem(p1.player.playerId, 'inventory', 0), true);
     assert.ok(rt.activeFoodBuff);
     rt.record.hp = 0;

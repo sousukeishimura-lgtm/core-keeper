@@ -212,7 +212,7 @@ test('shouldAutoPlaceDuringHold paces continuous blocks, spaces torches, and blo
       placeKind: 'bomb',
       targetTx: 7,
       targetTy: 5,
-      itemId: 'bomb',
+      itemId: 'bomb_basic',
       nowSec: 10,
       lastPlaced: null,
     }),

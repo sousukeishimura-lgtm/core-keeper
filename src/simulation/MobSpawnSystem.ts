@@ -156,6 +156,11 @@ export class MobSpawnSystem {
 
     const rng = params.rng ?? Math.random;
     const radius = Math.max(16, params.maxRadiusTiles ?? MINING_CONFIG.mobSpawnRadiusTiles);
+    const radiusSq = radius * radius;
+    const minCellDistSq = 100; // 10^2
+    const minCoreCellDistSq = 225; // 15^2
+    const minTileDistSq = 121; // 11^2
+    const minCoreTileDistSq = 144; // 12^2
 
     const pCell = MobSpawnSystem.getMobCellCoords(Math.floor(params.playerX), Math.floor(params.playerY));
     const maxCellOffset = Math.ceil(radius / MOB_CELL_SIZE);
@@ -166,15 +171,16 @@ export class MobSpawnSystem {
 
       const mx = pCell.mx + dx;
       const my = pCell.my + dy;
-      const key = `${mx},${my}`;
-
       const cellCenterX = mx * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
       const cellCenterY = my * MOB_CELL_SIZE + MOB_CELL_SIZE * 0.5;
-      const distFromPlayer = Math.hypot(cellCenterX - params.playerX, cellCenterY - params.playerY);
-      const distFromCore = Math.hypot(cellCenterX, cellCenterY);
+      const pdx = cellCenterX - params.playerX;
+      const pdy = cellCenterY - params.playerY;
+      const distFromPlayerSq = pdx * pdx + pdy * pdy;
+      if (distFromPlayerSq > radiusSq || distFromPlayerSq < minCellDistSq) return true;
+      const distFromCoreSq = cellCenterX * cellCenterX + cellCenterY * cellCenterY;
+      if (distFromCoreSq < minCoreCellDistSq) return true;
 
-      if (distFromPlayer > radius || distFromPlayer < 10 || distFromCore < 15) return true;
-
+      const key = `${mx},${my}`;
       const lastTime = this.cellLastSpawn.get(key);
       if (lastTime !== undefined && params.simTimeSec - lastTime < cycleSec) {
         return true;
@@ -184,9 +190,11 @@ export class MobSpawnSystem {
       for (let attempt = 0; attempt < 4; attempt++) {
         const tx = mx * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
         const ty = my * MOB_CELL_SIZE + Math.floor(rng() * MOB_CELL_SIZE);
-        const tileDist = Math.hypot(tx - params.playerX, ty - params.playerY);
-        if (tileDist < 11 || tileDist > radius) continue;
-        if (Math.hypot(tx, ty) <= 12) continue;
+        const tdx = tx - params.playerX;
+        const tdy = ty - params.playerY;
+        const tileDistSq = tdx * tdx + tdy * tdy;
+        if (tileDistSq < minTileDistSq || tileDistSq > radiusSq) continue;
+        if (tx * tx + ty * ty <= minCoreTileDistSq) continue;
         if (!params.isWalkable(tx, ty)) continue;
 
         const anchorBiome = params.getBiomeId(tx, ty);
@@ -212,9 +220,11 @@ export class MobSpawnSystem {
             const [ox, oy] = PACK_OFFSETS[(startIdx + k) % PACK_OFFSETS.length];
             const ptx = tx + ox;
             const pty = ty + oy;
-            const pDist = Math.hypot(ptx - params.playerX, pty - params.playerY);
-            if (pDist < 11 || pDist > radius) continue;
-            if (Math.hypot(ptx, pty) <= 12) continue;
+            const ptdx = ptx - params.playerX;
+            const ptdy = pty - params.playerY;
+            const pDistSq = ptdx * ptdx + ptdy * ptdy;
+            if (pDistSq < minTileDistSq || pDistSq > radiusSq) continue;
+            if (ptx * ptx + pty * pty <= minCoreTileDistSq) continue;
             if (!params.isWalkable(ptx, pty)) continue;
 
             const packBiome = params.getBiomeId(ptx, pty);

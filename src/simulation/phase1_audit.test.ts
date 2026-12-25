@@ -24,10 +24,8 @@ import { GroundId, OverlayId, WallId, getDamageStage, getOverlayId, getWallId, p
 const OPEN_DIRT = packCell(GroundId.Dirt, WallId.None, OverlayId.None);
 
 function tempDbPath(prefix: string): string {
-  const dir = path.resolve(process.cwd(), 'data', 'test-tmp');
-  fs.mkdirSync(dir, { recursive: true });
   return path.join(
-    dir,
+    os.tmpdir(),
     `abyssal_audit_${prefix}_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.sqlite`,
   );
 }
@@ -44,7 +42,7 @@ function cleanupSqliteFiles(dbPath: string): void {
 
 test('[C-1] sync_inventory blocks conjuring/inflation/forged cookedData while authoritative ops succeed', () => {
   const dbPath = tempDbPath('c1');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -71,7 +69,7 @@ test('[C-1] sync_inventory blocks conjuring/inflation/forged cookedData while au
     // 3. Forged cookedData is rejected
     const forgedCooked = structuredClone(rt.inventoryState);
     forgedCooked.inventory[1] = {
-      itemId: 'cooked_dish',
+      itemId: 'cooked_meal',
       count: 1,
       cookedData: {
         pairKey: 'hack|hack',
@@ -144,6 +142,7 @@ test('[C-2] Unauthenticated socket times out (4002), post-auth switch rejected, 
   const srv = await createAbyssalServer({
     port: 0,
     dbPath,
+    baseDataDir: os.tmpdir(),
     attachVite: false,
     registerSignalHandlers: false,
     sessionOptions: {
@@ -219,7 +218,7 @@ test('[C-2] Unauthenticated socket times out (4002), post-auth switch rejected, 
 
 test('[C-3] Movement dt credit bucket prevents 4.5x speedhack & mine/place enforce server cooldowns', () => {
   const dbPath = tempDbPath('c3');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -292,7 +291,7 @@ test('[H-1] Data-driven isCellWalkableShared blocks automation/ranch fixtures & 
 
   // Online lava environmental damage
   const dbPath = tempDbPath('h1');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
   try {
     sim.setTile(3, 3, packCell(GroundId.Lava, WallId.None, OverlayId.None));
@@ -320,7 +319,7 @@ test('[H-1] Data-driven isCellWalkableShared blocks automation/ranch fixtures & 
 
 test('[H-2] Online socket_core unlocks Great Barrier, broadcasts world_meta_sync, and persists across restart', () => {
   const dbPath = tempDbPath('h2');
-  const repo1 = new WorldRepository({ dbPath });
+  const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim1 = new WorldSimulation(repo1);
 
   try {
@@ -356,7 +355,7 @@ test('[H-2] Online socket_core unlocks Great Barrier, broadcasts world_meta_sync
     repo1.close();
 
     // Restart and confirm welcome includes socketedCoreIds + greatBarrierUnlocked === true
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     const p1Re = repo2.getPlayerById(p1.player.playerId)!;
     const inboxRe: ServerToClientMessage[] = [];
@@ -373,7 +372,7 @@ test('[H-2] Online socket_core unlocks Great Barrier, broadcasts world_meta_sync
 
 test('[H-3] Chest break preserves reinforced & cookedData metadata and evicts non-priority drops past 240 cap', () => {
   const dbPath = tempDbPath('h3');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -464,7 +463,7 @@ test('[H-3] Chest break preserves reinforced & cookedData metadata and evicts no
 
 test('[H-4] Allies sync throttled to 4Hz & flushDirty supports sliced chunk flushes', () => {
   const dbPath = tempDbPath('h4');
-  const repo = new WorldRepository({ dbPath });
+  const repo = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim = new WorldSimulation(repo);
 
   try {
@@ -493,7 +492,7 @@ test('[H-4] Allies sync throttled to 4Hz & flushDirty supports sliced chunk flus
     sim.flushAllSync();
     repo.close();
 
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     for (let c = 0; c < 5; c++) {
       assert.ok(repo2.loadChunk(c, 0), `chunk (${c}, 0) must be persisted`);
     }
@@ -505,7 +504,7 @@ test('[H-4] Allies sync throttled to 4Hz & flushDirty supports sliced chunk flus
 
 test('[H-5] Ranged projectile kills credit shooter actorId, teleportEpoch drops stale inputs, and dir persists', () => {
   const dbPath = tempDbPath('h5');
-  const repo1 = new WorldRepository({ dbPath });
+  const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim1 = new WorldSimulation(repo1);
 
   try {
@@ -591,7 +590,7 @@ test('[H-5] Ranged projectile kills credit shooter actorId, teleportEpoch drops 
     sim1.flushAllSync();
     repo1.close();
 
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     assert.equal(sim2.getTileDir(2, 3), 2);
     repo2.close();
@@ -602,7 +601,7 @@ test('[H-5] Ranged projectile kills credit shooter actorId, teleportEpoch drops 
 
 test('[M-1][M-2][M-3] flushAllSync resets damageStage, idle unload clears combat entities, and chestsByChunk indexes cleanly', () => {
   const dbPath = tempDbPath('m123');
-  const repo1 = new WorldRepository({ dbPath });
+  const repo1 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
   const sim1 = new WorldSimulation(repo1);
 
   try {
@@ -633,7 +632,7 @@ test('[M-1][M-2][M-3] flushAllSync resets damageStage, idle unload clears combat
     repo1.close();
 
     // Verify [M-1] damageStage is 0 after restart
-    const repo2 = new WorldRepository({ dbPath });
+    const repo2 = new WorldRepository({ dbPath, baseDataDir: os.tmpdir(), enableCloudSync: false });
     const sim2 = new WorldSimulation(repo2);
     assert.equal(getDamageStage(sim2.getTile(2, 3)), 0);
     repo2.close();
@@ -656,6 +655,7 @@ test('[M-4] WebSocket Origin allowlist validator rejects mismatched browser Orig
   const srv = await createAbyssalServer({
     port: 0,
     dbPath,
+    baseDataDir: os.tmpdir(),
     attachVite: false,
     registerSignalHandlers: false,
   });
