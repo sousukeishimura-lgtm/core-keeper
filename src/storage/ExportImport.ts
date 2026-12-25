@@ -8,9 +8,10 @@ import {
   sanitizeInventorySlotShared,
   sanitizeStringArray,
 } from '../../shared/protocol';
-import { CATTLE_CONFIG, CATTLE_SPECIES_DEFS, getItemDef } from '../data/registry';
+import { ALL_SKILLS, CATTLE_CONFIG, CATTLE_SPECIES_DEFS, getItemDef } from '../data/registry';
 import { normalizePouches } from '../simulation/InventorySystem';
-import { ActiveFoodBuff, CookingCodexEntry, WorldMapMarker } from '../types/entity';
+import { normalizeSkillsState } from '../simulation/SurvivalSystem';
+import { ActiveFoodBuff, CookingCodexEntry, SkillsState, WorldMapMarker } from '../types/entity';
 import { FoodQuality } from '../types/item';
 import { ExportedSaveBundle, SavedWorldMeta } from '../types/save';
 import { CHUNK_TILE_COUNT } from '../types/world';
@@ -263,14 +264,40 @@ function normalizeSlotArray(raw: unknown, exactLength: number): SavedWorldMeta['
   return out;
 }
 
+const CHUNK_KEY_PATTERN = /^-?\d+,-?\d+$/;
+
+export function sanitizeChunkKeyArray(raw: unknown, maxEntries = MAX_IMPORT_CHUNKS): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (out.length >= maxEntries) break;
+    if (typeof entry !== 'string' || !CHUNK_KEY_PATTERN.test(entry)) continue;
+    const sep = entry.indexOf(',');
+    const cx = Number(entry.slice(0, sep));
+    const cy = Number(entry.slice(sep + 1));
+    if (!Number.isSafeInteger(cx) || !Number.isSafeInteger(cy)) continue;
+    const normalized = `${cx === 0 ? 0 : cx},${cy === 0 ? 0 : cy}`;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
 /**
  * Pure defensive normalizer for imported or loaded SavedWorldMeta:
  * - Enforces exact array lengths: hotbar (10), inventory (30), loadouts (3), chest slots (18)
  * - Clamps activeLoadoutIndex (0..2) and selectedHotbarIndex (0..9)
  * - Sanitizes player coordinates, HP, hunger, playTimeSec, cookedData, activeFoodBuff against NaN/corruption
+ * - Migrates legacy (version < 3) non-cooking talent ranks (x2, capped at maxRank & level points)
  * - Preserves chest.locked, drops malformed chests, and normalizes optional arrays & automation/cattle sub-arrays
  */
 export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
+  const rawVersion =
+    typeof meta.version === 'number' && Number.isFinite(meta.version)
+      ? meta.version
+      : CURRENT_SAVE_VERSION;
   const rawConfig = meta.config && typeof meta.config === 'object' ? meta.config : undefined;
   const rawSeed = rawConfig?.seed;
   const normalizedSeed =
@@ -292,6 +319,34 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     typeof p.maxHunger === 'number' && Number.isFinite(p.maxHunger) && p.maxHunger >= 1 ? p.maxHunger : 100;
   const maxHunger = Math.round(finiteOr(rawMaxHunger, 100, 1, 1000));
   const hunger = finiteOr(p.hunger, maxHunger, 0, maxHunger);
+
+  let normalizedSkills: SkillsState | undefined = undefined;
+  if (p.skills !== undefined && p.skills !== null && typeof p.skills === 'object') {
+    let skillsInput: Partial<SkillsState> = p.skills;
+    if (rawVersion < CURRENT_SAVE_VERSION) {
+      const migrated: Partial<SkillsState> = { ...p.skills };
+      for (const def of ALL_SKILLS) {
+        if (def.id === 'cooking') continue;
+        const incomingSkill = p.skills[def.id];
+        if (!incomingSkill || typeof incomingSkill !== 'object') continue;
+        const incomingTalents = incomingSkill.talents;
+        if (!incomingTalents || typeof incomingTalents !== 'object') continue;
+        const nextTalents: Record<string, number> = { ...incomingTalents };
+        for (const talent of def.talents) {
+          const rawRank = incomingTalents[talent.id];
+          if (typeof rawRank === 'number' && Number.isFinite(rawRank) && rawRank > 0) {
+            nextTalents[talent.id] = Math.min(talent.maxRank, Math.floor(rawRank) * 2);
+          }
+        }
+        migrated[def.id] = {
+          ...incomingSkill,
+          talents: nextTalents,
+        };
+      }
+      skillsInput = migrated;
+    }
+    normalizedSkills = normalizeSkillsState(skillsInput);
+  }
 
   const rawLoadouts = Array.isArray(p.loadouts) ? p.loadouts : [];
   const loadouts: [
@@ -315,6 +370,7 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     miningLevel: Math.round(finiteOr(p.miningLevel, 1, 1, 100)),
     miningXp: Math.round(finiteOr(p.miningXp, 0, 0)),
     miningXpNext: Math.round(finiteOr(p.miningXpNext, 60, 1)),
+    ...(normalizedSkills !== undefined ? { skills: normalizedSkills } : {}),
     permanentMaxHpBonus: Math.round(finiteOr(p.permanentMaxHpBonus, 0, 0, 10000)),
     consumedPermanentHpIds: sanitizeStringArray(p.consumedPermanentHpIds),
     activeFoodBuff: sanitizeActiveFoodBuff(p.activeFoodBuff),
@@ -597,6 +653,10 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
     depletedBoulderTiles:
       meta.depletedBoulderTiles !== undefined
         ? sanitizeStringArray(meta.depletedBoulderTiles)
+        : undefined,
+    cattleSpawnedChunks:
+      meta.cattleSpawnedChunks !== undefined
+        ? sanitizeChunkKeyArray(meta.cattleSpawnedChunks, MAX_IMPORT_CHUNKS)
         : undefined,
     exploredMapChunks: normalizedExploredChunks,
     mapMarkers: normalizedMapMarkers,

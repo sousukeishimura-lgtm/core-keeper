@@ -6,6 +6,8 @@ import {
   HardenedSapEntity,
   SavedCattleData,
 } from '../types/entity';
+import { WorldConfig, chunkKey } from '../types/world';
+import { getWildCattleSpawnsInChunk } from './WorldGenerator';
 
 export interface CattleTickResult {
   produced: { speciesId: string; itemId: string; count: number; x: number; y: number }[];
@@ -25,6 +27,48 @@ export interface CattleTickCallbacks {
 }
 
 const RARE_GENES: CattleColorGene[] = ['golden', 'prism', 'abyssal'];
+
+export const MAX_CATTLE_SPAWNED_CHUNKS = 2048;
+
+export function trySpawnWildCattleForFreshChunk(params: {
+  playMode: 'local' | 'online';
+  fromStorage: boolean;
+  cx: number;
+  cy: number;
+  cells: Uint32Array;
+  worldConfig: WorldConfig;
+  spawnedChunks: Set<string>;
+  cattle: CattleEntity[];
+}): { registered: boolean; spawnedCount: number } {
+  if (params.playMode !== 'local' || params.fromStorage) {
+    return { registered: false, spawnedCount: 0 };
+  }
+  const key = chunkKey(params.cx, params.cy);
+  if (params.spawnedChunks.has(key)) {
+    return { registered: false, spawnedCount: 0 };
+  }
+  if (params.spawnedChunks.size < MAX_CATTLE_SPAWNED_CHUNKS) {
+    params.spawnedChunks.add(key);
+  }
+  let spawnedCount = 0;
+  if (params.cattle.length < CATTLE_CONFIG.maxCattleCount) {
+    const spawns = getWildCattleSpawnsInChunk(
+      params.cx,
+      params.cy,
+      params.cells,
+      params.worldConfig,
+    );
+    for (const sp of spawns) {
+      if (params.cattle.length >= CATTLE_CONFIG.maxCattleCount) break;
+      const tooClose = params.cattle.some((c) => Math.hypot(c.x - sp.x, c.y - sp.y) < 6);
+      if (!tooClose) {
+        params.cattle.push(createCattleEntity(sp.speciesId, sp.x, sp.y));
+        spawnedCount += 1;
+      }
+    }
+  }
+  return { registered: true, spawnedCount };
+}
 
 let cattleSeq = 1;
 

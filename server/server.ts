@@ -285,7 +285,7 @@ export async function createAbyssalServer(
       simulation.stop();
       sessions.shutdown();
       try {
-        simulation.flushAllSync(Date.now());
+        simulation.flushAllSync(simulation.getMonotonicNowMs());
       } catch (err) {
         console.error('[AbyssalServer] Flush failed during shutdown:', err);
       }

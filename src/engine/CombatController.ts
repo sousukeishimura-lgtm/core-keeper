@@ -90,12 +90,12 @@ const BOSS_CORE_BY_ID: Record<string, string> = {
 
 export interface CombatAudioBridge {
   playBossRoar: () => void;
-  playWallBreak: (pitch: number, panX?: number) => void;
-  playSwordSwing: (panX?: number) => void;
-  playPlaceBlock: (isLight: boolean, panX?: number) => void;
+  playWallBreak: (pitch: number, panX?: number, relY?: number) => void;
+  playSwordSwing: (panX?: number, relY?: number) => void;
+  playPlaceBlock: (isLight: boolean, panX?: number, relY?: number) => void;
   playShieldBlock: () => void;
   playPlayerHurt: () => void;
-  playEnemyHit: (isCrit: boolean, panX?: number) => void;
+  playEnemyHit: (isCrit: boolean, panX?: number, relY?: number) => void;
   playCoreAwaken: () => void;
 }
 
@@ -907,7 +907,7 @@ export class CombatController {
 
     const expXp = Math.max(3, brokenWalls * 2 + hitEnemies * 6);
     this.host.grantSkillXp('explosives', expXp);
-    this.host.audio.playWallBreak(0.65, bomb.x - player.x);
+    this.host.audio.playWallBreak(0.65, bomb.x - player.x, bomb.y - player.y);
     this.host.renderer.spawnParticles(bomb.x, 0.55, bomb.y, bomb.colorHex, 28, 5.2);
     this.host.renderer.addCameraTrauma(0.55);
     this.host.markMinimapDirty();
@@ -1001,7 +1001,7 @@ export class CombatController {
     e.vx += (dirX / len) * kb;
     e.vy += (dirY / len) * kb;
 
-    this.host.audio.playEnemyHit(isCrit, e.x - player.x);
+    this.host.audio.playEnemyHit(isCrit, e.x - player.x, e.y - player.y);
     this.host.renderer.spawnParticles(
       e.x,
       0.55,
@@ -1116,7 +1116,7 @@ export class CombatController {
       this.deployBomb(item, bx, by);
       this.host.consumeSelectedHotbar(1);
       this.host.setActionCooldown(0.45);
-      this.host.audio.playPlaceBlock(true, bx - player.x);
+      this.host.audio.playPlaceBlock(true, bx - player.x, by - player.y);
       this.host.showToast(`${item.name}を設置! 退避してください!`);
       this.host.emitHud(true);
       return true;
@@ -1161,7 +1161,9 @@ export class CombatController {
         isMagicWeapon ? 'magic' : 'ranged',
       );
       consumeSlotDurability(slot, 1);
-      this.host.audio.playSwordSwing(nx);
+      this.host.onStateMutated();
+      this.host.emitHud(true);
+      this.host.audio.playSwordSwing(nx, ny);
       return true;
     }
 
@@ -1199,7 +1201,7 @@ export class CombatController {
       item?.accentHex ?? '#f59e0b',
       resolveHeldVisualKind(item ? slot?.itemId : undefined),
     );
-    this.host.audio.playSwordSwing(nx);
+    this.host.audio.playSwordSwing(nx, ny);
 
     if (targets.length > 0) {
       const stats = this.host.getPlayerStats();
@@ -1213,6 +1215,7 @@ export class CombatController {
       }
       if (!isBroken) {
         consumeSlotDurability(slot, 1);
+        this.host.onStateMutated();
       }
       this.host.grantSkillXp('melee', 2 * targets.length);
     }

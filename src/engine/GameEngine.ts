@@ -33,10 +33,11 @@ import {
   tileKey,
 } from '../simulation/AutomationSystem';
 import {
-  createCattleEntity,
+  MAX_CATTLE_SPAWNED_CHUNKS,
   createDemoRanchState,
   feedCattle,
   stepCattleSimulation,
+  trySpawnWildCattleForFreshChunk,
   tryStockTrough,
 } from '../simulation/CattleSystem';
 import {
@@ -120,7 +121,6 @@ import {
   doesTileBlockLight,
   generateChunkCells,
   getBiomeAt,
-  getWildCattleSpawnsInChunk,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
 import { normalizeSavedWorldMeta, triggerFileDownload } from '../storage/ExportImport';
@@ -418,6 +418,7 @@ export class GameEngine {
     cells: Uint32Array;
     dirtySave: boolean;
     awaitingPersistedLoad?: boolean;
+    fromStorage?: boolean;
   }> = [];
   private pendingInstallKeys = new Set<string>();
   private pendingWorkerRequests = new Map<
@@ -920,17 +921,24 @@ export class GameEngine {
                   if (idbCells) {
                     this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
                   } else {
-                    this.clearProvisionalLoadState(msg.cx, msg.cy);
+                    this.clearProvisionalLoadState(msg.cx, msg.cy, true);
                   }
                 })
                 .catch(() => {
                   if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-                  this.clearProvisionalLoadState(msg.cx, msg.cy);
+                  this.clearProvisionalLoadState(msg.cx, msg.cy, false);
                 });
             }
             return;
           }
-          this.enqueueChunkInstall(msg.cx, msg.cy, cells, false, !msg.fromStorage);
+          this.enqueueChunkInstall(
+            msg.cx,
+            msg.cy,
+            cells,
+            false,
+            !msg.fromStorage,
+            Boolean(msg.fromStorage),
+          );
           if (!msg.fromStorage) {
             const myGen = this.bootstrapGeneration;
             void this.persistence
@@ -940,12 +948,12 @@ export class GameEngine {
                 if (idbCells) {
                   this.applyOrQueuePersistedChunk(msg.cx, msg.cy, idbCells);
                 } else {
-                  this.clearProvisionalLoadState(msg.cx, msg.cy);
+                  this.clearProvisionalLoadState(msg.cx, msg.cy, true);
                 }
               })
               .catch(() => {
                 if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-                this.clearProvisionalLoadState(msg.cx, msg.cy);
+                this.clearProvisionalLoadState(msg.cx, msg.cy, false);
               });
           }
           return;
@@ -1004,25 +1012,40 @@ export class GameEngine {
     cells: Uint32Array,
     dirtySave: boolean,
     awaitingPersistedLoad = false,
+    fromStorage = false,
   ): void {
     const key = chunkKey(cx, cy);
     if (this.chunks.has(key) || this.pendingInstallKeys.has(key)) return;
     this.pendingInstallKeys.add(key);
-    this.pendingChunkInstallQueue.push({ cx, cy, cells, dirtySave, awaitingPersistedLoad });
+    this.pendingChunkInstallQueue.push({
+      cx,
+      cy,
+      cells,
+      dirtySave,
+      awaitingPersistedLoad,
+      fromStorage,
+    });
   }
 
-  private clearProvisionalLoadState(cx: number, cy: number): void {
+  private clearProvisionalLoadState(cx: number, cy: number, confirmedFresh = true): void {
     const key = chunkKey(cx, cy);
     const current = this.chunks.get(key);
     if (current) {
       current.awaitingPersistedLoad = false;
       current.pendingEditIndices = undefined;
+      if (this.playMode === 'local') {
+        this.syncChunkOreBoulders(current);
+        if (confirmedFresh) {
+          this.maybeSpawnWildCattleForFreshChunk(current, false);
+        }
+      }
       return;
     }
     for (let q = 0; q < this.pendingChunkInstallQueue.length; q++) {
       const entry = this.pendingChunkInstallQueue[q];
       if (entry.cx === cx && entry.cy === cy) {
         entry.awaitingPersistedLoad = false;
+        entry.fromStorage = !confirmedFresh;
         break;
       }
     }
@@ -1052,7 +1075,14 @@ export class GameEngine {
     if (this.chunks.has(key)) return;
     // Skip installing chunks that are already far out of streaming range
     if (Math.abs(item.cx - pcx) > 3 || Math.abs(item.cy - pcy) > 3) return;
-    this.installChunk(item.cx, item.cy, item.cells, item.dirtySave, Boolean(item.awaitingPersistedLoad));
+    this.installChunk(
+      item.cx,
+      item.cy,
+      item.cells,
+      item.dirtySave,
+      Boolean(item.awaitingPersistedLoad),
+      Boolean(item.fromStorage),
+    );
   }
 
   private flushPendingChunksSync(minAgeMs = 0): void {
@@ -1070,12 +1100,12 @@ export class GameEngine {
             if (savedCells) {
               this.applyOrQueuePersistedChunk(req.cx, req.cy, savedCells);
             } else {
-              this.clearProvisionalLoadState(req.cx, req.cy);
+              this.clearProvisionalLoadState(req.cx, req.cy, true);
             }
           })
           .catch(() => {
             if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-            this.clearProvisionalLoadState(req.cx, req.cy);
+            this.clearProvisionalLoadState(req.cx, req.cy, false);
           });
         continue;
       }
@@ -1107,6 +1137,7 @@ export class GameEngine {
       if (entry.cx === cx && entry.cy === cy) {
         entry.cells = savedCells.slice();
         entry.awaitingPersistedLoad = false;
+        entry.fromStorage = true;
         break;
       }
     }
@@ -1117,9 +1148,9 @@ export class GameEngine {
     if (this.chunks.has(key)) return;
     const cells = generateChunkCells(cx, cy, this.worldConfig);
     if (immediate) {
-      this.installChunk(cx, cy, cells, false, true);
+      this.installChunk(cx, cy, cells, false, true, false);
     } else {
-      this.enqueueChunkInstall(cx, cy, cells, false, true);
+      this.enqueueChunkInstall(cx, cy, cells, false, true, false);
     }
     // Query OPFS worker first when available, falling back to IndexedDB on miss/timeout/error
     const myGen = this.bootstrapGeneration;
@@ -1130,12 +1161,12 @@ export class GameEngine {
         if (savedCells) {
           this.applyOrQueuePersistedChunk(cx, cy, savedCells);
         } else {
-          this.clearProvisionalLoadState(cx, cy);
+          this.clearProvisionalLoadState(cx, cy, true);
         }
       })
       .catch(() => {
         if (this.destroyed || myGen !== this.bootstrapGeneration) return;
-        this.clearProvisionalLoadState(cx, cy);
+        this.clearProvisionalLoadState(cx, cy, false);
       });
   }
 
@@ -1254,7 +1285,7 @@ export class GameEngine {
         this.automation.deserialize(saved.automation);
       }
       this.depletedBoulderTiles = new Set(saved.depletedBoulderTiles ?? []);
-      this.wildCattleSpawnedChunks.clear();
+      this.wildCattleSpawnedChunks = new Set(saved.cattleSpawnedChunks ?? []);
       this.worldMap.restorePersisted(
         saved,
         this.chests.values(),
@@ -1322,6 +1353,7 @@ export class GameEngine {
         if (this.chunks.has(key)) continue;
 
         let cells: Uint32Array | null = null;
+        let fromStorage = false;
         if (this.worker) {
           try {
             const res = await this.sendWorkerRequest(
@@ -1341,13 +1373,20 @@ export class GameEngine {
             if (res && res.type === 'CHUNK_DATA') {
               if (res.fromStorage) {
                 cells = new Uint32Array(res.buffer);
+                fromStorage = true;
               } else {
                 // Worker generated fresh; check legacy IDB fallback in case OPFS had no file
                 const idbCells = await this.persistence.loadChunkFallback(WORLD_ID, cx, cy);
                 if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
                   return;
                 }
-                cells = idbCells ? idbCells.slice() : new Uint32Array(res.buffer);
+                if (idbCells) {
+                  cells = idbCells.slice();
+                  fromStorage = true;
+                } else {
+                  cells = new Uint32Array(res.buffer);
+                  fromStorage = false;
+                }
               }
             }
           } catch {
@@ -1359,9 +1398,52 @@ export class GameEngine {
           if (this.destroyed || (expectedGen !== undefined && expectedGen !== this.bootstrapGeneration)) {
             return;
           }
-          cells = fallback ? fallback.slice() : generateChunkCells(cx, cy, this.worldConfig);
+          if (fallback) {
+            cells = fallback.slice();
+            fromStorage = true;
+          } else {
+            cells = generateChunkCells(cx, cy, this.worldConfig);
+            fromStorage = false;
+          }
         }
-        this.installChunk(cx, cy, cells, false);
+        this.installChunk(cx, cy, cells, false, false, fromStorage);
+      }
+    }
+  }
+
+  private syncChunkOreBoulders(chunk: ChunkData): void {
+    for (let ly = 0; ly < CHUNK_SIZE; ly++) {
+      for (let lx = 0; lx < CHUNK_SIZE; lx++) {
+        const ovId = getOverlayId(chunk.cells[ly * CHUNK_SIZE + lx]);
+        if (ovId === OverlayId.None) continue;
+        const ovDef = getOverlayDef(ovId);
+        if (!ovDef?.isBoulder) continue;
+        const oreId = boulderOverlayToOre(ovId);
+        if (!oreId) continue;
+        const tx = chunk.cx * CHUNK_SIZE + lx;
+        const ty = chunk.cy * CHUNK_SIZE + ly;
+        if (!this.automation.getBoulder(tx, ty) && !this.depletedBoulderTiles.has(tileKey(tx, ty))) {
+          this.automation.addBoulder(tx, ty, oreId);
+        }
+      }
+    }
+  }
+
+  private maybeSpawnWildCattleForFreshChunk(chunk: ChunkData, fromStorage: boolean): void {
+    const res = trySpawnWildCattleForFreshChunk({
+      playMode: this.playMode,
+      fromStorage,
+      cx: chunk.cx,
+      cy: chunk.cy,
+      cells: chunk.cells,
+      worldConfig: this.worldConfig,
+      spawnedChunks: this.wildCattleSpawnedChunks,
+      cattle: this.cattleData.cattle,
+    });
+    if (res.registered) {
+      this.markMetaDirty();
+      if (res.spawnedCount > 0) {
+        this.invalidateHeavyHudCache();
       }
     }
   }
@@ -1398,6 +1480,7 @@ export class GameEngine {
     cells: Uint32Array,
     dirtySave: boolean,
     awaitingPersistedLoad = false,
+    fromStorage = false,
   ): void {
     const key = chunkKey(cx, cy);
     const chunk: ChunkData = {
@@ -1415,36 +1498,9 @@ export class GameEngine {
     };
     this.applyDepletedBouldersToChunk(chunk);
     if (this.playMode === 'local' && !awaitingPersistedLoad) {
-      for (let ly = 0; ly < CHUNK_SIZE; ly++) {
-        for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-          const ovId = getOverlayId(chunk.cells[ly * CHUNK_SIZE + lx]);
-          if (ovId === OverlayId.None) continue;
-          const ovDef = getOverlayDef(ovId);
-          if (!ovDef?.isBoulder) continue;
-          const oreId = boulderOverlayToOre(ovId);
-          if (!oreId) continue;
-          const tx = cx * CHUNK_SIZE + lx;
-          const ty = cy * CHUNK_SIZE + ly;
-          if (!this.automation.getBoulder(tx, ty) && !this.depletedBoulderTiles.has(tileKey(tx, ty))) {
-            this.automation.addBoulder(tx, ty, oreId);
-          }
-        }
-      }
-      if (
-        !this.wildCattleSpawnedChunks.has(key) &&
-        this.cattleData.cattle.length < CATTLE_CONFIG.maxCattleCount
-      ) {
-        this.wildCattleSpawnedChunks.add(key);
-        const spawns = getWildCattleSpawnsInChunk(cx, cy, chunk.cells, this.worldConfig);
-        for (const sp of spawns) {
-          if (this.cattleData.cattle.length >= CATTLE_CONFIG.maxCattleCount) break;
-          const tooClose = this.cattleData.cattle.some(
-            (c) => Math.hypot(c.x - sp.x, c.y - sp.y) < 6,
-          );
-          if (!tooClose) {
-            this.cattleData.cattle.push(createCattleEntity(sp.speciesId, sp.x, sp.y));
-          }
-        }
+      this.syncChunkOreBoulders(chunk);
+      if (!fromStorage) {
+        this.maybeSpawnWildCattleForFreshChunk(chunk, false);
       }
     }
     this.chunks.set(key, chunk);
@@ -2198,6 +2254,7 @@ export class GameEngine {
         }
 
         const dx = msg.tx + 0.5 - this.player.x;
+        const dy = msg.ty + 0.5 - this.player.y;
         const isSelf = msg.actorId === this.onlinePlayerId;
         const chipHex = prevWallDef?.baseHex ?? '#d97706';
 
@@ -2214,7 +2271,7 @@ export class GameEngine {
         if (msg.resisted) {
           if (isSelf) {
             acknowledgeMatchedMineTool();
-            this.audio.playMineHit(1, true, dx);
+            this.audio.playMineHit(1, true, dx, dy);
             this.renderer.spawnParticles(msg.tx + 0.5, 0.55, msg.ty + 0.5, '#94a3b8', 4, 2.2);
             this.renderer.spawnFloatingText(msg.tx + 0.5, 1.1, msg.ty + 0.5, '弾かれた', 'resisted');
           }
@@ -2253,7 +2310,7 @@ export class GameEngine {
             this.renderer.addCameraTrauma(0.28);
             this.hitstopSec = 0.028;
           }
-          this.audio.playWallBreak(prevWallDef?.soundPitch ?? 1, dx);
+          this.audio.playWallBreak(prevWallDef?.soundPitch ?? 1, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.45, msg.ty + 0.5, chipHex, 14, 3.4);
           this.emitHud(true);
         } else if (msg.damaged) {
@@ -2262,7 +2319,7 @@ export class GameEngine {
             this.renderer.addCameraTrauma(0.1);
             this.emitHud(true);
           }
-          this.audio.playMineHit(prevWallDef?.soundPitch ?? 1, false, dx);
+          this.audio.playMineHit(prevWallDef?.soundPitch ?? 1, false, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.5, msg.ty + 0.5, chipHex, 6, 2.2);
         } else if (msg.placed) {
           if (isSelf) {
@@ -2281,7 +2338,7 @@ export class GameEngine {
             }
             this.invalidateHeavyHudCache();
           }
-          this.audio.playPlaceBlock(false, dx);
+          this.audio.playPlaceBlock(false, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.28, msg.ty + 0.5, '#fbbf24', 8, 1.8);
           this.emitHud(true);
         }
@@ -2488,14 +2545,15 @@ export class GameEngine {
       }
       case 'combat_event': {
         const dx = msg.x - this.player.x;
+        const dy = msg.y - this.player.y;
         const isSelf = msg.actorId === this.onlinePlayerId;
         switch (msg.kind) {
           case 'player_slash':
-            this.audio.playSwordSwing(dx);
+            this.audio.playSwordSwing(dx, dy);
             this.renderer.spawnSlashArc(msg.x, msg.y, msg.yaw ?? 0, msg.colorHex ?? '#fde68a');
             break;
           case 'enemy_hit':
-            this.audio.playEnemyHit(Boolean(msg.isCrit), dx);
+            this.audio.playEnemyHit(Boolean(msg.isCrit), dx, dy);
             this.renderer.spawnFloatingText(
               msg.x,
               1.1,
@@ -4506,6 +4564,10 @@ export class GameEngine {
       exploredMapChunks: this.worldMap.serializeExploredChunks(),
       mapMarkers: this.worldMap.getMarkers(),
       depletedBoulderTiles: Array.from(this.depletedBoulderTiles),
+      cattleSpawnedChunks: Array.from(this.wildCattleSpawnedChunks).slice(
+        0,
+        MAX_CATTLE_SPAWNED_CHUNKS,
+      ),
     };
     const { metaSaved, chunkSaveFailures, storageUsedKb } = await this.persistence.saveSnapshot(
       WORLD_ID,
@@ -4659,7 +4721,7 @@ export class GameEngine {
       this.cookingPot = nextCookingPot;
       this.automation = nextAutomation;
       this.depletedBoulderTiles = nextDepletedBoulderTiles;
-      this.wildCattleSpawnedChunks.clear();
+      this.wildCattleSpawnedChunks = new Set(meta.cattleSpawnedChunks ?? []);
       this.combat.reset();
       this.dashState = createInitialDashState();
       this.playTimeSec = meta.playTimeSec ?? 0;
@@ -4692,7 +4754,7 @@ export class GameEngine {
       const workerTransfers: Transferable[] = [];
       for (const entry of chunks) {
         const cells = new Uint32Array(entry.buffer.slice(0));
-        this.installChunk(entry.cx, entry.cy, cells, false);
+        this.installChunk(entry.cx, entry.cy, cells, false, false, true);
         const workerBuf = cells.slice().buffer as ArrayBuffer;
         workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
         workerTransfers.push(workerBuf);
@@ -4801,7 +4863,7 @@ export class GameEngine {
             // Worker request is already in flight; install temporary generated chunk so
             // current tile collision is immediate without issuing a duplicate Worker query.
             const cells = generateChunkCells(cx, cy, this.worldConfig);
-            this.installChunk(cx, cy, cells, false, true);
+            this.installChunk(cx, cy, cells, false, true, false);
           } else {
             this.generateAndInstallChunkWithFallback(cx, cy, true);
           }
@@ -6538,7 +6600,7 @@ export class GameEngine {
     this.setTile(tx, ty, result.newCell);
 
     if (result.resisted) {
-      this.audio.playMineHit(result.soundPitch, true, dx);
+      this.audio.playMineHit(result.soundPitch, true, dx, dy);
       this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#94a3b8', 4, 2.2);
       this.renderer.spawnFloatingText(tx + 0.5, 1.1, ty + 0.5, '弾かれた', 'resisted');
       const ovDef = getOverlayDef(prevOvId);
@@ -6566,7 +6628,7 @@ export class GameEngine {
       this.handleOverlayDestroyed(tx, ty, prevOvId);
 
       this.player.tilesMined += 1;
-      this.audio.playWallBreak(result.soundPitch, dx);
+      this.audio.playWallBreak(result.soundPitch, dx, dy);
       this.renderer.spawnParticles(tx + 0.5, 0.45, ty + 0.5, chipHex, 16, 3.6);
       this.renderer.addCameraTrauma(0.32);
       this.hitstopSec = 0.032;
@@ -6596,7 +6658,7 @@ export class GameEngine {
       this.worldMap.minimapDirty = true;
       this.emitHud(true);
     } else {
-      this.audio.playMineHit(result.soundPitch, false, dx);
+      this.audio.playMineHit(result.soundPitch, false, dx, dy);
       this.renderer.spawnParticles(tx + 0.5, 0.5, ty + 0.5, chipHex, 6, 2.4);
       this.renderer.addCameraTrauma(0.11);
       this.emitHud(true);
@@ -6655,7 +6717,7 @@ export class GameEngine {
       if (ovId === OverlayId.Lever) {
         const isOn = this.automation.toggleLever(tx, ty);
         if (isOn !== null) {
-          this.audio.playPlaceBlock(false, tx + 0.5 - this.player.x);
+          this.audio.playPlaceBlock(false, tx + 0.5 - this.player.x, ty + 0.5 - this.player.y);
           this.renderer.lighting.markDirty();
           this.showToast(`レバー: ${isOn ? 'ON (信号強度 11)' : 'OFF'}`);
           this.emitHud(true);
@@ -6765,7 +6827,7 @@ export class GameEngine {
       }
       this.combat.deployBomb(item, tx + 0.5, ty + 0.5);
       this.consumeSelectedHotbar(1);
-      this.audio.playPlaceBlock(true, tx + 0.5 - this.player.x);
+      this.audio.playPlaceBlock(true, tx + 0.5 - this.player.x, ty + 0.5 - this.player.y);
       this.showToast(`${item.name}を設置! 退避してください!`);
       this.emitHud(true);
       return true;
@@ -6863,7 +6925,8 @@ export class GameEngine {
       this.consumeSelectedHotbar(1);
       this.player.blocksPlaced += 1;
       const dx = tx + 0.5 - this.player.x;
-      this.audio.playPlaceBlock(item.category === 'light' || item.id === 'electric_lamp', dx);
+      const dy = ty + 0.5 - this.player.y;
+      this.audio.playPlaceBlock(item.category === 'light' || item.id === 'electric_lamp', dx, dy);
       this.renderer.spawnParticles(tx + 0.5, 0.28, ty + 0.5, item.accentHex, 8, 1.8);
       this.worldMap.minimapDirty = true;
       this.emitHud(true);

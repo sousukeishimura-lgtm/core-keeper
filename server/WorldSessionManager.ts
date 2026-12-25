@@ -207,7 +207,10 @@ export class WorldSessionManager {
     }
 
     this.sessions.set(ws, session);
-    this.rateLimiters.set(ws, new SlidingRateLimiter(RATE_LIMIT_MAX_PER_SEC));
+    this.rateLimiters.set(
+      ws,
+      new SlidingRateLimiter(RATE_LIMIT_MAX_PER_SEC, this.simulation.getMonotonicNowMs()),
+    );
 
     ws.on('pong', () => {
       session.isAlive = true;
@@ -279,7 +282,7 @@ export class WorldSessionManager {
   private handleMessage(ws: WebSocket, session: ClientSession, raw: RawData): void {
     if (this.shuttingDown) return;
 
-    const nowMs = Date.now();
+    const nowMs = this.simulation.getMonotonicNowMs();
     session.isAlive = true;
 
     const limiter = this.rateLimiters.get(ws);
@@ -703,9 +706,9 @@ export class WorldSessionManager {
       const currentWs = this.playerSockets.get(session.playerId);
       if (currentWs === ws) {
         this.playerSockets.delete(session.playerId);
-        this.simulation.detachPlayer(session.playerId, Date.now());
+        this.simulation.detachPlayer(session.playerId, this.simulation.getMonotonicNowMs());
       } else if (!currentWs) {
-        this.simulation.detachPlayer(session.playerId, Date.now());
+        this.simulation.detachPlayer(session.playerId, this.simulation.getMonotonicNowMs());
       }
     }
 
@@ -714,8 +717,8 @@ export class WorldSessionManager {
       this.emptyUnloadTimer = setTimeout(() => {
         this.emptyUnloadTimer = null;
         if (this.simulation.getOnlinePlayerCount() === 0) {
-          this.simulation.flushDirty(Date.now());
-          this.simulation.unloadIdleChunks(Date.now(), true);
+          this.simulation.flushDirty(this.simulation.getMonotonicNowMs());
+          this.simulation.unloadIdleChunks(this.simulation.getMonotonicNowMs(), true);
         }
       }, EMPTY_WORLD_UNLOAD_GRACE_MS);
     }

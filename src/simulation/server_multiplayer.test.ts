@@ -655,6 +655,10 @@ test('Audit Step 1-2: server inventory hydration, durability, actor-only drops/X
     const noItemErr = inbox1.find((m) => m.type === 'error' && m.code === 'NO_ITEM');
     assert.ok(noItemErr, 'expected NO_ITEM error for unowned placeable');
 
+    // Reset (2, 3) to a natural dirt wall so mining XP verification checks natural wall mining
+    // (player-placed walls intentionally suppress mining XP to prevent XP farming)
+    sim.setTile(2, 3, packCell(GroundId.Dirt, WallId.Dirt));
+
     // handleMine decrements tool durability, sends remainingHp/maxHp to all, and sends drops/xpGained ONLY to actor
     rt1.record.x = 1.2;
     rt1.record.y = 3.5;

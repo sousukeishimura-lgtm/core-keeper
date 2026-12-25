@@ -509,9 +509,14 @@ export class WorldSimulation {
    * Returns a per-instance monotonic epoch-like timestamp in milliseconds.
    * Immune to OS wall-clock rollbacks and isolated per WorldSimulation instance.
    */
-  public getMonotonicNowMs(): number {
-    const elapsed = Math.max(0, performance.now() - this.clockOriginPerfMs);
-    const candidate = Math.round(this.clockOriginWallMs + elapsed);
+  public getMonotonicNowMs(rawNowMs?: number): number {
+    let candidate: number;
+    if (rawNowMs !== undefined && Number.isFinite(rawNowMs)) {
+      candidate = Math.round(rawNowMs);
+    } else {
+      const elapsed = Math.max(0, performance.now() - this.clockOriginPerfMs);
+      candidate = Math.round(this.clockOriginWallMs + elapsed);
+    }
     if (candidate > this.lastMonotonicNowMs) {
       this.lastMonotonicNowMs = candidate;
     }
@@ -684,7 +689,7 @@ export class WorldSimulation {
             x: drop.x,
             y: drop.y,
             metaJson: JSON.stringify(meta),
-            createdAt: Date.now(),
+            createdAt: this.getMonotonicNowMs(),
           });
         },
         onDeleteImportantDrop: (dropId) => {
