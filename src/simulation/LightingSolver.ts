@@ -392,12 +392,14 @@ export function solveDynamicLightMap(
     const lightB = light.color[2];
 
     for (let gy = minGy; gy <= maxGy; gy++) {
-      const ty = originY + gy + 0.5;
+      const worldTy = originY + gy;
+      const ty = worldTy + 0.5;
       const dy = ty - light.y;
       const dySq = dy * dy;
       const rowOff = gy * size;
       for (let gx = minGx; gx <= maxGx; gx++) {
-        const tx = originX + gx + 0.5;
+        const worldTx = originX + gx;
+        const tx = worldTx + 0.5;
         const dx = tx - light.x;
         const distSq = dx * dx + dySq;
         if (distSq >= effRSq) continue;

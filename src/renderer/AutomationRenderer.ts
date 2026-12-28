@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { getLampLightFactor } from '../simulation/AutomationSystem';
 import { AutomationDevice, AutomationDeviceKind, OreBoulderEntity } from '../types/entity';
 import { Direction } from '../types/world';
+import { freezeStaticHierarchy, isWithinRenderRadiusSq } from './RenderOptimizations';
+
+const AUTO_RENDER_RADIUS_SQ = 28 * 28;
 
 type PowerTier = 'off' | 'weak' | 'on';
 
@@ -249,42 +252,36 @@ export class AutomationRenderer {
     }
   }
 
-  private computeConveyorFingerprint(devices: Map<string, AutomationDevice>): string {
-    let h = 2166136261 | 0;
-    let count = 0;
-    const mix = (v: number) => {
-      h ^= v;
-      h = Math.imul(h, 16777619);
-    };
-    for (const dev of devices.values()) {
-      if (dev.kind !== 'conveyor') continue;
-      count++;
-      mix(dev.tx);
-      mix(dev.ty);
-      mix(dev.dir);
-    }
-    return `${count}:${h >>> 0}`;
-  }
-
-  private computeWireFingerprint(devices: Map<string, AutomationDevice>): string {
-    let h = 2166136261 | 0;
+  private computeDeviceFingerprints(devices: Map<string, AutomationDevice>): {
+    wireFingerprint: string;
+    conveyorFingerprint: string;
+  } {
+    let wh = 2166136261 | 0;
+    let ch = 2166136261 | 0;
     let wireCount = 0;
-    const mix = (v: number) => {
-      h = Math.imul(h ^ (v | 0), 16777619);
-    };
-    mix(devices.size);
+    let convCount = 0;
+    wh = Math.imul(wh ^ (devices.size | 0), 16777619);
     for (const dev of devices.values()) {
-      mix(dev.tx);
-      mix(dev.ty);
+      wh = Math.imul(wh ^ (dev.tx | 0), 16777619);
+      wh = Math.imul(wh ^ (dev.ty | 0), 16777619);
       if (dev.kind === 'wire') {
         wireCount++;
         const tierCode = dev.power <= 0 ? 0 : getLampLightFactor(dev.power) >= 0.65 ? 2 : 1;
-        mix(tierCode + 11);
+        wh = Math.imul(wh ^ (tierCode + 11), 16777619);
       } else {
-        mix(1);
+        wh = Math.imul(wh ^ 1, 16777619);
+        if (dev.kind === 'conveyor') {
+          convCount++;
+          ch = Math.imul(ch ^ (dev.tx | 0), 16777619);
+          ch = Math.imul(ch ^ (dev.ty | 0), 16777619);
+          ch = Math.imul(ch ^ (dev.dir | 0), 16777619);
+        }
       }
     }
-    return `${wireCount}:${devices.size}:${h >>> 0}`;
+    return {
+      wireFingerprint: `${wireCount}:${devices.size}:${wh >>> 0}`,
+      conveyorFingerprint: `${convCount}:${ch >>> 0}`,
+    };
   }
 
   private getPooledDeviceMat(kind: AutomationDeviceKind, tier: PowerTier): THREE.MeshStandardMaterial {
@@ -517,6 +514,14 @@ export class AutomationRenderer {
       accentMesh = buoy;
     }
 
+    const dynamicSet = new Set<THREE.Object3D>([root]);
+    if (accentMesh) dynamicSet.add(accentMesh);
+    if (doorLeft) dynamicSet.add(doorLeft);
+    if (doorRight) dynamicSet.add(doorRight);
+    if (armBoom) dynamicSet.add(armBoom);
+    if (leverHandle) dynamicSet.add(leverHandle);
+    freezeStaticHierarchy(root, dynamicSet);
+
     this.root.add(root);
     return {
       kind: dev.kind,
@@ -571,6 +576,7 @@ export class AutomationRenderer {
       root.add(crystal);
     }
 
+    freezeStaticHierarchy(root, new Set<THREE.Object3D>([root]));
     this.root.add(root);
     return { root, oreItemId: boulder.oreItemId };
   }
@@ -581,6 +587,8 @@ export class AutomationRenderer {
     elapsedSec: number,
     dt: number,
     visualVersion?: number,
+    focusX?: number,
+    focusZ?: number,
   ): void {
     // Zero-cost fast path when no automation or ore boulders exist
     if (
@@ -620,7 +628,7 @@ export class AutomationRenderer {
     let rebuildWires = false;
     let rebuildConveyors = false;
     if (!skipFingerprints) {
-      const wireFingerprint = this.computeWireFingerprint(devices);
+      const { wireFingerprint, conveyorFingerprint } = this.computeDeviceFingerprints(devices);
       rebuildWires = wireFingerprint !== this.lastWireFingerprint;
       if (rebuildWires) {
         this.lastWireFingerprint = wireFingerprint;
@@ -629,7 +637,6 @@ export class AutomationRenderer {
         }
       }
 
-      const conveyorFingerprint = this.computeConveyorFingerprint(devices);
       rebuildConveyors = conveyorFingerprint !== this.lastConveyorFingerprint;
       if (rebuildConveyors) {
         this.lastConveyorFingerprint = conveyorFingerprint;
@@ -643,6 +650,7 @@ export class AutomationRenderer {
       }
     }
     this.conveyorCleatPool.count = 0;
+    const useCull = focusX !== undefined && focusZ !== undefined;
 
     // Pulse shared generator material once per frame
     const genMat = this.deviceMatPool.get('generator:on') ?? this.deviceMatPool.get('generator:off');
@@ -734,17 +742,22 @@ export class AutomationRenderer {
         continue;
       }
 
-      // Non-instanced machinery with pooled materials
+      // Non-instanced machinery with pooled materials & view-radius culling
       this.activeDevKeys.add(dev.key);
       let vis = this.deviceVisuals.get(dev.key);
       if (vis && vis.kind !== dev.kind) {
         this.root.remove(vis.root);
         vis = undefined;
       }
+      if (useCull && !isWithinRenderRadiusSq(wx, wz, focusX, focusZ, AUTO_RENDER_RADIUS_SQ)) {
+        if (vis) vis.root.visible = false;
+        continue;
+      }
       if (!vis) {
         vis = this.buildDeviceVisual(dev);
         this.deviceVisuals.set(dev.key, vis);
       }
+      vis.root.visible = true;
 
       vis.root.position.set(wx, 0, wz);
       if (
@@ -804,9 +817,12 @@ export class AutomationRenderer {
       }
     }
 
-    // Animate conveyor cleats from cached conveyor transforms only
+    // Animate conveyor cleats from cached conveyor transforms only (culled to camera radius)
     for (let c = 0; c < this.cachedConveyors.length; c++) {
       const conv = this.cachedConveyors[c];
+      if (useCull && !isWithinRenderRadiusSq(conv.wx, conv.wz, focusX, focusZ, AUTO_RENDER_RADIUS_SQ)) {
+        continue;
+      }
       for (let i = 0; i < 3; i++) {
         const lz = -0.45 + (((i / 3 + cleatOffset) % 1) * 0.9);
         writeYawAt(conv.wx + lz * conv.sinY, 0.095, conv.wz + lz * conv.cosY, conv.cosY, conv.sinY);
@@ -844,10 +860,15 @@ export class AutomationRenderer {
         this.boulderVisuals.delete(b.key);
         vis = undefined;
       }
+      if (useCull && !isWithinRenderRadiusSq(b.tx + 0.5, b.ty + 0.5, focusX, focusZ, AUTO_RENDER_RADIUS_SQ)) {
+        if (vis) vis.root.visible = false;
+        continue;
+      }
       if (!vis) {
         vis = this.buildBoulderVisual(b);
         this.boulderVisuals.set(b.key, vis);
       }
+      vis.root.visible = true;
       const ratio = Math.max(0.45, 0.55 + 0.45 * (b.remaining / Math.max(1, b.maxReserve)));
       vis.root.scale.setScalar(ratio);
     }
