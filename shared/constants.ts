@@ -26,7 +26,7 @@ export const CHUNK_UNLOAD_GRACE_MS = 60_000;
 export const EMPTY_WORLD_UNLOAD_GRACE_MS = 60_000;
 export const WS_HEARTBEAT_INTERVAL_MS = 15_000;
 
-export const ONLINE_PLAYER_SPEED = 5.4;
+export const ONLINE_PLAYER_SPEED = 7.0;
 export const ONLINE_PLAYER_RADIUS = 0.28;
 export const ONLINE_DASH_SPEED_MULTIPLIER = DASH_CONFIG.speedMultiplier;
 export const ONLINE_DASH_DURATION_SEC = DASH_CONFIG.durationSec;
@@ -38,7 +38,7 @@ export const ONLINE_PLAYER_MAX_HP = 100;
 export const ONLINE_PLAYER_INVULN_SEC = 0.55;
 export const ONLINE_RESPAWN_INVULN_SEC = 2.0;
 export const ONLINE_MOVE_MAX_CREDIT_SEC = 0.15;
-export const ONLINE_MOVE_MAX_STEP_PER_TICK_SEC = SERVER_TICK_DT * 1.25; // 0.0625s
+export const ONLINE_MOVE_MAX_STEP_PER_TICK_SEC = SERVER_TICK_DT * 2; // 0.10s (absorbs 2-packet jitter bursts; 1.0x real-time credit cap still enforced)
 export const ONLINE_MIN_MINE_COOLDOWN_MS = 160;
 export const ONLINE_DEFAULT_MINE_COOLDOWN_MS = 240;
 export const ONLINE_PLACE_COOLDOWN_MS = 80;

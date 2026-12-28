@@ -1,16 +1,23 @@
 import * as THREE from 'three';
 import { getCattleSpeciesDef } from '../data/registry';
 import { ActiveBomb, CattleColorGene, CattleEntity } from '../types/entity';
+import { freezeStaticHierarchy, isWithinRenderRadiusSq } from './RenderOptimizations';
 
 interface CattleVisual {
   root: THREE.Group;
   body: THREE.Group;
-  bodyMat: THREE.MeshStandardMaterial;
-  accentMat: THREE.MeshStandardMaterial;
   speciesId: string;
   colorGene: CattleColorGene;
   bobPhase: number;
 }
+
+interface PooledCattleMats {
+  bodyMat: THREE.MeshStandardMaterial;
+  accentMat: THREE.MeshStandardMaterial;
+}
+
+const CATTLE_RENDER_RADIUS_SQ = 28 * 28;
+const BOMB_RENDER_RADIUS_SQ = 30 * 30;
 
 function hashIdToPhase(id: string): number {
   let h = 2166136261;
@@ -39,6 +46,7 @@ function getGeneTint(gene: CattleColorGene): number | null {
 export class CattleRenderer {
   private scene: THREE.Scene;
   private cattleVisuals = new Map<string, CattleVisual>();
+  private cattleMatPool = new Map<string, PooledCattleMats>();
   private bombVisuals = new Map<number, BombVisual>();
   private activeCattleIds = new Set<string>();
   private activeBombIds = new Set<number>();
@@ -67,11 +75,35 @@ export class CattleRenderer {
     });
   }
 
+  private getPooledCattleMats(speciesId: string, colorGene: CattleColorGene): PooledCattleMats {
+    const key = `${speciesId}:${colorGene}`;
+    let entry = this.cattleMatPool.get(key);
+    if (!entry) {
+      const sp = getCattleSpeciesDef(speciesId);
+      const geneTint = getGeneTint(colorGene);
+      const primaryColor = geneTint ?? new THREE.Color(sp?.primaryHex ?? '#e2d4c0').getHex();
+      const accentColor = new THREE.Color(sp?.accentHex ?? '#8c5a3c').getHex();
+
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: primaryColor,
+        emissive: geneTint ? new THREE.Color(geneTint) : new THREE.Color(0x000000),
+        emissiveIntensity: geneTint ? 0.28 : 0,
+        roughness: 0.55,
+        metalness: geneTint ? 0.35 : 0.08,
+      });
+      const accentMat = new THREE.MeshStandardMaterial({
+        color: accentColor,
+        roughness: 0.65,
+      });
+      entry = { bodyMat, accentMat };
+      this.cattleMatPool.set(key, entry);
+    }
+    return entry;
+  }
+
   private buildCattleVisual(c: CattleEntity): CattleVisual {
     const sp = getCattleSpeciesDef(c.speciesId);
-    const geneTint = getGeneTint(c.colorGene);
-    const primaryColor = geneTint ?? new THREE.Color(sp?.primaryHex ?? '#e2d4c0').getHex();
-    const accentColor = new THREE.Color(sp?.accentHex ?? '#8c5a3c').getHex();
+    const { bodyMat, accentMat } = this.getPooledCattleMats(c.speciesId, c.colorGene);
 
     const root = new THREE.Group();
     const shadow = new THREE.Mesh(this.shadowGeo, this.shadowMat);
@@ -80,18 +112,6 @@ export class CattleRenderer {
 
     const body = new THREE.Group();
     root.add(body);
-
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: primaryColor,
-      emissive: geneTint ? new THREE.Color(geneTint) : new THREE.Color(0x000000),
-      emissiveIntensity: geneTint ? 0.28 : 0,
-      roughness: 0.55,
-      metalness: geneTint ? 0.35 : 0.08,
-    });
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: accentColor,
-      roughness: 0.65,
-    });
 
     const torso = new THREE.Mesh(this.bodyGeo, bodyMat);
     torso.position.y = 0.28;
@@ -129,37 +149,47 @@ export class CattleRenderer {
       body.add(fin);
     }
 
+    // Freeze static child part matrices; only root and body animate per frame
+    freezeStaticHierarchy(root, new Set<THREE.Object3D>([root, body]));
+
     this.scene.add(root);
     return {
       root,
       body,
-      bodyMat,
-      accentMat,
       speciesId: c.speciesId,
       colorGene: c.colorGene,
       bobPhase: hashIdToPhase(c.id),
     };
   }
 
-  public syncCattle(cattle: CattleEntity[], elapsedSec: number): void {
+  public syncCattle(
+    cattle: CattleEntity[],
+    elapsedSec: number,
+    focusX?: number,
+    focusZ?: number,
+  ): void {
     if (cattle.length === 0 && this.cattleVisuals.size === 0) return;
     const active = this.activeCattleIds;
     active.clear();
+    const useCull = focusX !== undefined && focusZ !== undefined;
 
     for (const c of cattle) {
       active.add(c.id);
       let vis = this.cattleVisuals.get(c.id);
       if (vis && (vis.speciesId !== c.speciesId || vis.colorGene !== c.colorGene)) {
         this.scene.remove(vis.root);
-        vis.bodyMat.dispose();
-        vis.accentMat.dispose();
         vis = undefined;
+      }
+      if (useCull && !isWithinRenderRadiusSq(c.x, c.y, focusX, focusZ, CATTLE_RENDER_RADIUS_SQ)) {
+        if (vis) vis.root.visible = false;
+        continue;
       }
       if (!vis) {
         vis = this.buildCattleVisual(c);
         this.cattleVisuals.set(c.id, vis);
       }
 
+      vis.root.visible = true;
       vis.root.position.set(c.x, 0, c.y);
       const scale = c.isBaby ? 0.58 : 0.96;
       vis.body.scale.setScalar(scale);
@@ -170,21 +200,29 @@ export class CattleRenderer {
     for (const [id, vis] of this.cattleVisuals.entries()) {
       if (!active.has(id)) {
         this.scene.remove(vis.root);
-        vis.bodyMat.dispose();
-        vis.accentMat.dispose();
         this.cattleVisuals.delete(id);
       }
     }
   }
 
-  public syncBombs(bombs: ActiveBomb[], elapsedSec: number): void {
+  public syncBombs(
+    bombs: ActiveBomb[],
+    elapsedSec: number,
+    focusX?: number,
+    focusZ?: number,
+  ): void {
     if (bombs.length === 0 && this.bombVisuals.size === 0) return;
     const active = this.activeBombIds;
     active.clear();
+    const useCull = focusX !== undefined && focusZ !== undefined;
 
     for (const b of bombs) {
       active.add(b.uid);
       let vis = this.bombVisuals.get(b.uid);
+      if (useCull && !isWithinRenderRadiusSq(b.x, b.y, focusX, focusZ, BOMB_RENDER_RADIUS_SQ)) {
+        if (vis) vis.root.visible = false;
+        continue;
+      }
       if (!vis) {
         const root = new THREE.Group();
         const sphereMat = new THREE.MeshStandardMaterial({
@@ -208,6 +246,8 @@ export class CattleRenderer {
         const ring = new THREE.Mesh(this.ringGeo, ringMat);
         ring.position.y = 0.05;
         ring.scale.setScalar(b.radius);
+        ring.updateMatrix();
+        ring.matrixAutoUpdate = false;
         root.add(ring);
 
         this.scene.add(root);
@@ -215,6 +255,7 @@ export class CattleRenderer {
         this.bombVisuals.set(b.uid, vis);
       }
 
+      vis.root.visible = true;
       vis.root.position.set(b.x, 0, b.y);
       const progress = 1 - b.fuseRemainingSec / Math.max(0.1, b.maxFuseSec);
       const flash = 0.5 + Math.sin(elapsedSec * (14 + progress * 28)) * 0.5;
@@ -237,10 +278,13 @@ export class CattleRenderer {
   public dispose(): void {
     for (const vis of this.cattleVisuals.values()) {
       this.scene.remove(vis.root);
-      vis.bodyMat.dispose();
-      vis.accentMat.dispose();
     }
     this.cattleVisuals.clear();
+    for (const entry of this.cattleMatPool.values()) {
+      entry.bodyMat.dispose();
+      entry.accentMat.dispose();
+    }
+    this.cattleMatPool.clear();
     for (const vis of this.bombVisuals.values()) {
       this.scene.remove(vis.root);
       vis.sphereMat.dispose();

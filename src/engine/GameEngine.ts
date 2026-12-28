@@ -178,6 +178,7 @@ import { InputManager } from './InputManager';
 import { PersistenceCoordinator, WorkerPersistenceBridge } from './PersistenceCoordinator';
 import { WorldMapDataPayload, WorldMapManager } from './WorldMapManager';
 import { NetClient } from '../net/NetClient';
+import { OnlineMoveAccumulator, OnlineMovePacket } from '../net/OnlineMoveAccumulator';
 import { PredictionBuffer } from '../net/PredictionBuffer';
 import {
   LAVA_DAMAGE_INTERVAL_SEC,
@@ -206,7 +207,7 @@ import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/app
 import { isBlockingPlaceableItem, isSpawnProtectedTile } from '../../shared/collision';
 
 const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
-const PLAYER_SPEED = 5.4;
+const PLAYER_SPEED = ONLINE_PLAYER_SPEED;
 const PLAYER_RADIUS = 0.28;
 const WORLD_ID = 'default';
 
@@ -600,10 +601,8 @@ export class GameEngine {
   private chatMessages: ChatMessageEntry[] = [];
   private chatOpenSignal = 0;
   private onlineServerChunks = new Map<string, { scx: number; scy: number }>();
-  private onlineInputAccum = 0;
+  private onlineMoveAccum = new OnlineMoveAccumulator(LOGIC_DT);
   private onlineTeleportEpoch = 0;
-  private onlinePrevX = 0;
-  private onlinePrevY = 0;
   private onlineLogicX = 0;
   private onlineLogicY = 0;
   private onlineVisualErrorX = 0;
@@ -1799,9 +1798,7 @@ export class GameEngine {
     this.chatOpenSignal = 0;
     this.onlinePlayerId = null;
     this.onlinePlayerCount = 0;
-    this.onlineInputAccum = 0;
-    this.onlinePrevX = 0;
-    this.onlinePrevY = 0;
+    this.onlineMoveAccum.reset();
     this.onlineLogicX = 0;
     this.onlineLogicY = 0;
     this.onlineVisualErrorX = 0;
@@ -1818,8 +1815,6 @@ export class GameEngine {
     this.invalidateHeavyHudCache();
 
     this.player = this.createDefaultPlayer();
-    this.onlinePrevX = this.player.x;
-    this.onlinePrevY = this.player.y;
     this.onlineLogicX = this.player.x;
     this.onlineLogicY = this.player.y;
     this.activeModal = 'none';
@@ -1863,6 +1858,7 @@ export class GameEngine {
     this.pendingOnlineCraftRecipeIds = [];
     this.onlineVisualErrorX = 0;
     this.onlineVisualErrorY = 0;
+    this.onlineMoveAccum.reset();
     this.predictionBuffer.reset();
     this.worldMap.clear();
     this.renderer.clearChunks();
@@ -2144,7 +2140,7 @@ export class GameEngine {
         this.onlinePlayerId = msg.playerId;
         this.onlineNickname = msg.nickname;
         this.onlinePlayerCount = msg.onlineCount;
-        this.onlineInputAccum = 0;
+        this.onlineMoveAccum.reset();
         this.onlineTeleportEpoch = msg.teleportEpoch ?? 0;
         this.onlineVisualErrorX = 0;
         this.onlineVisualErrorY = 0;
@@ -2158,8 +2154,6 @@ export class GameEngine {
         this.worldConfig = { ...DEFAULT_WORLD_CONFIG, seed: msg.seed, hardMode: false };
         this.player.x = msg.x;
         this.player.y = msg.y;
-        this.onlinePrevX = msg.x;
-        this.onlinePrevY = msg.y;
         this.onlineLogicX = msg.x;
         this.onlineLogicY = msg.y;
         this.player.vx = 0;
@@ -2427,9 +2421,8 @@ export class GameEngine {
         const nextEpoch = msg.self.teleportEpoch ?? this.onlineTeleportEpoch;
         if (nextEpoch !== this.onlineTeleportEpoch) {
           this.onlineTeleportEpoch = nextEpoch;
+          this.onlineMoveAccum.reset();
           this.predictionBuffer.reset();
-          this.onlinePrevX = msg.self.x;
-          this.onlinePrevY = msg.self.y;
           this.onlineLogicX = msg.self.x;
           this.onlineLogicY = msg.self.y;
           this.onlineVisualErrorX = 0;
@@ -2448,8 +2441,7 @@ export class GameEngine {
             () => true,
           );
           if (reconciled.snapped) {
-            this.onlinePrevX = reconciled.x;
-            this.onlinePrevY = reconciled.y;
+            this.onlineMoveAccum.reset();
             this.onlineLogicX = reconciled.x;
             this.onlineLogicY = reconciled.y;
             this.onlineVisualErrorX = 0;
@@ -2459,11 +2451,9 @@ export class GameEngine {
           } else {
             const dx = reconciled.x - this.onlineLogicX;
             const dy = reconciled.y - this.onlineLogicY;
-            this.onlinePrevX += dx;
-            this.onlinePrevY += dy;
             this.onlineLogicX = reconciled.x;
             this.onlineLogicY = reconciled.y;
-            // Preserve continuous visual position; exponential decay handles correction smoothly
+            // Preserve continuous visual position; exponential decay handles minor corrections smoothly
             this.onlineVisualErrorX -= dx;
             this.onlineVisualErrorY -= dy;
           }
@@ -2493,7 +2483,11 @@ export class GameEngine {
         this.player.maxHp = msg.self.maxHp;
         const hpChanged = msg.self.hp !== prevHp;
         const maxHpChanged = msg.self.maxHp !== prevMaxHp;
-        this.player.blocking = Boolean(msg.self.blocking);
+        if (msg.self.hasShield === false) {
+          this.player.blocking = false;
+        } else if (this.onlineLastBlockSent === Boolean(msg.self.blocking)) {
+          this.player.blocking = Boolean(msg.self.blocking);
+        }
         const nowDead = Boolean(msg.self.dead);
         const respawnPending = performance.now() < this.onlineRespawnPendingUntilMs;
         if (!nowDead) {
@@ -5019,12 +5013,12 @@ export class GameEngine {
     this.drainOnePendingChunkInstall();
 
     if (this.phase === 'playing' && this.activeModal === 'none') {
+      // Never freeze player locomotion during micro-hitstop so walking & tunnel-mining stay silky-smooth
+      this.stepPlayerMovement(dt);
+
       if (this.hitstopSec > 0) {
         this.hitstopSec = Math.max(0, this.hitstopSec - dt);
       } else {
-        // Silky native-framerate (60/120/144Hz) player locomotion & smooth timers
-        this.stepPlayerMovement(dt);
-
         // Fixed 20Hz world/AI simulation (local mode only; online mode is server-authoritative)
         if (this.playMode === 'local') {
           this.logicAccum += dt * this.timeScale;
@@ -5057,7 +5051,11 @@ export class GameEngine {
       this.player.vy = 0;
       this.player.blocking = false;
       if (this.playMode === 'online' && this.onlineStatus === 'connected') {
-        const decay = Math.exp(-18 * dt);
+        const flushed = this.onlineMoveAccum.flush();
+        if (flushed) {
+          this.commitOnlineMovePacket(flushed);
+        }
+        const decay = Math.exp(-28 * dt);
         this.onlineVisualErrorX *= decay;
         this.onlineVisualErrorY *= decay;
         if (Math.abs(this.onlineVisualErrorX) < 0.0005) this.onlineVisualErrorX = 0;
@@ -5217,11 +5215,16 @@ export class GameEngine {
       }
     } else {
       const moveSpeed = this.player.blocking ? baseSpeed * 0.58 : baseSpeed;
-      const accelAlpha = 1 - Math.exp(-16 * dt);
-      this.player.vx += (move.x * moveSpeed - this.player.vx) * accelAlpha;
-      this.player.vy += (move.y * moveSpeed - this.player.vy) * accelAlpha;
-      if (Math.abs(this.player.vx) < 0.01) this.player.vx = 0;
-      if (Math.abs(this.player.vy) < 0.01) this.player.vy = 0;
+      const isMoving = Math.hypot(move.x, move.y) > 0.01;
+      if (isMoving) {
+        const accelAlpha = 1 - Math.exp(-52 * dt);
+        this.player.vx += (move.x * moveSpeed - this.player.vx) * accelAlpha;
+        this.player.vy += (move.y * moveSpeed - this.player.vy) * accelAlpha;
+      } else {
+        // Crisp zero-slide stop matching top-down action RPG feel
+        this.player.vx = 0;
+        this.player.vy = 0;
+      }
     }
     if (prevCooldownActive && this.dashState.cooldownTimer <= 0) {
       this.emitHud(false);
@@ -5286,135 +5289,155 @@ export class GameEngine {
     }
   }
 
+  private commitOnlineMovePacket(pkt: OnlineMovePacket): boolean {
+    const prevStepX = this.onlineLogicX;
+    const prevStepY = this.onlineLogicY;
+    const predicted = this.predictionBuffer.recordAndPredict(
+      this.onlineLogicX,
+      this.onlineLogicY,
+      pkt.moveX,
+      pkt.moveY,
+      pkt.dt,
+      pkt.speed,
+      (tx, ty) => this.getLoadedTileFast(tx, ty),
+      () => true,
+    );
+    const sent = this.netClient.send({
+      type: 'input',
+      seq: predicted.seq,
+      moveX: pkt.moveX,
+      moveY: pkt.moveY,
+      dt: pkt.dt,
+      facingX: pkt.facingX,
+      facingY: pkt.facingY,
+      dash: pkt.dash || undefined,
+      teleportEpoch: this.onlineTeleportEpoch,
+    });
+    if (!sent) {
+      if (pkt.dash) {
+        this.dashState.activeTimer = 0;
+        this.dashState.cooldownTimer = 0;
+        if (this.onlineDashPreInvuln !== null) {
+          this.player.invulnTimer = this.onlineDashPreInvuln;
+          this.onlineDashPreInvuln = null;
+        }
+        this.emitHud(false);
+      }
+      this.onlineMoveAccum.reset();
+      this.predictionBuffer.reset();
+      return false;
+    }
+    if (pkt.dash) {
+      this.onlineDashPreInvuln = null;
+    }
+    this.onlineLogicX = predicted.x;
+    this.onlineLogicY = predicted.y;
+
+    const movedDist = Math.hypot(this.onlineLogicX - prevStepX, this.onlineLogicY - prevStepY);
+    if (movedDist > 0.001) {
+      this.footstepAccum += movedDist;
+      if (this.footstepAccum >= 1.1) {
+        this.footstepAccum = 0;
+        this.audio.playFootstep();
+      }
+      const curTileX = Math.floor(this.onlineLogicX);
+      const curTileY = Math.floor(this.onlineLogicY);
+      if (curTileX !== this.lastPlayerTileX || curTileY !== this.lastPlayerTileY) {
+        this.lastPlayerTileX = curTileX;
+        this.lastPlayerTileY = curTileY;
+        this.worldMap.minimapDirty = true;
+      }
+    }
+    return true;
+  }
+
   private stepOnlinePlayerMovement(dt: number): void {
     if (this.onlineStatus !== 'connected' || !this.onlinePlayerId) {
       this.player.vx = 0;
       this.player.vy = 0;
-      this.onlineInputAccum = 0;
+      this.onlineMoveAccum.reset();
       this.pendingOnlineDash = false;
       this.onlineDashPreInvuln = null;
       return;
     }
 
+    // Sync shield block state BEFORE emitting movement packets so WebSocket FIFO order
+    // guarantees server applies block speed multiplier on the exact same input sequence.
+    const wantsBlock = !this.onlineSelfDead && this.input.isBlockHeld();
+    if (wantsBlock !== this.onlineLastBlockSent) {
+      this.onlineLastBlockSent = wantsBlock;
+      this.netClient.send({ type: 'block', active: wantsBlock });
+    }
+    const hasShield =
+      this.onlineSelfBlockReduction !== null
+        ? this.onlineSelfBlockReduction > 0
+        : this.getPlayerStats().hasShield;
+    this.player.blocking = wantsBlock && hasShield;
+
     const move = this.input.getMoveVector();
-    this.onlineInputAccum += dt;
-    let steps = 0;
-    while (this.onlineInputAccum >= LOGIC_DT && steps < 3) {
-      this.onlineInputAccum -= LOGIC_DT;
-      steps++;
-
-      // Advance fixed 20Hz logic snapshot before applying this step
-      this.onlinePrevX = this.onlineLogicX;
-      this.onlinePrevY = this.onlineLogicY;
-
-      // Advance dash at the exact same 20Hz step (LOGIC_DT) as WorldSimulation
-      // so client prediction and server dash duration match 1:1 with zero rubber-banding.
-      const prevCooldownActive = this.dashState.cooldownTimer > 0;
-      const baseOnlineSpeed = ONLINE_PLAYER_SPEED * this.onlineSelfMoveSpeedMult;
-      const dashStep = stepDash(this.dashState, LOGIC_DT, baseOnlineSpeed, DASH_CONFIG);
-      if (dashStep.isDashing && dashStep.emitAfterimage) {
-        this.renderer.spawnParticles(this.player.x, 0.3, this.player.y, '#cbd5e1', 3, 1.4);
-      }
-      if (prevCooldownActive && this.dashState.cooldownTimer <= 0) {
-        this.emitHud(false);
-      }
-
-      const activeMoveX = dashStep.isDashing ? this.dashState.dirX : move.x;
-      const activeMoveY = dashStep.isDashing ? this.dashState.dirY : move.y;
-      const stepSpeed = dashStep.isDashing
-        ? baseOnlineSpeed * ONLINE_DASH_SPEED_MULTIPLIER
-        : this.player.blocking
-          ? baseOnlineSpeed * ONLINE_BLOCK_SPEED_MULTIPLIER
-          : baseOnlineSpeed;
-
-      if (Math.hypot(activeMoveX, activeMoveY) > 0.05) {
-        this.player.facingX = activeMoveX;
-        this.player.facingY = activeMoveY;
-        this.player.vx = activeMoveX * stepSpeed;
-        this.player.vy = activeMoveY * stepSpeed;
-      } else {
-        this.player.vx = 0;
-        this.player.vy = 0;
-      }
-
-      const prevStepX = this.onlineLogicX;
-      const prevStepY = this.onlineLogicY;
-      const sendDash = this.pendingOnlineDash;
-      this.pendingOnlineDash = false;
-
-      if (Math.hypot(activeMoveX, activeMoveY) > 0.01 || sendDash) {
-        const predicted = this.predictionBuffer.recordAndPredict(
-          this.onlineLogicX,
-          this.onlineLogicY,
-          activeMoveX,
-          activeMoveY,
-          LOGIC_DT,
-          stepSpeed,
-          (tx, ty) => this.getLoadedTileFast(tx, ty),
-          () => true,
-        );
-        const sent = this.netClient.send({
-          type: 'input',
-          seq: predicted.seq,
-          moveX: activeMoveX,
-          moveY: activeMoveY,
-          dt: LOGIC_DT,
-          facingX: this.player.facingX,
-          facingY: this.player.facingY,
-          dash: sendDash || undefined,
-          teleportEpoch: this.onlineTeleportEpoch,
-        });
-        if (!sent) {
-          if (sendDash) {
-            this.dashState.activeTimer = 0;
-            this.dashState.cooldownTimer = 0;
-            if (this.onlineDashPreInvuln !== null) {
-              this.player.invulnTimer = this.onlineDashPreInvuln;
-              this.onlineDashPreInvuln = null;
-            }
-            this.emitHud(false);
-          }
-          this.predictionBuffer.reset();
-          break;
-        }
-        if (sendDash) {
-          this.onlineDashPreInvuln = null;
-        }
-        this.onlineLogicX = predicted.x;
-        this.onlineLogicY = predicted.y;
-
-        const movedDist = Math.hypot(this.onlineLogicX - prevStepX, this.onlineLogicY - prevStepY);
-        if (movedDist > 0.001) {
-          this.footstepAccum += movedDist;
-          if (this.footstepAccum >= 1.1) {
-            this.footstepAccum = 0;
-            this.audio.playFootstep();
-          }
-          const curTileX = Math.floor(this.onlineLogicX);
-          const curTileY = Math.floor(this.onlineLogicY);
-          if (curTileX !== this.lastPlayerTileX || curTileY !== this.lastPlayerTileY) {
-            this.lastPlayerTileX = curTileX;
-            this.lastPlayerTileY = curTileY;
-            this.worldMap.minimapDirty = true;
-          }
-        }
-      }
+    const prevCooldownActive = this.dashState.cooldownTimer > 0;
+    const baseOnlineSpeed = ONLINE_PLAYER_SPEED * this.onlineSelfMoveSpeedMult;
+    const dashStep = stepDash(this.dashState, dt, baseOnlineSpeed, DASH_CONFIG);
+    if (dashStep.isDashing && dashStep.emitAfterimage) {
+      this.renderer.spawnParticles(this.player.x, 0.3, this.player.y, '#cbd5e1', 3, 1.4);
     }
-    if (this.onlineInputAccum > LOGIC_DT * 2) {
-      this.onlineInputAccum = LOGIC_DT;
+    if (prevCooldownActive && this.dashState.cooldownTimer <= 0) {
+      this.emitHud(false);
     }
 
-    // Critical-3: Silky 60-144Hz render interpolation + exponential visual error decay
-    const decay = Math.exp(-18 * dt);
+    const activeMoveX = dashStep.isDashing ? this.dashState.dirX : move.x;
+    const activeMoveY = dashStep.isDashing ? this.dashState.dirY : move.y;
+    const stepSpeed = dashStep.isDashing
+      ? baseOnlineSpeed * ONLINE_DASH_SPEED_MULTIPLIER
+      : this.player.blocking
+        ? baseOnlineSpeed * ONLINE_BLOCK_SPEED_MULTIPLIER
+        : baseOnlineSpeed;
+
+    if (Math.hypot(activeMoveX, activeMoveY) > 0.05) {
+      this.player.facingX = activeMoveX;
+      this.player.facingY = activeMoveY;
+      this.player.vx = activeMoveX * stepSpeed;
+      this.player.vy = activeMoveY * stepSpeed;
+    } else {
+      this.player.vx = 0;
+      this.player.vy = 0;
+    }
+
+    const sendDash = this.pendingOnlineDash;
+    this.pendingOnlineDash = false;
+    const dashJustEnded = dashStep.isDashing && this.dashState.activeTimer <= 0;
+
+    const packets = this.onlineMoveAccum.stepFrame({
+      frameDt: dt,
+      moveX: activeMoveX,
+      moveY: activeMoveY,
+      speed: stepSpeed,
+      facingX: this.player.facingX,
+      facingY: this.player.facingY,
+      dashStart: sendDash,
+      forceFlushAfterStep: dashJustEnded,
+    });
+    for (let i = 0; i < packets.length; i++) {
+      if (!this.commitOnlineMovePacket(packets[i])) {
+        break;
+      }
+    }
+
+    // Immediate 60-144Hz visual projection (0ms start/stop lag) + fast minor error decay
+    const decay = Math.exp(-28 * dt);
     this.onlineVisualErrorX *= decay;
     this.onlineVisualErrorY *= decay;
     if (Math.abs(this.onlineVisualErrorX) < 0.0005) this.onlineVisualErrorX = 0;
     if (Math.abs(this.onlineVisualErrorY) < 0.0005) this.onlineVisualErrorY = 0;
-    const alpha = Math.max(0, Math.min(1, this.onlineInputAccum / LOGIC_DT));
-    this.player.x =
-      this.onlinePrevX + (this.onlineLogicX - this.onlinePrevX) * alpha + this.onlineVisualErrorX;
-    this.player.y =
-      this.onlinePrevY + (this.onlineLogicY - this.onlinePrevY) * alpha + this.onlineVisualErrorY;
+
+    const preview = this.onlineMoveAccum.previewPosition(
+      this.onlineLogicX,
+      this.onlineLogicY,
+      (tx, ty) => this.getLoadedTileFast(tx, ty),
+      () => true,
+    );
+    this.player.x = preview.x + this.onlineVisualErrorX;
+    this.player.y = preview.y + this.onlineVisualErrorY;
   }
 
   private stepSimulation(dt: number): void {

@@ -187,7 +187,25 @@ export async function createAbyssalServer(
     baseDataDir: options.baseDataDir,
   });
   try {
-    await repo.hydrateFromCloud();
+    let hydrationTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        repo.hydrateFromCloud(),
+        new Promise<never>((_, reject) => {
+          hydrationTimer = setTimeout(
+            () => reject(new Error('Cloud hydration timed out after 3000ms')),
+            3000,
+          );
+          if (typeof (hydrationTimer as { unref?: () => void }).unref === 'function') {
+            (hydrationTimer as { unref: () => void }).unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (hydrationTimer !== null) {
+        clearTimeout(hydrationTimer);
+      }
+    }
   } catch (err) {
     console.error('[AbyssalServer] Cloud hydration failed, continuing with local SQLite:', err);
   }
@@ -212,10 +230,12 @@ export async function createAbyssalServer(
 
   if (attachVite) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
+        hmr: !hmrDisabled,
+        ...(hmrDisabled ? { ws: false as const } : {}),
       },
       appType: 'spa',
     });
@@ -329,8 +349,16 @@ export async function createAbyssalServer(
     process.once('SIGTERM', () => handleSignal('SIGTERM'));
   }
 
-  await new Promise<void>((resolve) => {
-    httpServer.listen(port, host, () => resolve());
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      httpServer.off('error', onError);
+      reject(err);
+    };
+    httpServer.once('error', onError);
+    httpServer.listen(port, host, () => {
+      httpServer.off('error', onError);
+      resolve();
+    });
   });
 
   const addr = httpServer.address();

@@ -546,7 +546,10 @@ export class WorldSimulation {
   private readonly dirtyMetaKeys = new Set<WorldMetaKey>();
   private lastAlliesOnlineCount = -1;
   private lastAutoSaveMs = this.clockOriginWallMs;
-  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private tickTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickRunning = false;
+  private nextTickAtPerfMs = 0;
+  private lastStepTickNowMs: number | null = null;
   private consecutiveTickErrors = 0;
 
   private markMetaDirty(...keys: WorldMetaKey[]): void {
@@ -915,11 +918,28 @@ export class WorldSimulation {
   }
 
   public start(): void {
-    if (this.tickTimer) return;
+    if (this.tickRunning) return;
+    this.tickRunning = true;
     this.lastAutoSaveMs = this.getMonotonicNowMs();
-    this.tickTimer = setInterval(() => {
-      this.stepTickSafe(this.getMonotonicNowMs());
-    }, SERVER_TICK_MS);
+    this.nextTickAtPerfMs = performance.now() + SERVER_TICK_MS;
+    const scheduleNext = (): void => {
+      if (!this.tickRunning) return;
+      const nowPerf = performance.now();
+      const delayMs = Math.max(1, Math.round(this.nextTickAtPerfMs - nowPerf));
+      this.tickTimer = setTimeout(() => {
+        this.tickTimer = null;
+        if (!this.tickRunning) return;
+        this.stepTickSafe(this.getMonotonicNowMs());
+        const afterPerf = performance.now();
+        this.nextTickAtPerfMs += SERVER_TICK_MS;
+        // Resync target clock if the event loop stalled for >250ms to prevent burst catch-up storms
+        if (afterPerf - this.nextTickAtPerfMs > 250) {
+          this.nextTickAtPerfMs = afterPerf + SERVER_TICK_MS;
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
   }
 
   public stepTickSafe(nowMs = this.getMonotonicNowMs()): boolean {
@@ -938,8 +958,9 @@ export class WorldSimulation {
   }
 
   public stop(): void {
+    this.tickRunning = false;
     if (this.tickTimer) {
-      clearInterval(this.tickTimer);
+      clearTimeout(this.tickTimer);
       this.tickTimer = null;
     }
   }
@@ -2716,6 +2737,17 @@ export class WorldSimulation {
       this.markMetaDirty('world_tick');
     }
 
+    const elapsedTickSec =
+      this.lastStepTickNowMs !== null && nowMs > this.lastStepTickNowMs
+        ? (nowMs - this.lastStepTickNowMs) / 1000
+        : SERVER_TICK_DT;
+    this.lastStepTickNowMs = nowMs;
+    // Refill credit at exact 1.0x real elapsed time (min 1 tick for synthetic tests, capped at max credit)
+    const creditRefillSec = Math.max(
+      SERVER_TICK_DT,
+      Math.min(ONLINE_MOVE_MAX_CREDIT_SEC, elapsedTickSec),
+    );
+
     // 1. Process player inputs with strict movement dt credit budget (C-3) & lava hazards (H-1)
     const tileLookup = (tx: number, ty: number) => this.getTile(tx, ty);
 
@@ -2766,17 +2798,35 @@ export class WorldSimulation {
       // Refill movement time credit at 1.0x real-time, capped at ONLINE_MOVE_MAX_CREDIT_SEC.
       runtime.moveTimeCreditSec = Math.min(
         ONLINE_MOVE_MAX_CREDIT_SEC,
-        runtime.moveTimeCreditSec + SERVER_TICK_DT,
+        runtime.moveTimeCreditSec + creditRefillSec,
       );
       let tickBudgetSec = Math.min(ONLINE_MOVE_MAX_STEP_PER_TICK_SEC, runtime.moveTimeCreditSec);
 
-      const toProcess = runtime.inputQueue.splice(0, MAX_MOVE_INPUTS_PER_TICK);
       let moved = false;
+      let processedCount = 0;
       runtime.vx = 0;
       runtime.vy = 0;
 
-      if (toProcess.length > 0) {
-        for (const inp of toProcess) {
+      if (runtime.inputQueue.length > 0) {
+        while (runtime.inputQueue.length > 0 && processedCount < MAX_MOVE_INPUTS_PER_TICK) {
+          const inp = runtime.inputQueue[0];
+          const rawDt = Math.max(0.001, Math.min(0.075, inp.dt));
+          // Never silently truncate & ack legitimate burst inputs: defer to next tick unless queue is saturated by a flood
+          if (rawDt > tickBudgetSec + 1e-6) {
+            if (processedCount > 0 || runtime.inputQueue.length < MAX_MOVE_INPUTS_PER_TICK * 3) {
+              break;
+            }
+            if (tickBudgetSec <= 1e-6) {
+              runtime.inputQueue.shift();
+              runtime.lastProcessedSeq = Math.max(runtime.lastProcessedSeq, inp.seq);
+              processedCount++;
+              continue;
+            }
+          }
+
+          runtime.inputQueue.shift();
+          processedCount++;
+
           if (inp.dash && runtime.dashCooldownSec <= 0 && runtime.dashActiveSec <= 0) {
             let dx = inp.moveX;
             let dy = inp.moveY;
@@ -2804,7 +2854,6 @@ export class WorldSimulation {
           }
           runtime.lastProcessedSeq = Math.max(runtime.lastProcessedSeq, inp.seq);
 
-          const rawDt = Math.max(0.005, Math.min(0.075, inp.dt));
           const stepDt = Math.min(rawDt, tickBudgetSec);
           if (stepDt <= 1e-6) {
             continue;

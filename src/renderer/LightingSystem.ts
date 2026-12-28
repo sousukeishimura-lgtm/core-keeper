@@ -4,7 +4,8 @@ import { solveDynamicLightMap } from '../simulation/LightingSolver';
 import { LightSource } from '../types/world';
 
 export const LIGHTMAP_SIZE = 48; // 48x48 tile dynamic shadow-cast window around camera
-const MOVE_THRESHOLD_SQ = 0.25 * 0.25;
+const MOVE_THRESHOLD_SQ = 0.45 * 0.45;
+const MIN_MOVE_SOLVE_INTERVAL_SEC = 0.06; // ~16Hz cap for smooth movement (GPU PointLight still updates at native 60-144Hz)
 const FLICKER_INTERVAL_SEC = 0.16;
 
 export interface LightUniforms {
@@ -82,8 +83,8 @@ export class LightingSystem {
 
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
-      mix(Math.round(l.x * 4));
-      mix(Math.round(l.y * 4));
+      mix(Math.round(l.x * 2));
+      mix(Math.round(l.y * 2));
       mix(Math.round(l.intensity * 20));
       // For non-flickering lights also track radius changes; flickering lights are paced by FLICKER_INTERVAL_SEC
       if (l.flicker && l.flicker > 0) {
@@ -125,9 +126,11 @@ export class LightingSystem {
       lights,
     );
     const lightsChanged = hash !== this.lastLightHash;
-    const flickerDue = hasNearbyFlicker && elapsedSec - this.lastSolveSec >= FLICKER_INTERVAL_SEC;
+    const sinceLastSolve = elapsedSec - this.lastSolveSec;
+    const moveCadenceReady = this.lastSolveSec < 0 || sinceLastSolve >= MIN_MOVE_SOLVE_INTERVAL_SEC;
+    const flickerDue = hasNearbyFlicker && sinceLastSolve >= FLICKER_INTERVAL_SEC;
 
-    if (!this.dirty && !moved && !lightsChanged && !flickerDue) {
+    if (!this.dirty && !flickerDue && !((moved || lightsChanged) && moveCadenceReady)) {
       return;
     }
 

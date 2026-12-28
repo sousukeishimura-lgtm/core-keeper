@@ -8,7 +8,6 @@ import {
   getSlashArcStyle,
   isRareDropItem,
   resolveHeldVisualKind,
-  wrapAmbientCoord,
 } from '../../shared/appearance';
 import type { RemotePlayerSnapshot } from '../../shared/protocol';
 import { getEnemyDef, getItemDef } from '../data/registry';
@@ -31,6 +30,11 @@ import { FloatingTextKind, FloatingTextOverlay } from './FloatingTextOverlay';
 import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle, createProceduralAtlas } from './ProceduralAtlas';
 import { ProceduralTextureBundle, createProceduralTextures } from './ProceduralTextures';
+import {
+  DynamicInstancedPool,
+  createInstancedBillboardGlowMaterial,
+  isWithinRenderRadiusSq,
+} from './RenderOptimizations';
 
 /**
  * Returns true if an Object3D's geometry is safe to dispose (skips shared THREE.Sprite default geometry
@@ -120,29 +124,11 @@ interface EnemyVisual {
   orbitOrbs?: THREE.Mesh[];
 }
 
-interface DropVisual {
-  group: THREE.Group;
-  gem: THREE.Mesh;
-  gemMat: THREE.MeshStandardMaterial;
-  baseColor: THREE.Color;
-  halo: THREE.Mesh;
-  haloMat: THREE.MeshBasicMaterial;
-  beacon: THREE.Mesh | null;
-  beaconMat: THREE.MeshBasicMaterial | null;
-  isRare: boolean;
-}
-
-interface ProjectileVisual {
-  group: THREE.Group;
-  core: THREE.Mesh;
-  coreMat: THREE.MeshBasicMaterial;
-  glow: THREE.Sprite;
-  glowMat: THREE.SpriteMaterial;
-  colorHex: string;
-}
-
 interface SlashBurst {
+  active: boolean;
   group: THREE.Group;
+  outerMesh: THREE.Mesh;
+  coreMesh: THREE.Mesh;
   outerMat: THREE.MeshBasicMaterial;
   coreMat: THREE.MeshBasicMaterial;
   life: number;
@@ -151,6 +137,7 @@ interface SlashBurst {
 }
 
 interface RingBurst {
+  active: boolean;
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   life: number;
@@ -159,6 +146,7 @@ interface RingBurst {
 }
 
 interface DashGhost {
+  active: boolean;
   mesh: THREE.Mesh;
   mat: THREE.MeshBasicMaterial;
   life: number;
@@ -179,31 +167,30 @@ interface Particle {
   color: THREE.Color;
 }
 
-interface AmbientParticle {
-  ox: number;
-  oy: number;
-  oz: number;
-  phase: number;
-  speedMul: number;
-  sizeMul: number;
-  useSecondary: boolean;
-}
-
 const MAX_PARTICLES = 220;
 const MAX_AMBIENT_PARTICLES = 112;
 const AMBIENT_SPREAD_XZ = 28;
 const AMBIENT_HEIGHT_MAX = 3.2;
+const MAX_SLASH_BURSTS = 16;
+const MAX_RING_BURSTS = 16;
+const MAX_DASH_GHOSTS = 6;
+const DROP_RENDER_RADIUS_SQ = 26 * 26;
+const ENEMY_RENDER_RADIUS_SQ = 28 * 28;
+const BOSS_RENDER_RADIUS_SQ = 38 * 38;
+const PROJ_RENDER_RADIUS_SQ = 28 * 28;
 
 const _pMat = new THREE.Matrix4();
 const _pPos = new THREE.Vector3();
 const _pQuat = new THREE.Quaternion();
 const _pScale = new THREE.Vector3();
+const _upAxis = new THREE.Vector3(0, 1, 0);
 const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _hitPoint = new THREE.Vector3();
 const _sampleLight = new THREE.Color();
 const _tintLight = new THREE.Color();
+const _instColor = new THREE.Color();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -288,8 +275,6 @@ export class SceneRenderer {
   private hoverTopMat: THREE.MeshBasicMaterial;
   private lastHoverKey = '';
   private lastPlayerLightKey = '';
-  private lastAmbientFocusX = Number.NaN;
-  private lastAmbientFocusZ = Number.NaN;
 
   // Pooled 3D debris/spark particle InstancedMesh
   private particleMesh: THREE.InstancedMesh;
@@ -297,37 +282,44 @@ export class SceneRenderer {
   private particleCursor = 0;
   private particleColorDirty = false;
 
-  // Pooled ambient biome cave particles (dust motes, spores, rising embers)
+  // 100% GPU-animated ambient biome cave particles (dust motes, spores, rising embers)
   private ambientMesh: THREE.InstancedMesh;
-  private ambientMat: THREE.MeshBasicMaterial;
-  private ambientParticles: AmbientParticle[] = [];
-  private ambientBiomeId = 'dirt_cavern';
-  private ambientColorPrimary = new THREE.Color('#93c5fd');
-  private ambientColorSecondary = new THREE.Color('#fde68a');
-  private ambientSpeedY = 0.09;
+  private ambientMat: THREE.ShaderMaterial;
+  private ambientBiomeId = '';
   private envMapTarget: THREE.WebGLRenderTarget | null = null;
-  private ambientDriftSpeed = 0.24;
-  private ambientBaseScale = 0.052;
 
-  // Dropped item pickups
-  private dropMeshes = new Map<number, DropVisual>();
+  // Instanced dropped item pickups (4 draw calls max regardless of drop count)
   private dropGeo: THREE.OctahedronGeometry;
   private dropHaloGeo: THREE.PlaneGeometry;
   private dropBeaconGeo: THREE.CylinderGeometry;
+  private dropGemMat: THREE.MeshStandardMaterial;
+  private dropHaloMat: THREE.MeshBasicMaterial;
+  private dropBeaconMat: THREE.MeshBasicMaterial;
+  private dropGemPool: DynamicInstancedPool;
+  private dropShadowPool: DynamicInstancedPool;
+  private dropHaloPool: DynamicInstancedPool;
+  private dropBeaconPool: DynamicInstancedPool;
+  private dropDefCache = new Map<string, { color: THREE.Color; isRare: boolean }>();
+  private hadActiveDrops = false;
 
   private readonly onContextLost = (e: Event): void => {
     e.preventDefault();
   };
 
-  // Enemies, Remote Allies, Projectiles, Slash Arcs, Guard Rings & Dash Ghosts
+  // Enemies, Remote Allies, Instanced Projectiles, Pooled Slash Arcs, Guard Rings & Dash Ghosts
   private enemyVisuals = new Map<number, EnemyVisual>();
   private remotePlayerVisuals = new Map<string, RemotePlayerVisual>();
-  private projectileMeshes = new Map<number, ProjectileVisual>();
-  private activeDropIds = new Set<number>();
   private activeEnemyUids = new Set<number>();
-  private activeProjUids = new Set<number>();
   private activeRemoteIds = new Set<string>();
   private projectileGeo: THREE.SphereGeometry;
+  private projGlowQuadGeo: THREE.PlaneGeometry;
+  private projCoreMat: THREE.MeshBasicMaterial;
+  private projGlowMat: THREE.ShaderMaterial;
+  private projCorePool: DynamicInstancedPool;
+  private projGlowPool: DynamicInstancedPool;
+  private hadActiveProjectiles = false;
+  private remoteDomeGeo: THREE.SphereGeometry;
+  private remoteGuardRingGeo: THREE.RingGeometry;
   private slashGeoCache = new Map<HeldVisualKind, { outer: THREE.RingGeometry; core: THREE.RingGeometry }>();
   private slashBursts: SlashBurst[] = [];
   private ringBurstGeo: THREE.RingGeometry;
@@ -479,9 +471,75 @@ export class SceneRenderer {
     this.dropHaloGeo.rotateX(-Math.PI / 2);
     this.dropBeaconGeo = new THREE.CylinderGeometry(0.03, 0.22, 1.35, 8, 1, true);
     this.projectileGeo = new THREE.SphereGeometry(0.18, 10, 8);
+    this.projGlowQuadGeo = new THREE.PlaneGeometry(1, 1);
     this.ringBurstGeo = new THREE.RingGeometry(0.72, 1.0, 24);
     this.ringBurstGeo.rotateX(-Math.PI / 2);
     this.dashGhostGeo = new THREE.BoxGeometry(0.42, 0.86, 0.26);
+    this.remoteDomeGeo = new THREE.SphereGeometry(0.76, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.55);
+    this.remoteGuardRingGeo = new THREE.RingGeometry(0.64, 0.82, 20);
+    this.remoteGuardRingGeo.rotateX(-Math.PI / 2);
+
+    // Instanced dropped item pools (zero per-drop material allocations; 4 draw calls total)
+    this.dropGemMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.24,
+      metalness: 0.58,
+    });
+    this.dropGemMat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        #ifdef USE_INSTANCING_COLOR
+          totalEmissiveRadiance += vColor.rgb * 0.44;
+        #endif`,
+      );
+    };
+    this.dropHaloMat = new THREE.MeshBasicMaterial({
+      map: this.textures.lightHaloTexture,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.dropBeaconMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1.0,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.dropGemPool = new DynamicInstancedPool(this.scene, this.dropGeo, this.dropGemMat, {
+      initialCapacity: 64,
+      useColor: true,
+    });
+    this.dropShadowPool = new DynamicInstancedPool(this.scene, this.actorShadowGeo, this.actorShadowMat, {
+      initialCapacity: 64,
+    });
+    this.dropHaloPool = new DynamicInstancedPool(this.scene, this.dropHaloGeo, this.dropHaloMat, {
+      initialCapacity: 64,
+      useColor: true,
+      renderOrder: 2,
+    });
+    this.dropBeaconPool = new DynamicInstancedPool(this.scene, this.dropBeaconGeo, this.dropBeaconMat, {
+      initialCapacity: 16,
+      useColor: true,
+      renderOrder: 4,
+    });
+
+    // Instanced projectile pools (2 draw calls total, zero per-projectile allocations)
+    this.projCoreMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.projGlowMat = createInstancedBillboardGlowMaterial(this.textures.glowSpriteTexture, 0.78);
+    this.projCorePool = new DynamicInstancedPool(this.scene, this.projectileGeo, this.projCoreMat, {
+      initialCapacity: 32,
+      useColor: true,
+    });
+    this.projGlowPool = new DynamicInstancedPool(this.scene, this.projGlowQuadGeo, this.projGlowMat, {
+      initialCapacity: 32,
+      useColor: true,
+      renderOrder: 6,
+    });
 
     this.sharedSkip = new Set<THREE.BufferGeometry | THREE.Material>([
       this.unitSphereGeo,
@@ -508,8 +566,11 @@ export class SceneRenderer {
       this.dropHaloGeo,
       this.dropBeaconGeo,
       this.projectileGeo,
+      this.projGlowQuadGeo,
       this.ringBurstGeo,
       this.dashGhostGeo,
+      this.remoteDomeGeo,
+      this.remoteGuardRingGeo,
     ]);
 
     // Build local 2.5D pixel-textured Explorer
@@ -614,28 +675,94 @@ export class SceneRenderer {
     }
     this.particleMesh.instanceMatrix.needsUpdate = true;
 
-    // Pooled ambient cave dust motes / glowing spores / rising embers
+    // 100% GPU-animated ambient cave dust motes / glowing spores / rising embers (0 CPU, 0 uploads/frame)
     const ambGeo = new THREE.OctahedronGeometry(1, 0);
-    this.ambientMat = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
+    const aOrigin = new Float32Array(MAX_AMBIENT_PARTICLES * 3);
+    const aParams = new Float32Array(MAX_AMBIENT_PARTICLES * 4);
+    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
+      aOrigin[i * 3] = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
+      aOrigin[i * 3 + 1] = 0.25 + Math.random() * AMBIENT_HEIGHT_MAX;
+      aOrigin[i * 3 + 2] = (Math.random() - 0.5) * AMBIENT_SPREAD_XZ;
+      aParams[i * 4] = Math.random() * Math.PI * 2; // phase
+      aParams[i * 4 + 1] = 0.65 + Math.random() * 0.75; // speedMul
+      aParams[i * 4 + 2] = 0.65 + Math.random() * 0.9; // sizeMul
+      aParams[i * 4 + 3] = i % 3 === 0 ? 1.0 : 0.0; // useSecondary
+    }
+    ambGeo.setAttribute('aOrigin', new THREE.InstancedBufferAttribute(aOrigin, 3));
+    ambGeo.setAttribute('aParams', new THREE.InstancedBufferAttribute(aParams, 4));
+
+    this.ambientMat = new THREE.ShaderMaterial({
       transparent: true,
-      opacity: 0.52,
-      blending: THREE.AdditiveBlending,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uFocus: { value: new THREE.Vector2(0.5, 0.5) },
+        uColorPrimary: { value: new THREE.Color('#93c5fd') },
+        uColorSecondary: { value: new THREE.Color('#fde68a') },
+        uOpacity: { value: 0.52 },
+        uDriftSpeed: { value: 0.24 },
+        uSpeedY: { value: 0.09 },
+        uBaseScale: { value: 0.052 },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aOrigin;
+        attribute vec4 aParams;
+
+        uniform float uTime;
+        uniform vec2 uFocus;
+        uniform vec3 uColorPrimary;
+        uniform vec3 uColorSecondary;
+        uniform float uDriftSpeed;
+        uniform float uSpeedY;
+        uniform float uBaseScale;
+
+        varying vec3 vColor;
+
+        void main() {
+          float phase = aParams.x;
+          float speedMul = aParams.y;
+          float sizeMul = aParams.z;
+          float useSec = aParams.w;
+          vColor = mix(uColorPrimary, uColorSecondary, useSec);
+
+          const float SPREAD = ${AMBIENT_SPREAD_XZ.toFixed(1)};
+          const float HALF_SPREAD = ${(AMBIENT_SPREAD_XZ * 0.5).toFixed(1)};
+          const float H_MAX = ${AMBIENT_HEIGHT_MAX.toFixed(1)};
+
+          float rawWx = aOrigin.x + sin(uTime * uDriftSpeed + phase) * 0.85;
+          float rawWz = aOrigin.z + cos(uTime * uDriftSpeed * 0.8 + phase * 1.3) * 0.85;
+          float wx = mod(rawWx - uFocus.x + HALF_SPREAD, SPREAD) + uFocus.x - HALF_SPREAD;
+          float wz = mod(rawWz - uFocus.y + HALF_SPREAD, SPREAD) + uFocus.y - HALF_SPREAD;
+
+          float wrappedY = mod(aOrigin.y + uTime * uSpeedY * speedMul, H_MAX);
+          float wy = 0.22 + wrappedY;
+
+          float edgeX = clamp((HALF_SPREAD - abs(wx - uFocus.x)) * 0.5, 0.0, 1.0);
+          float edgeZ = clamp((HALF_SPREAD - abs(wz - uFocus.y)) * 0.5, 0.0, 1.0);
+          float yNorm = wrappedY / H_MAX;
+          float edgeY = clamp(min(yNorm / 0.12, (1.0 - yNorm) / 0.15), 0.0, 1.0);
+          float twinkle = 0.72 + sin(uTime * 2.4 + phase * 3.1) * 0.28;
+          float s = uBaseScale * sizeMul * twinkle * edgeX * edgeZ * edgeY;
+
+          vec3 worldPos = vec3(wx, wy, wz) + position * s;
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uOpacity;
+        varying vec3 vColor;
+
+        void main() {
+          gl_FragColor = vec4(vColor, uOpacity);
+        }
+      `,
     });
+
     this.ambientMesh = new THREE.InstancedMesh(ambGeo, this.ambientMat, MAX_AMBIENT_PARTICLES);
     this.ambientMesh.frustumCulled = false;
-    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
-      this.ambientParticles.push({
-        ox: (Math.random() - 0.5) * AMBIENT_SPREAD_XZ,
-        oy: 0.25 + Math.random() * AMBIENT_HEIGHT_MAX,
-        oz: (Math.random() - 0.5) * AMBIENT_SPREAD_XZ,
-        phase: Math.random() * Math.PI * 2,
-        speedMul: 0.65 + Math.random() * 0.75,
-        sizeMul: 0.65 + Math.random() * 0.9,
-        useSecondary: i % 3 === 0,
-      });
-    }
+    this.ambientMesh.updateMatrix();
+    this.ambientMesh.matrixAutoUpdate = false;
     this.scene.add(this.ambientMesh);
     this.setAmbientBiome('dirt_cavern');
 
@@ -1124,25 +1251,34 @@ export class SceneRenderer {
     runeRing.renderOrder = 3;
     root.add(runeRing);
 
-    // Stepped octagonal base
+    // Stepped octagonal base (static matrices frozen once)
     const base1 = new THREE.Mesh(new THREE.CylinderGeometry(0.72, 0.84, 0.22, 8), stoneMat);
     base1.position.y = 0.11;
+    base1.updateMatrix();
+    base1.matrixAutoUpdate = false;
     root.add(base1);
 
     const base2 = new THREE.Mesh(new THREE.CylinderGeometry(0.54, 0.62, 0.24, 8), stoneMat);
     base2.position.y = 0.34;
+    base2.updateMatrix();
+    base2.matrixAutoUpdate = false;
     root.add(base2);
 
     const brassTrim = new THREE.Mesh(new THREE.TorusGeometry(0.58, 0.045, 8, 24), brassMat);
     brassTrim.rotation.x = Math.PI / 2;
     brassTrim.position.y = 0.46;
+    brassTrim.updateMatrix();
+    brassTrim.matrixAutoUpdate = false;
     root.add(brassTrim);
 
-    // 4 corner rune pillars
+    // 4 corner rune pillars (shared geometry, frozen static matrices)
+    const pillarGeo = new THREE.BoxGeometry(0.14, 0.68, 0.14);
     for (let i = 0; i < 4; i++) {
       const angle = (i * Math.PI) / 2 + Math.PI / 4;
-      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.68, 0.14), stoneMat);
+      const pillar = new THREE.Mesh(pillarGeo, stoneMat);
       pillar.position.set(Math.cos(angle) * 0.56, 0.46, Math.sin(angle) * 0.56);
+      pillar.updateMatrix();
+      pillar.matrixAutoUpdate = false;
       root.add(pillar);
     }
 
@@ -1197,26 +1333,16 @@ export class SceneRenderer {
   }
 
   public setAmbientBiome(biomeId: string): void {
-    if (this.ambientBiomeId === biomeId && this.ambientMesh.count > 0) return;
+    if (this.ambientBiomeId === biomeId) return;
     this.ambientBiomeId = biomeId;
     const profile = getAmbientParticleProfile(biomeId);
-    this.ambientColorPrimary.set(profile.colorHex);
-    this.ambientColorSecondary.set(profile.secondaryHex);
-    this.ambientSpeedY = profile.speedY;
-    this.ambientDriftSpeed = profile.driftSpeed;
-    this.ambientBaseScale = profile.scale;
-    this.ambientMat.opacity = this.reducedMotion ? profile.opacity * 0.45 : profile.opacity;
-
-    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
-      const ap = this.ambientParticles[i];
-      this.ambientMesh.setColorAt(
-        i,
-        ap.useSecondary ? this.ambientColorSecondary : this.ambientColorPrimary,
-      );
-    }
-    if (this.ambientMesh.instanceColor) {
-      this.ambientMesh.instanceColor.needsUpdate = true;
-    }
+    const u = this.ambientMat.uniforms;
+    (u.uColorPrimary.value as THREE.Color).set(profile.colorHex);
+    (u.uColorSecondary.value as THREE.Color).set(profile.secondaryHex);
+    u.uSpeedY.value = profile.speedY;
+    u.uDriftSpeed.value = profile.driftSpeed;
+    u.uBaseScale.value = profile.scale;
+    u.uOpacity.value = this.reducedMotion ? profile.opacity * 0.45 : profile.opacity;
   }
 
   public handleResize(): void {
@@ -1325,100 +1451,134 @@ export class SceneRenderer {
     colorHex: string,
     kind: HeldVisualKind = 'sword',
   ): void {
-    if (this.slashBursts.length >= 16) {
-      const oldest = this.slashBursts.shift();
-      if (oldest) {
-        this.scene.remove(oldest.group);
-        oldest.outerMat.dispose();
-        oldest.coreMat.dispose();
-      }
-    }
     const style = getSlashArcStyle(kind);
     const geos = this.getSlashGeos(kind);
-    const group = new THREE.Group();
-    group.position.set(wx, 0.46, wz);
-    group.rotation.y = yawAngle;
 
-    const outerMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.62,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const outerMesh = new THREE.Mesh(geos.outer, outerMat);
-    outerMesh.scale.setScalar(style.glowScale * 0.88);
-    group.add(outerMesh);
+    let slot = this.slashBursts.find((s) => !s.active);
+    if (!slot) {
+      if (this.slashBursts.length < MAX_SLASH_BURSTS) {
+        const group = new THREE.Group();
+        const outerMat = new THREE.MeshBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: 0.62,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const outerMesh = new THREE.Mesh(geos.outer, outerMat);
+        group.add(outerMesh);
 
-    const coreMat = new THREE.MeshBasicMaterial({
-      color: style.coreHex,
-      transparent: true,
-      opacity: 0.92,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const coreMesh = new THREE.Mesh(geos.core, coreMat);
-    coreMesh.position.y = 0.02;
-    group.add(coreMesh);
+        const coreMat = new THREE.MeshBasicMaterial({
+          color: style.coreHex,
+          transparent: true,
+          opacity: 0.92,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const coreMesh = new THREE.Mesh(geos.core, coreMat);
+        coreMesh.position.y = 0.02;
+        group.add(coreMesh);
 
-    this.scene.add(group);
-    this.slashBursts.push({
-      group,
-      outerMat,
-      coreMat,
-      life: 0,
-      maxLife: style.durationSec,
-      baseYaw: yawAngle,
-    });
+        this.scene.add(group);
+        slot = {
+          active: false,
+          group,
+          outerMesh,
+          coreMesh,
+          outerMat,
+          coreMat,
+          life: 0,
+          maxLife: style.durationSec,
+          baseYaw: yawAngle,
+        };
+        this.slashBursts.push(slot);
+      } else {
+        // Recycle oldest active burst in-place without allocating materials
+        slot = this.slashBursts.reduce((a, b) => (b.life > a.life ? b : a));
+      }
+    }
+
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = style.durationSec;
+    slot.baseYaw = yawAngle;
+    slot.outerMesh.geometry = geos.outer;
+    slot.outerMesh.scale.setScalar(style.glowScale * 0.88);
+    slot.coreMesh.geometry = geos.core;
+    slot.outerMat.color.set(colorHex);
+    slot.outerMat.opacity = 0.62;
+    slot.coreMat.color.set(style.coreHex);
+    slot.coreMat.opacity = 0.92;
+    slot.group.position.set(wx, 0.46, wz);
+    slot.group.rotation.y = yawAngle;
+    slot.group.scale.setScalar(0.95);
+    slot.group.visible = true;
   }
 
   public spawnGuardBurst(wx: number, wz: number, colorHex = '#7dd3fc'): void {
-    if (this.ringBursts.length >= 16) {
-      const oldest = this.ringBursts.shift();
-      if (oldest) {
-        this.scene.remove(oldest.mesh);
-        oldest.mat.dispose();
+    let slot = this.ringBursts.find((r) => !r.active);
+    if (!slot) {
+      if (this.ringBursts.length < MAX_RING_BURSTS) {
+        const mat = new THREE.MeshBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: 0.88,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const mesh = new THREE.Mesh(this.ringBurstGeo, mat);
+        this.scene.add(mesh);
+        slot = { active: false, mesh, mat, life: 0, maxLife: 0.34, maxScale: 1.85 };
+        this.ringBursts.push(slot);
+      } else {
+        slot = this.ringBursts.reduce((a, b) => (b.life > a.life ? b : a));
       }
     }
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.88,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.ringBurstGeo, mat);
-    mesh.position.set(wx, 0.08, wz);
-    mesh.scale.setScalar(0.5);
-    this.scene.add(mesh);
-    this.ringBursts.push({ mesh, mat, life: 0, maxLife: 0.34, maxScale: 1.85 });
+
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.34;
+    slot.maxScale = 1.85;
+    slot.mat.color.set(colorHex);
+    slot.mat.opacity = 0.88;
+    slot.mesh.position.set(wx, 0.08, wz);
+    slot.mesh.scale.setScalar(0.5);
+    slot.mesh.visible = true;
     this.spawnParticles(wx, 0.6, wz, colorHex, 10, 3.4);
   }
 
   public spawnDashGhost(wx: number, wz: number, yaw: number, colorHex = '#38bdf8'): void {
     if (this.reducedMotion) return;
-    if (this.dashGhosts.length >= 6) {
-      const oldest = this.dashGhosts.shift();
-      if (oldest) {
-        this.scene.remove(oldest.mesh);
-        oldest.mat.dispose();
+    let slot = this.dashGhosts.find((g) => !g.active);
+    if (!slot) {
+      if (this.dashGhosts.length < MAX_DASH_GHOSTS) {
+        const mat = new THREE.MeshBasicMaterial({
+          color: colorHex,
+          transparent: true,
+          opacity: 0.42,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const mesh = new THREE.Mesh(this.dashGhostGeo, mat);
+        this.scene.add(mesh);
+        slot = { active: false, mesh, mat, life: 0, maxLife: 0.24 };
+        this.dashGhosts.push(slot);
+      } else {
+        slot = this.dashGhosts.reduce((a, b) => (b.life > a.life ? b : a));
       }
     }
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.42,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.dashGhostGeo, mat);
-    mesh.position.set(wx, 0.48, wz);
-    mesh.rotation.y = yaw;
-    this.scene.add(mesh);
-    this.dashGhosts.push({ mesh, mat, life: 0, maxLife: 0.24 });
+
+    slot.active = true;
+    slot.life = 0;
+    slot.maxLife = 0.24;
+    slot.mat.color.set(colorHex);
+    slot.mat.opacity = 0.42;
+    slot.mesh.position.set(wx, 0.48, wz);
+    slot.mesh.rotation.y = yaw;
+    slot.mesh.visible = true;
   }
 
   public syncChunk(chunk: ChunkData): void {
@@ -1454,101 +1614,88 @@ export class SceneRenderer {
     this.hoverTopMat.opacity = inReach ? 0.85 : 0.35;
   }
 
+  private getDropVisualMeta(itemId: string): { color: THREE.Color; isRare: boolean } {
+    let cached = this.dropDefCache.get(itemId);
+    if (!cached) {
+      const def = getItemDef(itemId);
+      cached = {
+        color: new THREE.Color(def?.accentHex ?? '#f59e0b'),
+        isRare: isRareDropItem(itemId),
+      };
+      this.dropDefCache.set(itemId, cached);
+    }
+    return cached;
+  }
+
   public updateDroppedItems(items: DroppedItem[], elapsedSec: number, alpha = 1): void {
-    if (items.length === 0 && this.dropMeshes.size === 0) return;
-    const activeIds = this.activeDropIds;
-    activeIds.clear();
-    for (const item of items) {
-      activeIds.add(item.id);
-      let vis = this.dropMeshes.get(item.id);
-      if (!vis) {
-        const def = getItemDef(item.itemId);
-        const color = def?.accentHex ?? '#f59e0b';
-        const isRare = isRareDropItem(item.itemId);
-        const baseColor = new THREE.Color(color);
-        const group = new THREE.Group();
+    if (items.length === 0 && !this.hadActiveDrops) return;
 
-        const gemMat = new THREE.MeshStandardMaterial({
-          color: baseColor.clone(),
-          emissive: baseColor.clone(),
-          emissiveIntensity: isRare ? 0.72 : 0.36,
-          roughness: 0.24,
-          metalness: 0.58,
-        });
-        const gem = new THREE.Mesh(this.dropGeo, gemMat);
-        gem.scale.setScalar(isRare ? 1.24 : 1.0);
-        group.add(gem);
+    this.dropGemPool.reset();
+    this.dropShadowPool.reset();
+    this.dropHaloPool.reset();
+    this.dropBeaconPool.reset();
 
-        const shadow = new THREE.Mesh(this.actorShadowGeo, this.actorShadowMat);
-        shadow.scale.set(0.42, 1, 0.42);
-        shadow.position.y = -0.2;
-        group.add(shadow);
+    const fx = this.camTargetX;
+    const fz = this.camTargetZ;
 
-        const haloMat = new THREE.MeshBasicMaterial({
-          map: this.textures.lightHaloTexture,
-          color: baseColor,
-          transparent: true,
-          opacity: isRare ? 0.58 : 0.26,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        });
-        const halo = new THREE.Mesh(this.dropHaloGeo, haloMat);
-        halo.position.y = -0.19;
-        halo.scale.setScalar(isRare ? 1.4 : 0.72);
-        group.add(halo);
-
-        let beacon: THREE.Mesh | null = null;
-        let beaconMat: THREE.MeshBasicMaterial | null = null;
-        if (isRare) {
-          beaconMat = new THREE.MeshBasicMaterial({
-            color: baseColor,
-            transparent: true,
-            opacity: 0.24,
-            side: THREE.DoubleSide,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false,
-          });
-          beacon = new THREE.Mesh(this.dropBeaconGeo, beaconMat);
-          beacon.position.y = 0.5;
-          group.add(beacon);
-        }
-
-        this.scene.add(group);
-        vis = { group, gem, gemMat, baseColor, halo, haloMat, beacon, beaconMat, isRare };
-        this.dropMeshes.set(item.id, vis);
-      }
-
-      const bob = Math.sin(elapsedSec * 4.5 + item.id) * 0.065;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const rx = item.x - item.vx * 0.05 * (1 - alpha);
       const ry = item.y - item.vy * 0.05 * (1 - alpha);
-      vis.group.position.set(rx, 0.25 + bob, ry);
-      vis.gem.rotation.y = elapsedSec * 2.4 + item.id;
-      vis.halo.position.y = -0.21 - bob;
+      if (!isWithinRenderRadiusSq(rx, ry, fx, fz, DROP_RENDER_RADIUS_SQ)) continue;
 
+      const meta = this.getDropVisualMeta(item.itemId);
+      const isRare = meta.isRare;
+      const bob = Math.sin(elapsedSec * 4.5 + item.id) * 0.065;
+
+      // 1. Rotating loot gem (lightmap-tinted via per-instance color)
       const lum = this.lighting.sampleLight(rx, ry, _sampleLight);
-      const visScale = Math.min(1.2, Math.max(vis.isRare ? 0.65 : 0.35, lum * 0.75 + 0.25));
-      vis.gemMat.color.copy(vis.baseColor).multiplyScalar(visScale);
+      const visScale = Math.min(1.2, Math.max(isRare ? 0.65 : 0.35, lum * 0.75 + 0.25));
+      _instColor.copy(meta.color).multiplyScalar(visScale);
+      const gemScale = isRare ? 1.24 : 1.0;
+      _pPos.set(rx, 0.25 + bob, ry);
+      _pQuat.setFromAxisAngle(_upAxis, elapsedSec * 2.4 + item.id);
+      _pScale.set(gemScale, gemScale, gemScale);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      this.dropGemPool.push(_pMat, _instColor);
 
-      if (vis.isRare) {
+      // 2. Contact shadow
+      _pPos.set(rx, 0.05, ry);
+      _pQuat.identity();
+      _pScale.set(0.42, 1, 0.42);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      this.dropShadowPool.push(_pMat);
+
+      // 3. Additive ground halo (additive brightness = baseColor * opacity)
+      if (isRare) {
         const pulse = 0.85 + Math.sin(elapsedSec * 6.5 + item.id) * 0.2;
-        vis.halo.scale.setScalar(1.38 * pulse);
-        vis.haloMat.opacity = 0.45 + pulse * 0.2;
-        if (vis.beacon && vis.beaconMat) {
-          vis.beacon.position.y = 0.5 - bob;
-          vis.beaconMat.opacity = 0.16 + Math.sin(elapsedSec * 4.8 + item.id) * 0.08;
-        }
+        const hs = 1.38 * pulse;
+        _pPos.set(rx, 0.04, ry);
+        _pScale.set(hs, hs, hs);
+        _pMat.compose(_pPos, _pQuat, _pScale);
+        _instColor.copy(meta.color).multiplyScalar(0.45 + pulse * 0.2);
+        this.dropHaloPool.push(_pMat, _instColor);
+
+        // 4. Rare loot vertical light beacon
+        _pPos.set(rx, 0.75, ry);
+        _pScale.set(1, 1, 1);
+        _pMat.compose(_pPos, _pQuat, _pScale);
+        _instColor.copy(meta.color).multiplyScalar(0.16 + Math.sin(elapsedSec * 4.8 + item.id) * 0.08);
+        this.dropBeaconPool.push(_pMat, _instColor);
+      } else {
+        _pPos.set(rx, 0.04, ry);
+        _pScale.set(0.72, 0.72, 0.72);
+        _pMat.compose(_pPos, _pQuat, _pScale);
+        _instColor.copy(meta.color).multiplyScalar(0.26);
+        this.dropHaloPool.push(_pMat, _instColor);
       }
     }
 
-    for (const [id, vis] of this.dropMeshes.entries()) {
-      if (!activeIds.has(id)) {
-        this.scene.remove(vis.group);
-        vis.gemMat.dispose();
-        vis.haloMat.dispose();
-        vis.beaconMat?.dispose();
-        this.dropMeshes.delete(id);
-      }
-    }
+    this.dropGemPool.flush();
+    this.dropShadowPool.flush();
+    this.dropHaloPool.flush();
+    this.dropBeaconPool.flush();
+    this.hadActiveDrops = this.dropGemPool.count > 0;
   }
 
   private buildEnemyVisual(enemy: EnemyInstance): EnemyVisual {
@@ -1817,17 +1964,29 @@ export class SceneRenderer {
     activeUids.clear();
     const rotAlpha = 1 - Math.exp(-14 * dt);
 
+    const fx = this.camTargetX;
+    const fz = this.camTargetZ;
+
     for (const enemy of enemies) {
       activeUids.add(enemy.uid);
+      const prev = prevPositions.get(enemy.uid);
+      const rx = prev ? prev.x + (enemy.x - prev.x) * alpha : enemy.x;
+      const ry = prev ? prev.y + (enemy.y - prev.y) * alpha : enemy.y;
+
       let vis = this.enemyVisuals.get(enemy.uid);
+      const cullSq = enemy.isBoss ? BOSS_RENDER_RADIUS_SQ : ENEMY_RENDER_RADIUS_SQ;
+      if (!isWithinRenderRadiusSq(rx, ry, fx, fz, cullSq)) {
+        if (vis) {
+          vis.root.visible = false;
+          vis.telegraphGroup.visible = false;
+        }
+        continue;
+      }
       if (!vis) {
         vis = this.buildEnemyVisual(enemy);
         this.enemyVisuals.set(enemy.uid, vis);
       }
-
-      const prev = prevPositions.get(enemy.uid);
-      const rx = prev ? prev.x + (enemy.x - prev.x) * alpha : enemy.x;
-      const ry = prev ? prev.y + (enemy.y - prev.y) * alpha : enemy.y;
+      vis.root.visible = true;
       vis.root.position.set(rx, 0, ry);
 
       const speed = Math.hypot(enemy.vx, enemy.vy);
@@ -1929,54 +2088,43 @@ export class SceneRenderer {
   }
 
   public updateProjectiles(projectiles: ProjectileInstance[], alpha = 1, dt = 1 / 60): void {
-    if (projectiles.length === 0 && this.projectileMeshes.size === 0) return;
-    const active = this.activeProjUids;
-    active.clear();
+    if (projectiles.length === 0 && !this.hadActiveProjectiles) return;
+
+    this.projCorePool.reset();
+    this.projGlowPool.reset();
+
+    const fx = this.camTargetX;
+    const fz = this.camTargetZ;
     const trailProb = 1 - Math.pow(1 - 0.28, Math.max(0, dt) * 60);
-    for (const proj of projectiles) {
-      active.add(proj.uid);
-      let vis = this.projectileMeshes.get(proj.uid);
-      if (!vis) {
-        const group = new THREE.Group();
-        const coreMat = new THREE.MeshBasicMaterial({ color: proj.colorHex });
-        const core = new THREE.Mesh(this.projectileGeo, coreMat);
-        core.scale.setScalar(Math.max(0.65, proj.radius * 2.1));
-        group.add(core);
+    _pQuat.identity();
 
-        const glowMat = new THREE.SpriteMaterial({
-          map: this.textures.glowSpriteTexture,
-          color: proj.colorHex,
-          transparent: true,
-          opacity: 0.78,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        });
-        const glow = new THREE.Sprite(glowMat);
-        glow.scale.setScalar(Math.max(0.95, proj.radius * 3.4));
-        group.add(glow);
-
-        this.scene.add(group);
-        vis = { group, core, coreMat, glow, glowMat, colorHex: proj.colorHex };
-        this.projectileMeshes.set(proj.uid, vis);
-      }
+    for (let i = 0; i < projectiles.length; i++) {
+      const proj = projectiles[i];
       const rx = proj.x - proj.vx * 0.05 * (1 - alpha);
       const ry = proj.y - proj.vy * 0.05 * (1 - alpha);
-      vis.group.position.set(rx, 0.56, ry);
+      if (!isWithinRenderRadiusSq(rx, ry, fx, fz, PROJ_RENDER_RADIUS_SQ)) continue;
+
+      _instColor.set(proj.colorHex);
+      const coreScale = Math.max(0.65, proj.radius * 2.1);
+      _pPos.set(rx, 0.56, ry);
+      _pScale.set(coreScale, coreScale, coreScale);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      this.projCorePool.push(_pMat, _instColor);
+
+      const glowScale = Math.max(0.95, proj.radius * 3.4);
+      _pScale.set(glowScale, glowScale, glowScale);
+      _pMat.compose(_pPos, _pQuat, _pScale);
+      this.projGlowPool.push(_pMat, _instColor);
 
       // Lightweight trailing sparks (framerate-independent probability)
       if (!this.reducedMotion && Math.random() < trailProb) {
-        this.spawnParticles(rx, 0.54, ry, vis.colorHex, 1, 0.7);
+        this.spawnParticles(rx, 0.54, ry, proj.colorHex, 1, 0.7);
       }
     }
 
-    for (const [uid, vis] of this.projectileMeshes.entries()) {
-      if (!active.has(uid)) {
-        this.scene.remove(vis.group);
-        vis.coreMat.dispose();
-        vis.glowMat.dispose();
-        this.projectileMeshes.delete(uid);
-      }
-    }
+    this.projCorePool.flush();
+    this.projGlowPool.flush();
+    this.hadActiveProjectiles = this.projCorePool.count > 0;
   }
 
   public updateCoreRelics(
@@ -2041,7 +2189,7 @@ export class SceneRenderer {
     let yawDiff = targetYaw - this.explorerYaw;
     while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
     while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-    this.explorerYaw += yawDiff * (1 - Math.exp(-18 * dt));
+    this.explorerYaw += yawDiff * (1 - Math.exp(-36 * dt));
     rig.body.rotation.y = this.explorerYaw;
 
     this.shieldDome.visible = player.blocking;
@@ -2050,34 +2198,34 @@ export class SceneRenderer {
       rig.leftArm.rotation.x = -0.95;
       rig.leftArm.rotation.z = 0.25;
     } else {
-      rig.leftArm.rotation.x *= Math.exp(-14 * dt);
-      rig.leftArm.rotation.z *= Math.exp(-14 * dt);
+      rig.leftArm.rotation.x *= Math.exp(-24 * dt);
+      rig.leftArm.rotation.z *= Math.exp(-24 * dt);
     }
 
     const speed = Math.hypot(player.vx, player.vy);
-    const decay = Math.exp(-14 * dt);
+    const decay = Math.exp(-28 * dt);
     if (speed > 0.12) {
-      this.walkPhase += speed * dt * 2.55;
-      const strideBlend = Math.min(1, speed / 3.2);
-      const swing = Math.sin(this.walkPhase) * 0.58 * strideBlend;
+      this.walkPhase += speed * dt * 2.75;
+      const strideBlend = Math.min(1, speed / 3.4);
+      const swing = Math.sin(this.walkPhase) * 0.62 * strideBlend;
       rig.leftLeg.rotation.x = swing;
       rig.rightLeg.rotation.x = -swing;
       if (!player.blocking) {
-        rig.leftArm.rotation.x = -swing * 0.55;
+        rig.leftArm.rotation.x = -swing * 0.58;
       }
-      const targetBob = Math.abs(Math.sin(this.walkPhase)) * 0.068 * strideBlend;
-      rig.body.position.y += (targetBob - rig.body.position.y) * (1 - Math.exp(-18 * dt));
-      rig.cloak.rotation.x = 0.22 + strideBlend * 0.34 + Math.sin(this.walkPhase * 2) * 0.08;
+      const targetBob = Math.abs(Math.sin(this.walkPhase)) * 0.072 * strideBlend;
+      rig.body.position.y += (targetBob - rig.body.position.y) * (1 - Math.exp(-30 * dt));
+      rig.cloak.rotation.x = 0.24 + strideBlend * 0.36 + Math.sin(this.walkPhase * 2) * 0.08;
     } else {
       rig.leftLeg.rotation.x *= decay;
       rig.rightLeg.rotation.x *= decay;
       const idleBob = Math.sin(elapsedSec * 2.6) * 0.015;
-      rig.body.position.y += (idleBob - rig.body.position.y) * (1 - Math.exp(-12 * dt));
+      rig.body.position.y += (idleBob - rig.body.position.y) * (1 - Math.exp(-18 * dt));
       rig.cloak.rotation.x = 0.14 + Math.sin(elapsedSec * 2.1) * 0.04;
     }
 
     // Subtle dash afterimage trail during high-speed bursts
-    if (speed > 8.2 && elapsedSec - this.lastDashGhostMs > 0.055) {
+    if (speed > 9.5 && elapsedSec - this.lastDashGhostMs > 0.045) {
       this.lastDashGhostMs = elapsedSec;
       this.spawnDashGhost(player.x, player.y, this.explorerYaw, '#38bdf8');
     }
@@ -2087,7 +2235,7 @@ export class SceneRenderer {
       const arc = p < 0.25 ? -0.78 * (p / 0.25) : Math.sin(((p - 0.25) / 0.75) * Math.PI) * 1.55 - 0.42;
       rig.rightArm.rotation.x = -arc;
     } else {
-      rig.rightArm.rotation.x *= Math.exp(-16 * dt);
+      rig.rightArm.rotation.x *= Math.exp(-26 * dt);
     }
 
     if (rig.heldFlame) {
@@ -2100,15 +2248,14 @@ export class SceneRenderer {
     this.tintRigByLight(rig, player.x, player.y, 0.46);
     this.playerLight.position.set(player.x, 1.4, player.y);
 
-    // Update layered slash arcs
-    for (let i = this.slashBursts.length - 1; i >= 0; i--) {
+    // Update pooled layered slash arcs (zero allocation/disposal)
+    for (let i = 0; i < this.slashBursts.length; i++) {
       const sb = this.slashBursts[i];
+      if (!sb.active) continue;
       sb.life += dt;
       if (sb.life >= sb.maxLife) {
-        this.scene.remove(sb.group);
-        sb.outerMat.dispose();
-        sb.coreMat.dispose();
-        this.slashBursts.splice(i, 1);
+        sb.active = false;
+        sb.group.visible = false;
       } else {
         const p = sb.life / sb.maxLife;
         sb.outerMat.opacity = 0.62 * (1 - p);
@@ -2118,14 +2265,14 @@ export class SceneRenderer {
       }
     }
 
-    // Update expanding guard/impact rings
-    for (let i = this.ringBursts.length - 1; i >= 0; i--) {
+    // Update pooled expanding guard/impact rings
+    for (let i = 0; i < this.ringBursts.length; i++) {
       const rb = this.ringBursts[i];
+      if (!rb.active) continue;
       rb.life += dt;
       if (rb.life >= rb.maxLife) {
-        this.scene.remove(rb.mesh);
-        rb.mat.dispose();
-        this.ringBursts.splice(i, 1);
+        rb.active = false;
+        rb.mesh.visible = false;
       } else {
         const p = rb.life / rb.maxLife;
         rb.mat.opacity = 0.88 * (1 - p);
@@ -2133,14 +2280,14 @@ export class SceneRenderer {
       }
     }
 
-    // Update dash afterimage ghosts
-    for (let i = this.dashGhosts.length - 1; i >= 0; i--) {
+    // Update pooled dash afterimage ghosts
+    for (let i = 0; i < this.dashGhosts.length; i++) {
       const dg = this.dashGhosts[i];
+      if (!dg.active) continue;
       dg.life += dt;
       if (dg.life >= dg.maxLife) {
-        this.scene.remove(dg.mesh);
-        dg.mat.dispose();
-        this.dashGhosts.splice(i, 1);
+        dg.active = false;
+        dg.mesh.visible = false;
       } else {
         dg.mat.opacity = 0.42 * (1 - dg.life / dg.maxLife);
       }
@@ -2168,7 +2315,7 @@ export class SceneRenderer {
         this.camTargetX = player.x;
         this.camTargetZ = player.y;
       } else {
-        const dampAlpha = 1 - Math.exp(-12.5 * dt);
+        const dampAlpha = 1 - Math.exp(-32 * dt);
         this.camTargetX += (player.x - this.camTargetX) * dampAlpha;
         this.camTargetZ += (player.y - this.camTargetZ) * dampAlpha;
       }
@@ -2222,42 +2369,9 @@ export class SceneRenderer {
   }
 
   private updateAmbientParticles(focusX: number, focusZ: number, elapsedSec: number): void {
-    if (
-      this.reducedMotion &&
-      Math.abs(focusX - this.lastAmbientFocusX) < 0.05 &&
-      Math.abs(focusZ - this.lastAmbientFocusZ) < 0.05
-    ) {
-      return;
-    }
-    this.lastAmbientFocusX = focusX;
-    this.lastAmbientFocusZ = focusZ;
-
-    const t = this.reducedMotion ? 0 : elapsedSec;
-    const half = AMBIENT_SPREAD_XZ * 0.5;
-    for (let i = 0; i < MAX_AMBIENT_PARTICLES; i++) {
-      const ap = this.ambientParticles[i];
-      // World-space drift wrapped toroidally around focus so motes float independently of player motion
-      const rawWx = ap.ox + Math.sin(t * this.ambientDriftSpeed + ap.phase) * 0.85;
-      const rawWz = ap.oz + Math.cos(t * this.ambientDriftSpeed * 0.8 + ap.phase * 1.3) * 0.85;
-      const wx = wrapAmbientCoord(rawWx, focusX, AMBIENT_SPREAD_XZ);
-      const wz = wrapAmbientCoord(rawWz, focusZ, AMBIENT_SPREAD_XZ);
-      const rawY = ap.oy + t * this.ambientSpeedY * ap.speedMul;
-      const wrappedY = ((rawY % AMBIENT_HEIGHT_MAX) + AMBIENT_HEIGHT_MAX) % AMBIENT_HEIGHT_MAX;
-      const wy = 0.22 + wrappedY;
-
-      // Softly fade near horizontal wrap bounds and vertical ceiling/floor so recycling never pops
-      const edgeX = Math.max(0, Math.min(1, (half - Math.abs(wx - focusX)) * 0.5));
-      const edgeZ = Math.max(0, Math.min(1, (half - Math.abs(wz - focusZ)) * 0.5));
-      const yNorm = wrappedY / AMBIENT_HEIGHT_MAX;
-      const edgeY = Math.max(0, Math.min(1, Math.min(yNorm / 0.12, (1 - yNorm) / 0.15)));
-      const twinkle = 0.72 + Math.sin(t * 2.4 + ap.phase * 3.1) * 0.28;
-      const s = this.ambientBaseScale * ap.sizeMul * twinkle * edgeX * edgeZ * edgeY;
-      _pPos.set(wx, wy, wz);
-      _pScale.set(s, s, s);
-      _pMat.compose(_pPos, _pQuat, _pScale);
-      this.ambientMesh.setMatrixAt(i, _pMat);
-    }
-    this.ambientMesh.instanceMatrix.needsUpdate = true;
+    // Pure GPU shader update: 0 loops, 0 matrix uploads
+    this.ambientMat.uniforms.uTime.value = this.reducedMotion ? 0 : elapsedSec;
+    (this.ambientMat.uniforms.uFocus.value as THREE.Vector2).set(focusX, focusZ);
   }
 
   private updateParticles(dt: number): void {
@@ -2307,7 +2421,7 @@ export class SceneRenderer {
     elapsedSec: number,
     dt: number,
   ): void {
-    this.automationRenderer.sync(devices, boulders, elapsedSec, dt);
+    this.automationRenderer.sync(devices, boulders, elapsedSec, dt, this.camTargetX, this.camTargetZ);
   }
 
   public updateCattleAndBombs(
@@ -2315,12 +2429,26 @@ export class SceneRenderer {
     bombs: ActiveBomb[],
     elapsedSec: number,
   ): void {
-    this.cattleRenderer.syncCattle(cattle, elapsedSec);
-    this.cattleRenderer.syncBombs(bombs, elapsedSec);
+    this.cattleRenderer.syncCattle(cattle, elapsedSec, this.camTargetX, this.camTargetZ);
+    this.cattleRenderer.syncBombs(bombs, elapsedSec, this.camTargetX, this.camTargetZ);
   }
 
   public getDrawCalls(): number {
     return this.renderer.info.render.calls;
+  }
+
+  public getRenderStats(): {
+    drawCalls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+  } {
+    return {
+      drawCalls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+    };
   }
 
   private createNicknameSprite(nickname: string, accentHex: string): {
@@ -2377,14 +2505,10 @@ export class SceneRenderer {
 
     const shieldDome = new THREE.Group();
     shieldDome.visible = false;
-    const domeMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.76, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
-      this.shieldDomeMat,
-    );
+    const domeMesh = new THREE.Mesh(this.remoteDomeGeo, this.shieldDomeMat);
     domeMesh.position.y = 0.05;
     shieldDome.add(domeMesh);
-    const guardRing = new THREE.Mesh(new THREE.RingGeometry(0.64, 0.82, 20), this.guardRingMat);
-    guardRing.rotation.x = -Math.PI / 2;
+    const guardRing = new THREE.Mesh(this.remoteGuardRingGeo, this.guardRingMat);
     guardRing.position.y = 0.05;
     shieldDome.add(guardRing);
     rig.root.add(shieldDome);
@@ -2567,13 +2691,14 @@ export class SceneRenderer {
     this.lighting.dispose();
     this.atlas.dispose();
 
-    for (const vis of this.dropMeshes.values()) {
-      this.scene.remove(vis.group);
-      vis.gemMat.dispose();
-      vis.haloMat.dispose();
-      vis.beaconMat?.dispose();
-    }
-    this.dropMeshes.clear();
+    this.dropGemPool.dispose();
+    this.dropShadowPool.dispose();
+    this.dropHaloPool.dispose();
+    this.dropBeaconPool.dispose();
+    this.dropGemMat.dispose();
+    this.dropHaloMat.dispose();
+    this.dropBeaconMat.dispose();
+    this.dropDefCache.clear();
 
     this.clearRemotePlayers();
     for (const vis of this.enemyVisuals.values()) {
@@ -2584,12 +2709,10 @@ export class SceneRenderer {
     }
     this.enemyVisuals.clear();
 
-    for (const vis of this.projectileMeshes.values()) {
-      this.scene.remove(vis.group);
-      vis.coreMat.dispose();
-      vis.glowMat.dispose();
-    }
-    this.projectileMeshes.clear();
+    this.projCorePool.dispose();
+    this.projGlowPool.dispose();
+    this.projCoreMat.dispose();
+    this.projGlowMat.dispose();
 
     for (const sb of this.slashBursts) {
       this.scene.remove(sb.group);
@@ -2650,8 +2773,11 @@ export class SceneRenderer {
     this.dropHaloGeo.dispose();
     this.dropBeaconGeo.dispose();
     this.projectileGeo.dispose();
+    this.projGlowQuadGeo.dispose();
     this.ringBurstGeo.dispose();
     this.dashGhostGeo.dispose();
+    this.remoteDomeGeo.dispose();
+    this.remoteGuardRingGeo.dispose();
 
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();

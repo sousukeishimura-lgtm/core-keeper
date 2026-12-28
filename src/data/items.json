@@ -19,7 +19,7 @@
     "durationSec": 0.16,
     "speedMultiplier": 2.35,
     "invulnSec": 0.22,
-    "cooldownSec": 1.25,
+    "cooldownSec": 0.85,
     "runningXpGain": 2
   },
   "items": [

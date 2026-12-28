@@ -279,19 +279,29 @@ export function solveDynamicLightMap(
 
     const minGx = Math.max(0, Math.floor(light.x - r) - originX);
     const maxGx = Math.min(size - 1, Math.ceil(light.x + r) - originX);
+    if (minGx > maxGx) continue;
     const minGy = Math.max(0, Math.floor(light.y - r) - originY);
     const maxGy = Math.min(size - 1, Math.ceil(light.y + r) - originY);
+    if (minGy > maxGy) continue;
 
     const rSq = r * r;
     const invR = 1 / r;
+    const lightTx = Math.floor(light.x);
+    const lightTy = Math.floor(light.y);
+    const lr = light.color[0];
+    const lg = light.color[1];
+    const lb = light.color[2];
 
     for (let gy = minGy; gy <= maxGy; gy++) {
-      const ty = originY + gy + 0.5;
+      const worldTy = originY + gy;
+      const ty = worldTy + 0.5;
       const dy = ty - light.y;
       const dySq = dy * dy;
+      const ady = Math.abs(worldTy - lightTy);
       const rowOff = gy * size;
       for (let gx = minGx; gx <= maxGx; gx++) {
-        const tx = originX + gx + 0.5;
+        const worldTx = originX + gx;
+        const tx = worldTx + 0.5;
         const dx = tx - light.x;
         const distSq = dx * dx + dySq;
         if (distSq >= rSq) continue;
@@ -301,7 +311,10 @@ export function solveDynamicLightMap(
         const falloff = norm * norm * light.intensity;
         if (falloff <= 0.008) continue;
 
-        if (isRayOccludedGrid(light.x, light.y, tx, ty, originX, originY, size, opaqueCache, isOpaque)) {
+        if (
+          Math.abs(worldTx - lightTx) + ady > 1 &&
+          isRayOccludedGrid(light.x, light.y, tx, ty, originX, originY, size, opaqueCache, isOpaque)
+        ) {
           continue;
         }
 
@@ -309,9 +322,9 @@ export function solveDynamicLightMap(
         // Walls facing the light receive a crisp rim so cavern silhouettes read clearly
         const wallAtten = opaqueCache[idx] === 1 ? 0.88 : 1.0;
         const contrib = falloff * wallAtten;
-        accumR[idx] += light.color[0] * contrib;
-        accumG[idx] += light.color[1] * contrib;
-        accumB[idx] += light.color[2] * contrib;
+        accumR[idx] += lr * contrib;
+        accumG[idx] += lg * contrib;
+        accumB[idx] += lb * contrib;
       }
     }
   }
