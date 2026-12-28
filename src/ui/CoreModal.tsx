@@ -66,8 +66,7 @@ export const CoreModal: React.FC<CoreModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="core-modal-title"
@@ -75,7 +74,7 @@ export const CoreModal: React.FC<CoreModalProps> = ({
     >
       <div className="abyss-panel rounded-lg w-full max-w-4xl p-3.5 sm:p-5 space-y-3.5 max-h-[92dvh] flex flex-col">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-[#c89a4b]/25 pb-3 shrink-0">
+        <div className="flex items-start justify-between gap-3 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
           <div className="min-w-0">
             <h2
               id="core-modal-title"
@@ -84,15 +83,16 @@ export const CoreModal: React.FC<CoreModalProps> = ({
               アビサル・コア · 全20体ボス討伐録 &amp; 魂トグル (B)
             </h2>
             <p className="text-[11px] sm:text-xs text-[#a9a08d]">
-              第1幕〜第5幕（虚無領域含む全{hud.bossSummaries.length}体）の討伐状況・座標・タイタンソウルON/OFFを管理
+              第1幕〜第5幕（虚無領域含む全{hud.bossSummaries.length}体）の討伐状況・座標・タイタンソウルを管理
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap shrink-0"
+            className="abyss-btn-close cursor-pointer whitespace-nowrap shrink-0"
           >
-            閉じる (Esc)
+            <span>閉じる</span>
+            <span className="abyss-kbd">Esc</span>
           </button>
         </div>
 

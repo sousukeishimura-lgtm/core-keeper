@@ -63,6 +63,31 @@ export default defineConfig(() => {
         '@': path.resolve(ROOT_DIR, '.'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-three',
+                test: /[\\/]node_modules[\\/]three[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-react',
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'game-data',
+                test: /[\\/]src[\\/]data[\\/]/,
+                priority: 15,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

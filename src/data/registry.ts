@@ -35,9 +35,12 @@ export const BOUNDARY_WAVE_AMPLITUDE: number = biomesJson.boundaryWaveAmplitude;
 
 export const BIOMES: BiomeDef[] = biomesJson.biomes as BiomeDef[];
 export const BIOME_BY_ID = new Map<BiomeId, BiomeDef>(BIOMES.map((b) => [b.id, b]));
+const BIOME_BY_ID_REC = Object.fromEntries(
+  BIOMES.map((b) => [b.id, b]),
+) as Record<BiomeId, BiomeDef>;
 
 export function getBiomeDef(id: BiomeId): BiomeDef {
-  return BIOME_BY_ID.get(id) ?? BIOMES[0];
+  return BIOME_BY_ID_REC[id] ?? BIOMES[0];
 }
 
 export const GROUND_DEFS = new Map<GroundId, TileGroundDef>(
@@ -51,6 +54,34 @@ export const WALL_DEFS = new Map<WallId, TileWallDef>(
 export const OVERLAY_DEFS = new Map<OverlayId, TileOverlayDef>(
   (tilesJson.overlays as TileOverlayDef[]).map((o) => [o.id as OverlayId, o]),
 );
+
+const FALLBACK_GROUND_DEF = GROUND_DEFS.get(GroundId.Void)!;
+const FALLBACK_WALL_DEF = WALL_DEFS.get(WallId.None)!;
+
+const GROUND_BY_ID: (TileGroundDef | undefined)[] = [];
+const WALL_BY_ID: (TileWallDef | undefined)[] = [];
+const OVERLAY_BY_ID: (TileOverlayDef | undefined)[] = [];
+
+export const GROUND_WALKABLE = new Uint8Array(256);
+export const WALL_BLOCKS_LIGHT = new Uint8Array(256);
+export const OVERLAY_BLOCKS_MOVEMENT = new Uint8Array(256);
+export const OVERLAY_IS_BRIDGE = new Uint8Array(256);
+
+for (const g of GROUND_DEFS.values()) {
+  GROUND_BY_ID[g.id] = g;
+  if (g.id >= 0 && g.id < 256 && g.walkable) GROUND_WALKABLE[g.id] = 1;
+}
+for (const w of WALL_DEFS.values()) {
+  WALL_BY_ID[w.id] = w;
+  if (w.id >= 0 && w.id < 256 && w.blocksLight) WALL_BLOCKS_LIGHT[w.id] = 1;
+}
+for (const o of OVERLAY_DEFS.values()) {
+  OVERLAY_BY_ID[o.id] = o;
+  if (o.id >= 0 && o.id < 256) {
+    if (o.blocksMovement) OVERLAY_BLOCKS_MOVEMENT[o.id] = 1;
+    if (o.isBridge) OVERLAY_IS_BRIDGE[o.id] = 1;
+  }
+}
 
 export const ALL_ITEMS: ItemDef[] = itemsJson.items as ItemDef[];
 export const ITEM_DEFS = new Map<string, ItemDef>(ALL_ITEMS.map((item) => [item.id, item]));
@@ -84,15 +115,15 @@ export const CATTLE_SPECIES_DEFS = new Map<string, CattleSpeciesDef>(
 );
 
 export function getGroundDef(id: GroundId): TileGroundDef {
-  return GROUND_DEFS.get(id) ?? GROUND_DEFS.get(GroundId.Void)!;
+  return GROUND_BY_ID[id] ?? FALLBACK_GROUND_DEF;
 }
 
 export function getWallDef(id: WallId): TileWallDef {
-  return WALL_DEFS.get(id) ?? WALL_DEFS.get(WallId.None)!;
+  return WALL_BY_ID[id] ?? FALLBACK_WALL_DEF;
 }
 
 export function getOverlayDef(id: OverlayId): TileOverlayDef | undefined {
-  return OVERLAY_DEFS.get(id);
+  return OVERLAY_BY_ID[id];
 }
 
 export function getItemDef(id: string): ItemDef | undefined {

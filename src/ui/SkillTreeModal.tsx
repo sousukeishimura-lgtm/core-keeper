@@ -52,13 +52,12 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="skills-modal-title"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3 sm:p-5 flex flex-col gap-3 sm:gap-4 max-h-[94dvh]">
+      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 flex flex-col gap-3 sm:gap-4 max-h-[92dvh]">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
           <div className="min-w-0">
@@ -66,10 +65,10 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
               12スキル · タレントツリー
             </h2>
             <p className="text-[11px] sm:text-xs text-[#a9a08d]">
-              Lv 1–100 · 5Lvごとにタレント1P獲得（最大20P/スキル） · 200古代コインで振り直し可能
+              Lv 1–100 · 5Lvごとに1P（最大20P） · 200コインで振直可
             </p>
           </div>
-          <div className="flex items-center gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3">
             <div className="flex items-center gap-1.5 text-xs text-[#f5e7c9] bg-[#0e1118] border border-[#c89a4b]/35 px-2.5 sm:px-3 py-1.5 rounded">
               {coinIcon && (
                 <img src={coinIcon} alt="" className="w-4 h-4 pixelated" draggable={false} />
@@ -80,9 +79,10 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer"
+              className="abyss-btn-close cursor-pointer whitespace-nowrap shrink-0"
             >
-              閉じる (Esc)
+              <span>閉じる</span>
+              <span className="abyss-kbd">Esc</span>
             </button>
           </div>
         </div>

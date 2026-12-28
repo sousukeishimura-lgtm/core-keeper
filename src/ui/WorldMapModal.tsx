@@ -622,16 +622,15 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.82)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="worldmap-modal-title"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-6xl p-2.5 sm:p-4 flex flex-col gap-2.5 sm:gap-3 max-h-[94dvh]">
+      <div className="abyss-panel rounded-lg w-full max-w-6xl p-3 sm:p-4 flex flex-col gap-2.5 sm:gap-3 max-h-[92dvh]">
         {/* Header & Layer Toggles */}
-        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-[#c89a4b]/25 pb-2">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-[#c89a4b]/25 pb-2.5 shrink-0">
+          <div className="min-w-0">
             <h2 id="worldmap-modal-title" className="font-display text-base sm:text-lg font-bold text-[#f5ecd7]">
               フルワールドマップ
             </h2>
@@ -680,9 +679,10 @@ export const WorldMapModal: React.FC<WorldMapModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="ml-1 px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer"
+              className="abyss-btn-close ml-1 cursor-pointer whitespace-nowrap shrink-0"
             >
-              閉じる (Esc)
+              <span>閉じる</span>
+              <span className="abyss-kbd">Esc</span>
             </button>
           </div>
         </div>

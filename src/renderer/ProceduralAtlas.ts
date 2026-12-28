@@ -57,70 +57,238 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     for (let py = 0; py < TILE_PX; py++) {
       for (let px = 0; px < TILE_PX; px++) {
         const n = pxHash(px, py, g.id * 101 + 7);
+        const n2 = pxHash(px >> 1, py >> 1, g.id * 179 + 31);
         if (g.key === 'void') {
-          ctx.fillStyle = n > 0.94 ? '#151c2c' : '#06080d';
+          ctx.fillStyle =
+            n > 0.985 ? '#64748b' : n > 0.955 ? '#1e293b' : n > 0.8 ? '#0a0f1c' : '#05070c';
         } else if (g.key === 'water') {
-          const ripple = ((px + py * 2) % 8 === 0 && n > 0.45) || n > 0.92;
-          ctx.fillStyle = ripple ? '#58a6d6' : n > 0.5 ? shadeRgb(base, 1.08) : shadeRgb(accent, 0.94);
+          const wave = (px + Math.floor(py * 1.5)) % 8;
+          const crest = (wave === 0 && n > 0.35) || (wave === 4 && py % 4 < 2 && n > 0.55);
+          ctx.fillStyle = crest
+            ? '#7dd3fc'
+            : n > 0.72
+              ? shadeRgb(accent, 0.95)
+              : n2 > 0.45
+                ? shadeRgb(base, 1.04)
+                : shadeRgb(base, 0.82);
         } else if (g.key === 'lava') {
-          const vein = (px + py) % 5 === 0 && n > 0.5;
-          ctx.fillStyle = vein ? '#fde047' : n > 0.65 ? '#f97316' : '#b91c1c';
+          const veinA = (px + py * 2) % 7 === 0 || (px * 2 - py + 32) % 9 === 0;
+          const hot = veinA && n > 0.25;
+          const crust = !hot && n2 < 0.38;
+          ctx.fillStyle = hot
+            ? n > 0.65
+              ? '#fef08a'
+              : '#fb923c'
+            : crust
+              ? '#5c180f'
+              : n > 0.6
+                ? '#ea580c'
+                : '#b91c1c';
         } else if (g.key === 'sanctuary') {
           const border = px === 0 || py === 0;
           const innerMortar = (px === 8 && py < 8) || (py === 8 && px >= 8);
           const highlight = (px === 1 && py > 0) || (py === 1 && px > 0);
-          const grain = 0.92 + n * 0.16;
+          const cornerAccent = (px === 2 && py === 2) || (px === 14 && py === 14);
+          const grain = 0.94 + n * 0.14;
           ctx.fillStyle = border
-            ? shadeRgb(base, 0.62)
+            ? shadeRgb(base, 0.56)
             : innerMortar
-              ? shadeRgb(base, 0.74)
-              : highlight
-                ? shadeRgb(accent, 1.18)
-                : n > 0.72
-                  ? shadeRgb(accent, grain)
-                  : shadeRgb(base, grain * 1.08);
+              ? shadeRgb(base, 0.7)
+              : cornerAccent
+                ? '#7dd3fc'
+                : highlight
+                  ? shadeRgb(accent, 1.24)
+                  : n > 0.72
+                    ? shadeRgb(accent, grain)
+                    : shadeRgb(base, grain * 1.06);
+        } else if (g.key === 'stone') {
+          const row = Math.floor(py / 8);
+          const offX = (px + row * 4) % 8;
+          const offY = py % 8;
+          const mortar = offY === 0 || offX === 0;
+          const bevelHi = offY === 1 || offX === 1;
+          ctx.fillStyle = mortar
+            ? shadeRgb(base, 0.62)
+            : bevelHi
+              ? shadeRgb(accent, 1.12 + n * 0.08)
+              : shadeRgb(n2 > 0.5 ? base : accent, 0.92 + n * 0.16);
+        } else if (g.key === 'clay') {
+          const curve = Math.floor(Math.sin((px + n * 0.6) * 0.6) * 1.4);
+          const band = (py + curve + 16) % 5;
+          ctx.fillStyle =
+            band === 0
+              ? shadeRgb(base, 0.84 + n * 0.08)
+              : band === 2
+                ? shadeRgb(accent, 1.1 + n * 0.08)
+                : shadeRgb(n > 0.5 ? base : accent, 0.95 + n * 0.12);
+        } else if (g.key === 'forest') {
+          const tuft = n > 0.84 && py > 1;
+          const dew = n > 0.975;
+          ctx.fillStyle = dew
+            ? '#a7f3d0'
+            : tuft
+              ? shadeRgb(accent, 1.22)
+              : n2 > 0.52
+                ? shadeRgb(accent, 0.92 + n * 0.14)
+                : shadeRgb(base, 0.86 + n * 0.18);
+        } else if (g.key === 'sunken_sand') {
+          const ripple = (py + Math.floor(Math.sin(px * 0.5) * 0.8) + 8) % 4 === 0;
+          const shell = n > 0.965;
+          ctx.fillStyle = shell
+            ? '#e0f2fe'
+            : ripple
+              ? shadeRgb(accent, 1.12)
+              : shadeRgb(n > 0.45 ? base : accent, 0.92 + n * 0.12);
+        } else if (g.key === 'desert_sand') {
+          const ridge = (px + py * 2) % 8;
+          ctx.fillStyle =
+            ridge === 0
+              ? shadeRgb(accent, 1.18)
+              : ridge === 4
+                ? shadeRgb(base, 0.86)
+                : shadeRgb(n > 0.55 ? accent : base, 0.94 + n * 0.12);
+        } else if (g.key === 'crystal') {
+          const facetA = (px + py) % 8 === 0;
+          const facetB = (px - py + 16) % 8 === 0;
+          const glint = facetA && facetB && n > 0.4;
+          ctx.fillStyle = glint
+            ? '#f5d0fe'
+            : facetA || facetB
+              ? shadeRgb(accent, 1.18)
+              : shadeRgb(n2 > 0.5 ? base : accent, 0.92 + n * 0.16);
+        } else if (g.key === 'fossil') {
+          const rib = (px + Math.floor(Math.sin(py * 0.7) * 1.1) + 16) % 7 === 0 && py >= 2 && py <= 13;
+          ctx.fillStyle = rib
+            ? '#cbbca0'
+            : n > 0.85
+              ? shadeRgb(accent, 1.1)
+              : shadeRgb(n2 > 0.5 ? base : accent, 0.9 + n * 0.15);
+        } else if (g.key === 'void_rift') {
+          const vein = (px + py * 2 + 16) % 11 === 0 && n > 0.42;
+          const star = n > 0.975;
+          ctx.fillStyle = star
+            ? '#f0abfc'
+            : vein
+              ? '#a855f7'
+              : n2 > 0.55
+                ? shadeRgb(accent, 0.85 + n * 0.18)
+                : shadeRgb(base, 0.9 + n * 0.15);
         } else {
-          const pebble = n > 0.86 ? 1.2 : n < 0.14 ? 0.84 : 0.98 + n * 0.14;
-          ctx.fillStyle = n > 0.52 ? shadeRgb(base, pebble) : shadeRgb(accent, pebble * 1.05);
+          // Rich organic dirt soil with warm pebble highlights and tiny dark root flecks
+          const root = n < 0.08 && n2 < 0.45;
+          const pebble = n > 0.87 ? 1.2 : n < 0.14 ? 0.82 : 0.96 + n * 0.14;
+          ctx.fillStyle = root
+            ? shadeRgb(base, 0.68)
+            : n2 > 0.5
+              ? shadeRgb(base, pebble)
+              : shadeRgb(accent, pebble * 1.04);
         }
         ctx.fillRect(ox + px, oy + py, 1, 1);
       }
     }
   }
 
-  // 2. Wall top & front tiles (16..37)
+  // 2. Wall top & front tiles (16..42)
   for (const w of WALL_DEFS.values()) {
     const base = hexToRgb(w.baseHex);
     const accent = hexToRgb(w.accentHex);
 
-    // Top face: beveled rim + dappled stone/dirt cap
+    // Top face: crisp beveled rim, top-left catchlight & biome-specific texture
     const [tx, ty] = tileOrigin(w.atlasTop);
     for (let py = 0; py < TILE_PX; py++) {
       for (let px = 0; px < TILE_PX; px++) {
         const n = pxHash(px, py, w.id * 313 + 19);
         const isEdge = px === 0 || py === 0 || px === 15 || py === 15;
-        const isHighlight = py === 1 && px > 0 && px < 15;
+        const isCatchlight = (py === 1 && px > 0 && px < 15) || (px === 1 && py > 0 && py < 15);
         let col = shadeRgb(base, 0.9 + n * 0.22);
-        if (isEdge) col = shadeRgb(accent, 0.72);
-        else if (isHighlight) col = shadeRgb(base, 1.24);
-        else if (n < 0.2) col = shadeRgb(accent, 0.92);
+        if (isEdge) {
+          col = shadeRgb(accent, 0.66);
+        } else if (isCatchlight) {
+          col = shadeRgb(base, 1.28);
+        } else if (w.key === 'wood') {
+          const seam = px % 4 === 0;
+          col = seam ? shadeRgb(base, 0.62) : shadeRgb(n > 0.4 ? base : accent, 0.92 + n * 0.16);
+        } else if (w.key === 'stone' || w.key === 'great_barrier') {
+          const seam = (py === 7 && px % 2 === 0) || py === 8 || (px === 8 && py > 1 && py < 14);
+          col =
+            w.key === 'great_barrier' && (px === 4 || px === 11) && (py === 5 || py === 10)
+              ? '#38bdf8'
+              : seam
+                ? shadeRgb(base, 0.64)
+                : shadeRgb(n > 0.35 ? base : accent, 0.92 + n * 0.18);
+        } else if (w.key === 'crystal' || w.key === 'obsidian') {
+          const facet = (px + py) % 6 === 0;
+          col = facet ? shadeRgb(accent, 1.24) : shadeRgb(n > 0.3 ? base : accent, 0.88 + n * 0.22);
+        } else if (w.key === 'forest') {
+          col = n > 0.68 ? shadeRgb(accent, 1.14) : shadeRgb(base, 0.88 + n * 0.18);
+        } else if (n < 0.2) {
+          col = shadeRgb(accent, 0.9);
+        }
         ctx.fillStyle = col;
         ctx.fillRect(tx + px, ty + py, 1, 1);
       }
     }
 
-    // Front face: stratified rock/brick/wood layers + top lip highlight + base shadow
+    // Front face: distinct biome architecture (planks, masonry, vines, crystal facets, rock strata)
     const [fx, fy] = tileOrigin(w.atlasFront);
     for (let py = 0; py < TILE_PX; py++) {
       for (let px = 0; px < TILE_PX; px++) {
         const n = pxHash(px, py, w.id * 521 + 43);
-        const strata = py === 4 || py === 10 || (w.key === 'wood_wall' && px % 4 === 0);
-        let factor = 0.82 + n * 0.18;
-        if (py === 0) factor = 1.15;
-        else if (py >= 14) factor = 0.56;
-        else if (strata) factor = 0.68;
-        const src = n > 0.45 ? base : accent;
-        ctx.fillStyle = shadeRgb(src, factor);
+        let col: string;
+        if (w.key === 'wood') {
+          const seam = px % 4 === 0;
+          const rail = py === 4 || py === 11;
+          const nail = rail && (px % 4 === 2);
+          let factor = 0.84 + n * 0.18;
+          if (py === 0) factor = 1.18;
+          else if (py >= 14) factor = 0.56;
+          else if (seam) factor = 0.54;
+          else if (rail) factor = 0.72;
+          col = nail ? '#cbd5e1' : shadeRgb(n > 0.42 ? base : accent, factor);
+        } else if (w.key === 'stone' || w.key === 'great_barrier') {
+          const course = Math.floor(py / 5);
+          const mortarH = py === 5 || py === 11;
+          const mortarV = (px + course * 4) % 8 === 0;
+          const rune =
+            w.key === 'great_barrier' &&
+            py >= 6 &&
+            py <= 9 &&
+            (px === 3 || px === 4 || px === 11 || px === 12);
+          let factor = 0.84 + n * 0.16;
+          if (py === 0) factor = 1.22;
+          else if (py >= 14) factor = 0.54;
+          else if (mortarH || mortarV) factor = 0.58;
+          col = rune ? '#38bdf8' : shadeRgb(n > 0.4 ? base : accent, factor);
+        } else if (w.key === 'forest') {
+          const vineLen = 4 + Math.floor(pxHash(px, 99, 733) * 7);
+          const isVine = (px === 2 || px === 6 || px === 10 || px === 13) && py <= vineLen;
+          const strata = py === 5 || py === 10;
+          let factor = 0.82 + n * 0.18;
+          if (py === 0) factor = 1.18;
+          else if (py >= 14) factor = 0.54;
+          else if (strata) factor = 0.66;
+          col = isVine
+            ? shadeRgb(accent, py === vineLen ? 1.28 : 1.08)
+            : shadeRgb(n > 0.45 ? base : accent, factor);
+        } else if (w.key === 'crystal' || w.key === 'obsidian') {
+          const diagA = (px + py) % 6 === 0;
+          const diagB = (px - py + 16) % 7 === 0;
+          let factor = 0.82 + n * 0.2;
+          if (py === 0) factor = 1.26;
+          else if (py >= 14) factor = 0.54;
+          else if (diagA) factor = 1.24;
+          else if (diagB) factor = 0.64;
+          col = shadeRgb(diagA || n > 0.58 ? accent : base, factor);
+        } else {
+          const overhang = py <= 1;
+          const strata = py === 4 || py === 10;
+          let factor = 0.82 + n * 0.18;
+          if (overhang) factor = py === 0 ? 1.2 : 1.06;
+          else if (py >= 13) factor = py >= 14 ? 0.52 : 0.66;
+          else if (strata) factor = 0.66;
+          col = shadeRgb(n > 0.45 ? base : accent, factor);
+        }
+        ctx.fillStyle = col;
         ctx.fillRect(fx + px, fy + py, 1, 1);
       }
     }
@@ -172,7 +340,7 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
       ctx.fillRect(ox + 5, oy + 6, 2, 1);
       ctx.fillRect(ox + 10, oy + 8, 1, 1);
     } else if (o.isOre) {
-      // Glinting crystalline ore nuggets embedded into walls
+      // Glinting crystalline ore nuggets embedded into dark rock sockets
       const clusters = [
         [3, 3, 4, 3],
         [9, 4, 4, 4],
@@ -180,10 +348,14 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
         [10, 10, 3, 3],
       ];
       for (const [cx, cy, cw, ch] of clusters) {
-        ctx.fillStyle = shadeRgb(rgb, 0.65);
+        ctx.fillStyle = shadeRgb(rgb, 0.42);
+        ctx.fillRect(ox + cx - 1, oy + cy - 1, cw + 2, ch + 2);
+        ctx.fillStyle = shadeRgb(rgb, 0.72);
         ctx.fillRect(ox + cx, oy + cy, cw, ch);
-        ctx.fillStyle = shadeRgb(rgb, 1.05);
+        ctx.fillStyle = shadeRgb(rgb, 1.18);
         ctx.fillRect(ox + cx, oy + cy, cw - 1, ch - 1);
+        ctx.fillStyle = shadeRgb(rgb, 1.28);
+        ctx.fillRect(ox + cx, oy + cy, Math.max(1, cw - 2), 1);
         ctx.fillStyle = '#fffbeb';
         ctx.fillRect(ox + cx, oy + cy, 1, 1);
       }
@@ -1082,11 +1254,17 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
   const iconCtx = iconCanvas.getContext('2d')!;
   iconCtx.imageSmoothingEnabled = false;
 
+  const tileIconDataUrls = new Map<number, string>();
   for (const item of ALL_ITEMS) {
-    const [ox, oy] = tileOrigin(item.iconTile);
-    iconCtx.clearRect(0, 0, TILE_PX, TILE_PX);
-    iconCtx.drawImage(canvas, ox, oy, TILE_PX, TILE_PX, 0, 0, TILE_PX, TILE_PX);
-    iconUrls.set(item.id, iconCanvas.toDataURL('image/png'));
+    let url = tileIconDataUrls.get(item.iconTile);
+    if (!url) {
+      const [ox, oy] = tileOrigin(item.iconTile);
+      iconCtx.clearRect(0, 0, TILE_PX, TILE_PX);
+      iconCtx.drawImage(canvas, ox, oy, TILE_PX, TILE_PX, 0, 0, TILE_PX, TILE_PX);
+      url = iconCanvas.toDataURL('image/png');
+      tileIconDataUrls.set(item.iconTile, url);
+    }
+    iconUrls.set(item.id, url);
   }
 
   const texture = new THREE.CanvasTexture(canvas);
@@ -1100,7 +1278,7 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
   // Three.js UV origin is bottom-left; canvas origin is top-left -> flip V cleanly
   const invGrid = 1 / ATLAS_GRID;
   const pad = 0.0005;
-  const getUvRect = (tileIndex: number): [number, number, number, number] => {
+  const computeUvRect = (tileIndex: number): [number, number, number, number] => {
     const col = tileIndex % ATLAS_GRID;
     const row = Math.floor(tileIndex / ATLAS_GRID);
     const u0 = col * invGrid + pad;
@@ -1108,6 +1286,17 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     const v1 = 1 - row * invGrid - pad;
     const v0 = 1 - (row + 1) * invGrid + pad;
     return [u0, v0, u1, v1];
+  };
+  const totalSlots = ATLAS_GRID * ATLAS_GRID;
+  const uvRectCache: [number, number, number, number][] = new Array(totalSlots);
+  for (let i = 0; i < totalSlots; i++) {
+    uvRectCache[i] = computeUvRect(i);
+  }
+  const getUvRect = (tileIndex: number): [number, number, number, number] => {
+    if (tileIndex >= 0 && tileIndex < totalSlots) {
+      return uvRectCache[tileIndex];
+    }
+    return computeUvRect(tileIndex);
   };
 
   return {

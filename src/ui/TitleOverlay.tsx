@@ -152,186 +152,191 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             </svg>
           </div>
 
-          {/* Mode Switcher: Online Shared World vs Local Single-Player */}
-          <div
-            className="grid grid-cols-2 max-w-xs bg-[#11151d] border border-[#8c7e66]/40 rounded-md p-1 gap-1"
-            role="tablist"
-            aria-label="プレイモード選択"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={selectedMode === 'online'}
-              data-testid="title-mode-online"
-              onClick={() => setSelectedMode('online')}
-              className={`min-h-[38px] py-1.5 px-3 text-xs sm:text-sm font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                selectedMode === 'online'
-                  ? 'bg-[#1d3448] text-[#e0f2fe] border border-[#38bdf8]/60'
-                  : 'text-[#b5ac9a] hover:text-[#f5ecd7]'
-              }`}
+          {/* Mode Card: Switcher + Primary CTA + Secondary Tools */}
+          <div className="abyss-panel rounded-lg p-3.5 sm:p-4 max-w-sm space-y-3.5">
+            <div
+              className="grid grid-cols-2 bg-[#0d1118] border border-[#8c7e66]/35 rounded-md p-1 gap-1"
+              role="tablist"
+              aria-label="プレイモード選択"
             >
-              オンライン共有
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={selectedMode === 'local'}
-              data-testid="title-mode-local"
-              onClick={() => setSelectedMode('local')}
-              className={`min-h-[38px] py-1.5 px-3 text-xs sm:text-sm font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
-                selectedMode === 'local'
-                  ? 'bg-[#2a2216] text-[#fde68a] border border-[#e2a94b]/60'
-                  : 'text-[#b5ac9a] hover:text-[#f5ecd7]'
-              }`}
-            >
-              ローカル単体
-            </button>
-          </div>
-
-          {selectedMode === 'online' ? (
-            <form onSubmit={handleOnlineJoin} className="space-y-3 max-w-xs">
-              <div className="space-y-1.5">
-                <div className="flex items-baseline justify-between gap-2">
-                  <label htmlFor="online-nickname" className="text-xs text-[#d6ceb9] font-medium">
-                    ニックネーム
-                  </label>
-                  <span className="text-[11px] font-mono-num text-[#7dd3fc]">
-                    {onlineProfile ? `profile: ${onlineProfile}` : '自動再接続トークン対応'}
-                  </span>
-                </div>
-                <input
-                  id="online-nickname"
-                  data-testid="online-nickname-input"
-                  type="text"
-                  maxLength={20}
-                  value={nicknameInput}
-                  onChange={(e) => {
-                    nicknameInitializedRef.current = true;
-                    setNicknameInput(e.target.value);
-                  }}
-                  placeholder="探索者名を入力 (空欄で自動)"
-                  className="w-full min-h-[44px] px-3 py-2 text-sm bg-[#0f131b] text-[#f5ecd7] placeholder-[#7d7669] border border-[#8c7e66]/50 rounded-md focus:outline-none focus:border-[#38bdf8]"
-                />
-              </div>
-
-              <button
-                type="submit"
-                data-testid="online-join-btn"
-                data-start="true"
-                className="w-full min-h-[48px] py-3.5 px-6 text-base font-bold tracking-wide text-[#08131d] bg-[#38bdf8] hover:bg-[#7dd3fc] active:translate-y-px transition-all rounded-md border border-[#bae6fd] shadow-lg cursor-pointer whitespace-nowrap"
-              >
-                共有ワールドへ参加
-              </button>
-
-              <p className="text-xs text-[#b5ac9a] leading-relaxed">
-                サーバー常駐SQLiteに地形と位置を自動保存。別タブに{' '}
-                <span className="font-mono-num text-[#d6ceb9]">?profile=sub</span>{' '}
-                を付けると2窓で同時接続できます。
-              </p>
-            </form>
-          ) : (
-            /* Local Single-Player Controls */
-            <div className="space-y-3">
               <button
                 type="button"
-                data-testid="local-start-btn"
-                data-start="true"
-                onClick={handlePrimaryStart}
-                className="w-full max-w-xs min-h-[48px] py-3.5 px-6 text-base font-bold tracking-wide text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] active:translate-y-px transition-all rounded-md border border-[#f8d794] shadow-lg cursor-pointer whitespace-nowrap"
+                role="tab"
+                aria-selected={selectedMode === 'online'}
+                data-testid="title-mode-online"
+                onClick={() => setSelectedMode('online')}
+                className={`min-h-[36px] py-1.5 px-3 text-xs sm:text-sm font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  selectedMode === 'online'
+                    ? 'bg-[#1d3448] text-[#e0f2fe] border border-[#38bdf8]/60'
+                    : 'text-[#b5ac9a] hover:text-[#f5ecd7]'
+                }`}
               >
-                {hasExistingSave ? '探索を再開する' : '探索を開始する'}
+                オンライン共有
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedMode === 'local'}
+                data-testid="title-mode-local"
+                onClick={() => setSelectedMode('local')}
+                className={`min-h-[36px] py-1.5 px-3 text-xs sm:text-sm font-semibold rounded transition-colors cursor-pointer whitespace-nowrap ${
+                  selectedMode === 'local'
+                    ? 'bg-[#2a2216] text-[#fde68a] border border-[#e2a94b]/60'
+                    : 'text-[#b5ac9a] hover:text-[#f5ecd7]'
+                }`}
+              >
+                ローカル単体
+              </button>
+            </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
+            {selectedMode === 'online' ? (
+              <form onSubmit={handleOnlineJoin} className="space-y-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <label htmlFor="online-nickname" className="text-xs text-[#d6ceb9] font-medium">
+                      ニックネーム
+                    </label>
+                    <span className="text-[10px] font-mono-num text-[#7dd3fc]">
+                      {onlineProfile ? `profile: ${onlineProfile}` : '自動再接続対応'}
+                    </span>
+                  </div>
+                  <input
+                    id="online-nickname"
+                    data-testid="online-nickname-input"
+                    type="text"
+                    maxLength={20}
+                    value={nicknameInput}
+                    onChange={(e) => {
+                      nicknameInitializedRef.current = true;
+                      setNicknameInput(e.target.value);
+                    }}
+                    placeholder="探索者名を入力 (空欄で自動)"
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-[#0b0f16] text-[#f5ecd7] placeholder-[#7d7669] border border-[#8c7e66]/45 rounded-md focus:outline-none focus:border-[#38bdf8]"
+                  />
+                </div>
+
                 <button
-                  type="button"
-                  onClick={() => setShowNewWorld((v) => !v)}
-                  className="min-h-[44px] py-2 px-4 text-sm font-medium text-[#e7e2d5] bg-[#1a1f29] hover:bg-[#242b38] border border-[#c89a4b]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  type="submit"
+                  data-testid="online-join-btn"
+                  data-start="true"
+                  className="w-full min-h-[46px] py-3 px-6 text-base font-bold tracking-wide text-[#08131d] bg-[#38bdf8] hover:bg-[#7dd3fc] active:translate-y-px transition-all rounded-md border border-[#bae6fd] shadow-lg cursor-pointer whitespace-nowrap"
                 >
-                  {showNewWorld ? 'シード設定を閉じる' : '新規ワールド生成'}
+                  共有ワールドへ参加
                 </button>
 
+                <p className="text-[11px] text-[#8f99a8] leading-relaxed border-t border-[#8c7e66]/20 pt-2">
+                  サーバー常駐SQLiteに自動保存。別タブに{' '}
+                  <span className="font-mono-num text-[#b8c4d4]">?profile=sub</span>{' '}
+                  で2窓同時接続できます。
+                </p>
+              </form>
+            ) : (
+              /* Local Single-Player Controls */
+              <div className="space-y-3">
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[44px] py-2 px-4 text-sm font-medium text-[#d1cbbd] bg-[#141820] hover:bg-[#1e2430] border border-[#8c7e66]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                  data-testid="local-start-btn"
+                  data-start="true"
+                  onClick={handlePrimaryStart}
+                  className="w-full min-h-[46px] py-3 px-6 text-base font-bold tracking-wide text-[#13110d] bg-[#e2a94b] hover:bg-[#f0be67] active:translate-y-px transition-all rounded-md border border-[#f8d794] shadow-lg cursor-pointer whitespace-nowrap"
                 >
-                  セーブ読込 (.gzip)
+                  {hasExistingSave ? '探索を再開する' : '探索を開始する'}
                 </button>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".gzip,.gz,.json"
-                  className="hidden"
-                  aria-label="セーブファイルを選択"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) onImportSave(file);
-                    e.target.value = '';
-                  }}
-                />
-              </div>
 
-              {showNewWorld && (
-                <div className="abyss-panel rounded-md p-4 max-w-xs space-y-3">
-                  <label className="block space-y-1.5">
-                    <span className="text-xs text-[#c2b8a3]">ワールドシード値</span>
-                    <div className="flex gap-2">
-                      <input
-                        type="number"
-                        value={seedInput}
-                        onChange={(e) => setSeedInput(e.target.value)}
-                        className="flex-1 px-3 py-1.5 text-sm font-mono-num bg-[#0e1117] text-[#f5ecd7] border border-[#8c7e66]/45 rounded focus:outline-none focus:border-[#e2a94b]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSeedInput(String(Math.floor(Math.random() * 89999999 + 10000000)))
-                        }
-                        className="px-2.5 py-1.5 text-xs text-[#d6ceb9] bg-[#1f2532] hover:bg-[#2a3142] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap"
-                      >
-                        乱数
-                      </button>
-                    </div>
-                  </label>
-                  {confirmNewWorld ? (
-                    <div
-                      data-testid="title-new-world-confirm"
-                      className="p-2.5 rounded bg-[#2a1414] border border-[#ef4444]/60 space-y-2"
-                    >
-                      <p className="text-xs text-[#fecaca]">
-                        既存セーブを上書きして新規ワールドを作成しますか？
-                      </p>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmNewWorld(false)}
-                          className="py-1.5 px-2 text-xs font-medium text-[#d6ceb9] bg-[#1a202b] hover:bg-[#242c3b] rounded cursor-pointer"
-                        >
-                          キャンセル
-                        </button>
-                        <button
-                          type="button"
-                          onClick={executeCreateNew}
-                          className="py-1.5 px-2 text-xs font-bold text-white bg-[#dc2626] hover:bg-[#ef4444] rounded cursor-pointer"
-                        >
-                          上書き作成
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
+                <div className="space-y-1.5 pt-2 border-t border-[#c89a4b]/20">
+                  <div className="abyss-section-label">ワールドツール</div>
+                  <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={handleCreateNew}
-                      className="w-full py-2 px-4 text-sm font-semibold text-[#f5ecd7] bg-[#2a394a] hover:bg-[#35495e] border border-[#38bdf8]/45 rounded cursor-pointer whitespace-nowrap"
+                      onClick={() => setShowNewWorld((v) => !v)}
+                      className="min-h-[38px] py-1.5 px-2.5 text-xs font-medium text-[#e7e2d5] bg-[#1a1f29] hover:bg-[#242b38] border border-[#c89a4b]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      このシードで新規作成
+                      {showNewWorld ? 'シード設定を閉じる' : '新規ワールド生成'}
                     </button>
-                  )}
+
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[38px] py-1.5 px-2.5 text-xs font-medium text-[#d1cbbd] bg-[#141820] hover:bg-[#1e2430] border border-[#8c7e66]/35 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      セーブ読込 (.gzip)
+                    </button>
+                  </div>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".gzip,.gz,.json"
+                    className="hidden"
+                    aria-label="セーブファイルを選択"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) onImportSave(file);
+                      e.target.value = '';
+                    }}
+                  />
                 </div>
-              )}
-            </div>
-          )}
+
+                {showNewWorld && (
+                  <div className="abyss-panel-subtle rounded-md p-3 space-y-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-xs text-[#c2b8a3]">ワールドシード値</span>
+                      <div className="flex gap-2">
+                        <input
+                          type="number"
+                          value={seedInput}
+                          onChange={(e) => setSeedInput(e.target.value)}
+                          className="flex-1 px-2.5 py-1.5 text-sm font-mono-num bg-[#0b0e14] text-[#f5ecd7] border border-[#8c7e66]/45 rounded focus:outline-none focus:border-[#e2a94b]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSeedInput(String(Math.floor(Math.random() * 89999999 + 10000000)))
+                          }
+                          className="px-2.5 py-1.5 text-xs text-[#d6ceb9] bg-[#1f2532] hover:bg-[#2a3142] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap"
+                        >
+                          乱数
+                        </button>
+                      </div>
+                    </label>
+                    {confirmNewWorld ? (
+                      <div
+                        data-testid="title-new-world-confirm"
+                        className="p-2.5 rounded bg-[#2a1414] border border-[#ef4444]/60 space-y-2"
+                      >
+                        <p className="text-xs text-[#fecaca]">
+                          既存セーブを上書きして新規ワールドを作成しますか？
+                        </p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmNewWorld(false)}
+                            className="py-1.5 px-2 text-xs font-medium text-[#d6ceb9] bg-[#1a202b] hover:bg-[#242c3b] rounded cursor-pointer"
+                          >
+                            キャンセル
+                          </button>
+                          <button
+                            type="button"
+                            onClick={executeCreateNew}
+                            className="py-1.5 px-2 text-xs font-bold text-white bg-[#dc2626] hover:bg-[#ef4444] rounded cursor-pointer"
+                          >
+                            上書き作成
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCreateNew}
+                        className="w-full py-2 px-4 text-xs font-semibold text-[#f5ecd7] bg-[#2a394a] hover:bg-[#35495e] border border-[#38bdf8]/45 rounded cursor-pointer whitespace-nowrap"
+                      >
+                        このシードで新規作成
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

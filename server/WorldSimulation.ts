@@ -510,6 +510,9 @@ function isUntilCooldownActive(nowMs: number, untilMs: number, durationMs: numbe
   return remaining > 0 && remaining <= Math.max(durationMs, 1);
 }
 
+const ALWAYS_OPEN_DOOR = (): boolean => true;
+const EMPTY_REMOTE_PLAYERS: RemotePlayerSnapshot[] = [];
+
 /**
  * Authoritative 20Hz world simulation managing chunk streaming, collision-verified
  * player movement, mining/placement mutations, wall regeneration, dirty-set autosave,
@@ -523,6 +526,10 @@ export class WorldSimulation {
   public readonly combat: OnlineCombatSystem;
 
   private readonly chunks = new Map<string, LoadedChunkEntry>();
+  private lastChunkCx = Number.NaN;
+  private lastChunkCy = Number.NaN;
+  private lastChunkRef: LoadedChunkEntry | null = null;
+  private readonly tileLookupBound = (tx: number, ty: number): number => this.getTile(tx, ty);
   private readonly dirtyChunks = new Set<string>();
   private readonly chests = new Map<string, ChestEntity>();
   private readonly chestsByChunk = new Map<string, Set<string>>();
@@ -548,6 +555,12 @@ export class WorldSimulation {
   private lastAutoSaveMs = this.clockOriginWallMs;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private consecutiveTickErrors = 0;
+
+  private invalidateChunkLookupCache(): void {
+    this.lastChunkCx = Number.NaN;
+    this.lastChunkCy = Number.NaN;
+    this.lastChunkRef = null;
+  }
 
   private markMetaDirty(...keys: WorldMetaKey[]): void {
     for (const key of keys) {
@@ -961,6 +974,9 @@ export class WorldSimulation {
       lastUnreferencedAt: null,
     };
     this.chunks.set(key, entry);
+    this.lastChunkCx = cx;
+    this.lastChunkCy = cy;
+    this.lastChunkRef = entry;
 
     const savedContainers = this.repo.loadContainersInChunk(cx, cy);
     for (const rec of savedContainers) {
@@ -1024,21 +1040,49 @@ export class WorldSimulation {
   public getTile(tx: number, ty: number): number {
     const cx = serverChunkCoord(tx);
     const cy = serverChunkCoord(ty);
-    const chunk = this.ensureChunkLoaded(cx, cy);
+    let chunk =
+      cx === this.lastChunkCx && cy === this.lastChunkCy && this.lastChunkRef
+        ? this.lastChunkRef
+        : undefined;
+    if (!chunk) {
+      chunk = this.ensureChunkLoaded(cx, cy);
+      this.lastChunkCx = cx;
+      this.lastChunkCy = cy;
+      this.lastChunkRef = chunk;
+    }
     return chunk.cells[serverLocalIndex(serverLocalCoord(tx), serverLocalCoord(ty))];
   }
 
   public getLoadedTileFast(tx: number, ty: number): number {
-    const key = serverChunkKey(serverChunkCoord(tx), serverChunkCoord(ty));
-    const chunk = this.chunks.get(key);
-    if (!chunk) return 0;
+    const cx = serverChunkCoord(tx);
+    const cy = serverChunkCoord(ty);
+    let chunk =
+      cx === this.lastChunkCx && cy === this.lastChunkCy && this.lastChunkRef
+        ? this.lastChunkRef
+        : undefined;
+    if (!chunk) {
+      chunk = this.chunks.get(serverChunkKey(cx, cy));
+      if (!chunk) return 0;
+      this.lastChunkCx = cx;
+      this.lastChunkCy = cy;
+      this.lastChunkRef = chunk;
+    }
     return chunk.cells[serverLocalIndex(serverLocalCoord(tx), serverLocalCoord(ty))];
   }
 
   public setTile(tx: number, ty: number, cell: number): void {
     const cx = serverChunkCoord(tx);
     const cy = serverChunkCoord(ty);
-    const chunk = this.ensureChunkLoaded(cx, cy);
+    let chunk =
+      cx === this.lastChunkCx && cy === this.lastChunkCy && this.lastChunkRef
+        ? this.lastChunkRef
+        : undefined;
+    if (!chunk) {
+      chunk = this.ensureChunkLoaded(cx, cy);
+      this.lastChunkCx = cx;
+      this.lastChunkCy = cy;
+      this.lastChunkRef = chunk;
+    }
     chunk.cells[serverLocalIndex(serverLocalCoord(tx), serverLocalCoord(ty))] = cell >>> 0;
     this.dirtyChunks.add(chunk.key);
   }
@@ -2717,8 +2761,6 @@ export class WorldSimulation {
     }
 
     // 1. Process player inputs with strict movement dt credit budget (C-3) & lava hazards (H-1)
-    const tileLookup = (tx: number, ty: number) => this.getTile(tx, ty);
-
     for (const runtime of this.players.values()) {
       if (runtime.dashCooldownSec > 0) {
         runtime.dashCooldownSec = Math.max(0, runtime.dashCooldownSec - SERVER_TICK_DT);
@@ -2831,9 +2873,9 @@ export class WorldSimulation {
             prevX,
             prevY,
             { moveX, moveY, dt: stepDt, speed },
-            tileLookup,
+            this.tileLookupBound,
             ONLINE_PLAYER_RADIUS,
-            () => true,
+            ALWAYS_OPEN_DOOR,
           );
           runtime.record.x = res.x;
           runtime.record.y = res.y;
@@ -2860,9 +2902,9 @@ export class WorldSimulation {
               dt: dashDt,
               speed: basePlayerSpeed * ONLINE_DASH_SPEED_MULTIPLIER,
             },
-            tileLookup,
+            this.tileLookupBound,
             ONLINE_PLAYER_RADIUS,
-            () => true,
+            ALWAYS_OPEN_DOOR,
           );
           runtime.record.x = res.x;
           runtime.record.y = res.y;
@@ -2973,32 +3015,37 @@ export class WorldSimulation {
       }
 
       const aoiBuckets = this.combat.buildAoiSnapshotBuckets();
-      const allRemoteSnapshots: RemotePlayerSnapshot[] = [];
-      for (const other of this.players.values()) {
-        allRemoteSnapshots.push({
-          playerId: other.record.playerId,
-          nickname: other.record.nickname,
-          color: other.color,
-          x: other.record.x,
-          y: other.record.y,
-          facingX: other.facingX,
-          facingY: other.facingY,
-          swinging: other.swingUntilMs > nowMs,
-          dashing: other.dashActiveSec > 0,
-          blocking: other.blocking,
-          dead: other.record.hp <= 0,
-          appearance: other.cachedAppearance,
-        });
+      let playersByChunk: Map<string, RemotePlayerSnapshot[]> | null = null;
+      if (onlineCount > 1) {
+        const allRemoteSnapshots: RemotePlayerSnapshot[] = [];
+        for (const other of this.players.values()) {
+          allRemoteSnapshots.push({
+            playerId: other.record.playerId,
+            nickname: other.record.nickname,
+            color: other.color,
+            x: other.record.x,
+            y: other.record.y,
+            facingX: other.facingX,
+            facingY: other.facingY,
+            swinging: other.swingUntilMs > nowMs,
+            dashing: other.dashActiveSec > 0,
+            blocking: other.blocking,
+            dead: other.record.hp <= 0,
+            appearance: other.cachedAppearance,
+          });
+        }
+        playersByChunk = buildChunkSpatialBuckets(allRemoteSnapshots);
       }
-      const playersByChunk = buildChunkSpatialBuckets(allRemoteSnapshots);
 
       for (const viewer of this.players.values()) {
         const subscribedKeys = this.projector.getPlayerSubscribedKeys(viewer.record.playerId);
-        const visibleRemotes = collectSubscribedFromChunkBuckets(
-          playersByChunk,
-          subscribedKeys,
-          (other) => other.playerId === viewer.record.playerId,
-        );
+        const visibleRemotes = playersByChunk
+          ? collectSubscribedFromChunkBuckets(
+              playersByChunk,
+              subscribedKeys,
+              (other) => other.playerId === viewer.record.playerId,
+            )
+          : EMPTY_REMOTE_PLAYERS;
 
         const viewerEnemies = [];
         const viewerProjectiles = [];
@@ -3422,8 +3469,11 @@ export class WorldSimulation {
     for (const dirId of unloadedDirIds) {
       this.unindexTileDir(dirId);
     }
-    for (const c of candidates) {
-      this.chunks.delete(c.key);
+    if (candidates.length > 0) {
+      for (const c of candidates) {
+        this.chunks.delete(c.key);
+      }
+      this.invalidateChunkLookupCache();
     }
     return candidates.length;
   }

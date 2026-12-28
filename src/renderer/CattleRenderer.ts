@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getCattleSpeciesDef } from '../data/registry';
+import { dampAngle, dampScalar } from '../simulation/CharacterMotion';
 import { ActiveBomb, CattleColorGene, CattleEntity } from '../types/entity';
 
 interface CattleVisual {
@@ -10,6 +11,10 @@ interface CattleVisual {
   speciesId: string;
   colorGene: CattleColorGene;
   bobPhase: number;
+  renderX: number;
+  renderY: number;
+  renderYaw: number;
+  smoothSpeed: number;
 }
 
 function hashIdToPhase(id: string): number {
@@ -39,6 +44,10 @@ function getGeneTint(gene: CattleColorGene): number | null {
 export class CattleRenderer {
   private scene: THREE.Scene;
   private cattleVisuals = new Map<string, CattleVisual>();
+  private matPool = new Map<
+    string,
+    { bodyMat: THREE.MeshStandardMaterial; accentMat: THREE.MeshStandardMaterial }
+  >();
   private bombVisuals = new Map<number, BombVisual>();
   private activeCattleIds = new Set<string>();
   private activeBombIds = new Set<number>();
@@ -67,19 +76,18 @@ export class CattleRenderer {
     });
   }
 
-  private buildCattleVisual(c: CattleEntity): CattleVisual {
-    const sp = getCattleSpeciesDef(c.speciesId);
-    const geneTint = getGeneTint(c.colorGene);
+  private getOrCreateMaterials(
+    speciesId: string,
+    colorGene: CattleColorGene,
+  ): { bodyMat: THREE.MeshStandardMaterial; accentMat: THREE.MeshStandardMaterial } {
+    const key = `${speciesId}:${colorGene}`;
+    let entry = this.matPool.get(key);
+    if (entry) return entry;
+
+    const sp = getCattleSpeciesDef(speciesId);
+    const geneTint = getGeneTint(colorGene);
     const primaryColor = geneTint ?? new THREE.Color(sp?.primaryHex ?? '#e2d4c0').getHex();
     const accentColor = new THREE.Color(sp?.accentHex ?? '#8c5a3c').getHex();
-
-    const root = new THREE.Group();
-    const shadow = new THREE.Mesh(this.shadowGeo, this.shadowMat);
-    shadow.position.y = 0.018;
-    root.add(shadow);
-
-    const body = new THREE.Group();
-    root.add(body);
 
     const bodyMat = new THREE.MeshStandardMaterial({
       color: primaryColor,
@@ -92,6 +100,22 @@ export class CattleRenderer {
       color: accentColor,
       roughness: 0.65,
     });
+    entry = { bodyMat, accentMat };
+    this.matPool.set(key, entry);
+    return entry;
+  }
+
+  private buildCattleVisual(c: CattleEntity): CattleVisual {
+    const sp = getCattleSpeciesDef(c.speciesId);
+    const { bodyMat, accentMat } = this.getOrCreateMaterials(c.speciesId, c.colorGene);
+
+    const root = new THREE.Group();
+    const shadow = new THREE.Mesh(this.shadowGeo, this.shadowMat);
+    shadow.position.y = 0.018;
+    root.add(shadow);
+
+    const body = new THREE.Group();
+    root.add(body);
 
     const torso = new THREE.Mesh(this.bodyGeo, bodyMat);
     torso.position.y = 0.28;
@@ -138,21 +162,24 @@ export class CattleRenderer {
       speciesId: c.speciesId,
       colorGene: c.colorGene,
       bobPhase: hashIdToPhase(c.id),
+      renderX: c.x,
+      renderY: c.y,
+      renderYaw: Math.atan2(Math.cos(c.wanderAngle), Math.sin(c.wanderAngle)),
+      smoothSpeed: 0,
     };
   }
 
-  public syncCattle(cattle: CattleEntity[], elapsedSec: number): void {
+  public syncCattle(cattle: CattleEntity[], elapsedSec: number, dt = 1 / 60): void {
     if (cattle.length === 0 && this.cattleVisuals.size === 0) return;
     const active = this.activeCattleIds;
     active.clear();
+    const safeDt = Math.max(0.001, dt);
 
     for (const c of cattle) {
       active.add(c.id);
       let vis = this.cattleVisuals.get(c.id);
       if (vis && (vis.speciesId !== c.speciesId || vis.colorGene !== c.colorGene)) {
         this.scene.remove(vis.root);
-        vis.bodyMat.dispose();
-        vis.accentMat.dispose();
         vis = undefined;
       }
       if (!vis) {
@@ -160,18 +187,38 @@ export class CattleRenderer {
         this.cattleVisuals.set(c.id, vis);
       }
 
-      vis.root.position.set(c.x, 0, c.y);
-      const scale = c.isBaby ? 0.58 : 0.96;
-      vis.body.scale.setScalar(scale);
-      vis.body.position.y = Math.abs(Math.sin(elapsedSec * 3.8 + vis.bobPhase)) * 0.05;
-      vis.body.rotation.y = Math.atan2(Math.cos(c.wanderAngle), Math.sin(c.wanderAngle));
+      const prevX = vis.renderX;
+      const prevY = vis.renderY;
+      if (Math.hypot(c.x - vis.renderX, c.y - vis.renderY) > 4) {
+        vis.renderX = c.x;
+        vis.renderY = c.y;
+        vis.smoothSpeed = 0;
+      } else {
+        vis.renderX = dampScalar(vis.renderX, c.x, 14, safeDt);
+        vis.renderY = dampScalar(vis.renderY, c.y, 14, safeDt);
+        const instSpeed = Math.hypot(vis.renderX - prevX, vis.renderY - prevY) / safeDt;
+        vis.smoothSpeed = dampScalar(vis.smoothSpeed, instSpeed, 10, safeDt);
+      }
+
+      const targetYaw = Math.atan2(Math.cos(c.wanderAngle), Math.sin(c.wanderAngle));
+      vis.renderYaw = dampAngle(vis.renderYaw, targetYaw, 10, safeDt).angle;
+
+      const moveBlend = Math.min(1, vis.smoothSpeed / 1.8);
+      const walkBob = Math.abs(Math.sin(elapsedSec * 5.2 + vis.bobPhase)) * 0.055 * moveBlend;
+      const idleBreath = Math.sin(elapsedSec * 2.2 + vis.bobPhase) * 0.015 * (1 - moveBlend);
+      const waddleRoll = Math.sin(elapsedSec * 5.2 + vis.bobPhase) * 0.065 * moveBlend;
+
+      vis.root.position.set(vis.renderX, 0, vis.renderY);
+      const baseScale = c.isBaby ? 0.58 : 0.96;
+      const breathScale = 1 + idleBreath;
+      vis.body.scale.set(baseScale / breathScale, baseScale * breathScale, baseScale);
+      vis.body.position.y = walkBob;
+      vis.body.rotation.set(0, vis.renderYaw, waddleRoll);
     }
 
     for (const [id, vis] of this.cattleVisuals.entries()) {
       if (!active.has(id)) {
         this.scene.remove(vis.root);
-        vis.bodyMat.dispose();
-        vis.accentMat.dispose();
         this.cattleVisuals.delete(id);
       }
     }
@@ -237,10 +284,13 @@ export class CattleRenderer {
   public dispose(): void {
     for (const vis of this.cattleVisuals.values()) {
       this.scene.remove(vis.root);
-      vis.bodyMat.dispose();
-      vis.accentMat.dispose();
     }
     this.cattleVisuals.clear();
+    for (const entry of this.matPool.values()) {
+      entry.bodyMat.dispose();
+      entry.accentMat.dispose();
+    }
+    this.matPool.clear();
     for (const vis of this.bombVisuals.values()) {
       this.scene.remove(vis.root);
       vis.sphereMat.dispose();

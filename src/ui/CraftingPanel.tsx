@@ -132,19 +132,18 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.78)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="craft-modal-title"
       ref={dialogRef}
       tabIndex={-1}
     >
-      <div className="abyss-panel rounded-lg w-full max-w-4xl p-5 space-y-4 max-h-[90vh] flex flex-col">
+      <div className="abyss-panel rounded-lg w-full max-w-4xl p-4 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[92dvh] flex flex-col">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#c89a4b]/25 pb-3">
-          <div className="space-y-1">
-            <h2 id="craft-modal-title" className="font-display text-xl font-bold text-[#f5ecd7]">
+        <div className="flex items-start justify-between gap-3 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
+          <div className="space-y-0.5 min-w-0">
+            <h2 id="craft-modal-title" className="font-display text-lg sm:text-xl font-bold text-[#f5ecd7]">
               {stationHeader}
             </h2>
             <p className="text-xs text-[#b5ac9a]">
@@ -168,9 +167,10 @@ export const CraftingPanel: React.FC<CraftingPanelProps> = React.memo(({
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap shrink-0"
+            className="abyss-btn-close cursor-pointer whitespace-nowrap shrink-0"
           >
-            閉じる (Esc)
+            <span>閉じる</span>
+            <span className="abyss-kbd">Esc</span>
           </button>
         </div>
 

@@ -31,10 +31,6 @@ interface DynamicInstancedPool {
 }
 
 const _mat4 = new THREE.Matrix4();
-const _pos = new THREE.Vector3();
-const _quat = new THREE.Quaternion();
-const _scale = new THREE.Vector3(1, 1, 1);
-const _upAxis = new THREE.Vector3(0, 1, 0);
 
 function dirToYaw(dir: Direction): number {
   // Direction: 0=North(-Z), 1=East(+X), 2=South(+Z), 3=West(-X)
@@ -171,6 +167,7 @@ export class AutomationRenderer {
   private conveyorCleatPools: DynamicInstancedPool[] = [];
   private lastWireFingerprint = '';
   private lastConveyorFingerprint = '';
+  private lastSyncedVisualVersion = -1;
   private cachedConveyors: { wx: number; wz: number; sinY: number; cosY: number; yaw: number }[] = [];
   private hasActivePools = false;
 
@@ -583,6 +580,7 @@ export class AutomationRenderer {
     boulders: Map<string, OreBoulderEntity>,
     elapsedSec: number,
     dt: number,
+    visualVersion?: number,
   ): void {
     // Zero-cost fast path when no automation or ore boulders exist
     if (
@@ -592,6 +590,7 @@ export class AutomationRenderer {
       this.boulderVisuals.size === 0 &&
       !this.hasActivePools
     ) {
+      this.lastSyncedVisualVersion = visualVersion ?? -1;
       return;
     }
 
@@ -614,22 +613,33 @@ export class AutomationRenderer {
       this.conveyorCleatPools = [this.conveyorCleatPool];
     }
 
-    const wireFingerprint = this.computeWireFingerprint(devices);
-    const rebuildWires = wireFingerprint !== this.lastWireFingerprint;
-    if (rebuildWires) {
-      this.lastWireFingerprint = wireFingerprint;
-      for (let i = 0; i < this.wirePools.length; i++) {
-        this.wirePools[i].count = 0;
+    const skipFingerprints =
+      visualVersion !== undefined &&
+      visualVersion === this.lastSyncedVisualVersion &&
+      this.lastWireFingerprint !== '';
+    let rebuildWires = false;
+    let rebuildConveyors = false;
+    if (!skipFingerprints) {
+      const wireFingerprint = this.computeWireFingerprint(devices);
+      rebuildWires = wireFingerprint !== this.lastWireFingerprint;
+      if (rebuildWires) {
+        this.lastWireFingerprint = wireFingerprint;
+        for (let i = 0; i < this.wirePools.length; i++) {
+          this.wirePools[i].count = 0;
+        }
       }
-    }
 
-    const conveyorFingerprint = this.computeConveyorFingerprint(devices);
-    const rebuildConveyors = conveyorFingerprint !== this.lastConveyorFingerprint;
-    if (rebuildConveyors) {
-      this.lastConveyorFingerprint = conveyorFingerprint;
-      this.cachedConveyors.length = 0;
-      for (let i = 0; i < this.conveyorStaticPools.length; i++) {
-        this.conveyorStaticPools[i].count = 0;
+      const conveyorFingerprint = this.computeConveyorFingerprint(devices);
+      rebuildConveyors = conveyorFingerprint !== this.lastConveyorFingerprint;
+      if (rebuildConveyors) {
+        this.lastConveyorFingerprint = conveyorFingerprint;
+        this.cachedConveyors.length = 0;
+        for (let i = 0; i < this.conveyorStaticPools.length; i++) {
+          this.conveyorStaticPools[i].count = 0;
+        }
+      }
+      if (visualVersion !== undefined) {
+        this.lastSyncedVisualVersion = visualVersion;
       }
     }
     this.conveyorCleatPool.count = 0;
@@ -642,6 +652,19 @@ export class AutomationRenderer {
 
     const cleatOffset = (elapsedSec * 2.0) % 1;
     this.activeDevKeys.clear();
+    const m = _mat4.elements;
+    const writeIdentityAt = (x: number, y: number, z: number): void => {
+      m[0] = 1; m[1] = 0; m[2] = 0; m[3] = 0;
+      m[4] = 0; m[5] = 1; m[6] = 0; m[7] = 0;
+      m[8] = 0; m[9] = 0; m[10] = 1; m[11] = 0;
+      m[12] = x; m[13] = y; m[14] = z; m[15] = 1;
+    };
+    const writeYawAt = (x: number, y: number, z: number, cosY: number, sinY: number): void => {
+      m[0] = cosY; m[1] = 0; m[2] = -sinY; m[3] = 0;
+      m[4] = 0; m[5] = 1; m[6] = 0; m[7] = 0;
+      m[8] = sinY; m[9] = 0; m[10] = cosY; m[11] = 0;
+      m[12] = x; m[13] = y; m[14] = z; m[15] = 1;
+    };
 
     // 1. Sync automation devices (wires cached by fingerprint; conveyors animated in InstancedMesh pools)
     for (const dev of devices.values()) {
@@ -653,49 +676,38 @@ export class AutomationRenderer {
       if (dev.kind === 'wire') {
         if (!rebuildWires) continue;
         const tier: PowerTier = !powered ? 'off' : powerFactor >= 0.65 ? 'on' : 'weak';
-        _quat.identity();
-        _pos.set(wx, 0.035, wz);
-        _mat4.compose(_pos, _quat, _scale);
+        writeIdentityAt(wx, 0.035, wz);
         this.pushInstance(this.wireHubBasePool, _mat4);
 
-        _pos.set(wx, 0.048, wz);
-        _mat4.compose(_pos, _quat, _scale);
+        writeIdentityAt(wx, 0.048, wz);
         this.pushInstance(this.wireHubCorePools[tier], _mat4);
 
         // North (-Z)
         if (devices.has(`${dev.tx},${dev.ty - 1}`)) {
-          _pos.set(wx, 0.02, wz - 0.25);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx, 0.02, wz - 0.25);
           this.pushInstance(this.wireSleeveZPool, _mat4);
-          _pos.set(wx, 0.042, wz - 0.25);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx, 0.042, wz - 0.25);
           this.pushInstance(this.wireArmZPools[tier], _mat4);
         }
         // East (+X)
         if (devices.has(`${dev.tx + 1},${dev.ty}`)) {
-          _pos.set(wx + 0.25, 0.02, wz);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx + 0.25, 0.02, wz);
           this.pushInstance(this.wireSleeveXPool, _mat4);
-          _pos.set(wx + 0.25, 0.042, wz);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx + 0.25, 0.042, wz);
           this.pushInstance(this.wireArmXPools[tier], _mat4);
         }
         // South (+Z)
         if (devices.has(`${dev.tx},${dev.ty + 1}`)) {
-          _pos.set(wx, 0.02, wz + 0.25);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx, 0.02, wz + 0.25);
           this.pushInstance(this.wireSleeveZPool, _mat4);
-          _pos.set(wx, 0.042, wz + 0.25);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx, 0.042, wz + 0.25);
           this.pushInstance(this.wireArmZPools[tier], _mat4);
         }
         // West (-X)
         if (devices.has(`${dev.tx - 1},${dev.ty}`)) {
-          _pos.set(wx - 0.25, 0.02, wz);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx - 0.25, 0.02, wz);
           this.pushInstance(this.wireSleeveXPool, _mat4);
-          _pos.set(wx - 0.25, 0.042, wz);
-          _mat4.compose(_pos, _quat, _scale);
+          writeIdentityAt(wx - 0.25, 0.042, wz);
           this.pushInstance(this.wireArmXPools[tier], _mat4);
         }
         continue;
@@ -704,22 +716,18 @@ export class AutomationRenderer {
       if (dev.kind === 'conveyor') {
         if (!rebuildConveyors) continue;
         const yaw = dirToYaw(dev.dir);
-        _quat.setFromAxisAngle(_upAxis, yaw);
         const cosY = Math.cos(yaw);
         const sinY = Math.sin(yaw);
 
         // Bed
-        _pos.set(wx, 0.04, wz);
-        _mat4.compose(_pos, _quat, _scale);
+        writeYawAt(wx, 0.04, wz, cosY, sinY);
         this.pushInstance(this.conveyorBedPool, _mat4);
 
         // Left & right rails (local x = +-0.44)
-        _pos.set(wx - 0.44 * cosY, 0.07, wz + 0.44 * sinY);
-        _mat4.compose(_pos, _quat, _scale);
+        writeYawAt(wx - 0.44 * cosY, 0.07, wz + 0.44 * sinY, cosY, sinY);
         this.pushInstance(this.conveyorRailPool, _mat4);
 
-        _pos.set(wx + 0.44 * cosY, 0.07, wz - 0.44 * sinY);
-        _mat4.compose(_pos, _quat, _scale);
+        writeYawAt(wx + 0.44 * cosY, 0.07, wz - 0.44 * sinY, cosY, sinY);
         this.pushInstance(this.conveyorRailPool, _mat4);
 
         this.cachedConveyors.push({ wx, wz, sinY, cosY, yaw });
@@ -799,11 +807,9 @@ export class AutomationRenderer {
     // Animate conveyor cleats from cached conveyor transforms only
     for (let c = 0; c < this.cachedConveyors.length; c++) {
       const conv = this.cachedConveyors[c];
-      _quat.setFromAxisAngle(_upAxis, conv.yaw);
       for (let i = 0; i < 3; i++) {
         const lz = -0.45 + (((i / 3 + cleatOffset) % 1) * 0.9);
-        _pos.set(conv.wx + lz * conv.sinY, 0.095, conv.wz + lz * conv.cosY);
-        _mat4.compose(_pos, _quat, _scale);
+        writeYawAt(conv.wx + lz * conv.sinY, 0.095, conv.wz + lz * conv.cosY, conv.cosY, conv.sinY);
         this.pushInstance(this.conveyorCleatPool, _mat4);
       }
     }
@@ -883,6 +889,7 @@ export class AutomationRenderer {
     this.cachedConveyors = [];
     this.lastWireFingerprint = '';
     this.lastConveyorFingerprint = '';
+    this.lastSyncedVisualVersion = -1;
     this.hasActivePools = false;
 
     for (const mat of this.deviceMatPool.values()) {

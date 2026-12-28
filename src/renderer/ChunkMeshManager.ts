@@ -19,6 +19,16 @@ const SECTOR_SIZE = 16; // 4x4 frustum-culled GPU sectors per 64x64 logical chun
 const SECTORS_PER_AXIS = CHUNK_SIZE / SECTOR_SIZE;
 const SECTOR_TILES = SECTOR_SIZE * SECTOR_SIZE;
 
+export const GROUND_FX_NORMAL = 0;
+export const GROUND_FX_WATER = 1;
+export const GROUND_FX_LAVA = 2;
+export const GROUND_FX_CRYSTAL = 3;
+export const GROUND_FX_VOID = 4;
+
+export function packGroundTileFx(edgeMask: number, surfaceType: number): number {
+  return (edgeMask & 15) + ((surfaceType & 7) << 4);
+}
+
 interface FlameEntry {
   mesh: THREE.Object3D;
   halo?: THREE.Mesh;
@@ -29,11 +39,12 @@ interface FlameEntry {
 
 interface SectorVisual {
   group: THREE.Group;
+  centerX: number;
+  centerZ: number;
   groundMesh: THREE.InstancedMesh;
   gUvTop: Float32Array;
-  gUvFront: Float32Array;
-  gUvOverlay: Float32Array;
   gEmissive: Float32Array;
+  gTileFx: Float32Array;
   wallMesh: THREE.InstancedMesh;
   wUvTop: Float32Array;
   wUvFront: Float32Array;
@@ -52,10 +63,27 @@ interface ChunkVisual {
 }
 
 const WALL_HEIGHT = 0.86;
-const _mat4 = new THREE.Matrix4();
-const _pos = new THREE.Vector3();
-const _quat = new THREE.Quaternion();
-const _scale = new THREE.Vector3(1, 1, 1);
+
+function initIdentityInstanceMatrices(mesh: THREE.InstancedMesh, count: number): void {
+  const arr = mesh.instanceMatrix.array;
+  arr.fill(0);
+  for (let i = 0; i < count; i++) {
+    const off = i * 16;
+    arr[off] = 1;
+    arr[off + 5] = 1;
+    arr[off + 10] = 1;
+    arr[off + 15] = 1;
+  }
+}
+
+function freezeStaticProp(obj: THREE.Object3D): void {
+  if (obj.name === 'torch_flame' || obj.name === 'ground_halo') return;
+  obj.updateMatrix();
+  obj.matrixAutoUpdate = false;
+  for (let i = 0; i < obj.children.length; i++) {
+    freezeStaticProp(obj.children[i]);
+  }
+}
 
 /**
  * Renders 64x64 logical chunks using frustum-culled 16x16 InstancedMesh sectors
@@ -137,6 +165,9 @@ export class ChunkMeshManager {
 
   private atlas: ProceduralAtlasBundle;
   private lighting: LightingSystem;
+  private uFogColor = { value: new THREE.Color(0x070911) };
+  private uFogDensity = { value: 0.019 };
+  private uFocusPos = { value: new THREE.Vector2(0.5, 0.5) };
 
   constructor(
     atlas: ProceduralAtlasBundle,
@@ -278,6 +309,17 @@ export class ChunkMeshManager {
     });
   }
 
+  public setAtmosphere(
+    fogColor: THREE.Color,
+    fogDensity: number,
+    focusX: number,
+    focusZ: number,
+  ): void {
+    this.uFogColor.value.copy(fogColor);
+    this.uFogDensity.value = fogDensity;
+    this.uFocusPos.value.set(focusX, focusZ);
+  }
+
   private createTileShaderMaterial(isWall: boolean): THREE.ShaderMaterial {
     return new THREE.ShaderMaterial({
       uniforms: {
@@ -286,17 +328,18 @@ export class ChunkMeshManager {
         uLightOrigin: this.lighting.uniforms.uLightOrigin,
         uLightSize: this.lighting.uniforms.uLightSize,
         uTime: this.lighting.uniforms.uTime,
+        uFogColor: this.uFogColor,
+        uFogDensity: this.uFogDensity,
+        uFocusPos: this.uFocusPos,
       },
       vertexShader: /* glsl */ `
         attribute vec4 aUvTop;
-        attribute vec4 aUvFront;
-        attribute vec4 aUvOverlay;
+        ${isWall ? 'attribute vec4 aUvFront;\n        attribute vec4 aUvOverlay;' : 'attribute float aTileFx;'}
         attribute float aEmissive;
 
         varying vec2 vLocalUv;
         varying vec4 vUvTop;
-        varying vec4 vUvFront;
-        varying vec4 vUvOverlay;
+        ${isWall ? 'varying vec4 vUvFront;\n        varying vec4 vUvOverlay;' : 'varying float vTileFx;'}
         varying vec3 vWorldPos;
         varying vec3 vNormal;
         varying float vEmissive;
@@ -304,8 +347,7 @@ export class ChunkMeshManager {
         void main() {
           vLocalUv = uv;
           vUvTop = aUvTop;
-          vUvFront = aUvFront;
-          vUvOverlay = aUvOverlay;
+          ${isWall ? 'vUvFront = aUvFront;\n          vUvOverlay = aUvOverlay;' : 'vTileFx = aTileFx;'}
           vEmissive = aEmissive;
           vNormal = normal;
           vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
@@ -319,23 +361,61 @@ export class ChunkMeshManager {
         uniform vec2 uLightOrigin;
         uniform float uLightSize;
         uniform float uTime;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec2 uFocusPos;
 
         varying vec2 vLocalUv;
         varying vec4 vUvTop;
-        varying vec4 vUvFront;
-        varying vec4 vUvOverlay;
+        ${isWall ? 'varying vec4 vUvFront;\n        varying vec4 vUvOverlay;' : 'varying float vTileFx;'}
         varying vec3 vWorldPos;
         varying vec3 vNormal;
         varying float vEmissive;
 
         void main() {
-          bool isTopFace = ${isWall ? 'vNormal.y > 0.5' : 'true'};
+          ${
+            isWall
+              ? `bool isTopFace = vNormal.y > 0.5;
           vec4 rect = isTopFace ? vUvTop : vUvFront;
-          vec2 atlasUv = mix(rect.xy, rect.zw, vLocalUv);
+          vec2 sampleUv = vLocalUv;`
+              : `float fx = floor(vTileFx + 0.5);
+          float surfaceType = floor(fx / 16.0);
+          float edgeMask = fx - surfaceType * 16.0;
+          float edgeN = mod(edgeMask, 2.0);
+          float fxR1 = floor(edgeMask * 0.5);
+          float edgeE = mod(fxR1, 2.0);
+          float fxR2 = floor(fxR1 * 0.5);
+          float edgeS = mod(fxR2, 2.0);
+          float edgeW = floor(fxR2 * 0.5);
+          vec4 rect = vUvTop;
+          vec2 sampleUv = vLocalUv;
+          if (surfaceType > 0.5 && surfaceType < 1.5) {
+            sampleUv = clamp(
+              vLocalUv + vec2(
+                sin(uTime * 1.9 + vWorldPos.z * 2.4) * 0.025,
+                cos(uTime * 1.5 + vWorldPos.x * 2.2) * 0.025
+              ),
+              0.03,
+              0.97
+            );
+          } else if (surfaceType > 1.5 && surfaceType < 2.5) {
+            sampleUv = clamp(
+              vLocalUv + vec2(
+                sin(uTime * 0.9 + vWorldPos.z * 1.6) * 0.022,
+                cos(uTime * 0.75 + vWorldPos.x * 1.4) * 0.022
+              ),
+              0.03,
+              0.97
+            );
+          }`
+          }
+          vec2 atlasUv = mix(rect.xy, rect.zw, sampleUv);
           vec4 tex = texture2D(uAtlas, atlasUv);
 
-          // Blend ore vein or fracture crack overlay cleanly
-          float oreGlow = 0.0;
+          // Blend ore vein or fracture crack overlay cleanly (wall shader only)
+          ${
+            isWall
+              ? `float oreGlow = 0.0;
           if (vUvOverlay.z > 0.0) {
             vec2 ovUv = mix(vUvOverlay.xy, vUvOverlay.zw, vLocalUv);
             vec4 ovTex = texture2D(uAtlas, ovUv);
@@ -343,6 +423,8 @@ export class ChunkMeshManager {
               tex.rgb = mix(tex.rgb, ovTex.rgb, ovTex.a);
               oreGlow = vEmissive * ovTex.a;
             }
+          }`
+              : ''
           }
 
           // Sample wall-occluded dynamic lightmap in world XZ space
@@ -355,34 +437,94 @@ export class ChunkMeshManager {
             light = max(vec3(0.028, 0.034, 0.056), curved * 2.48);
           }
 
-          // Directional shading + vertical wall AO/top bevel for crisp 2.5D relief
+          // Directional shading + vertical wall AO/top bevel + 4-face relief
           float faceShade = 1.0;
+          vec3 shadowTint = vec3(1.0);
           ${
             isWall
               ? `
+          float blockVar = 0.95 + 0.09 * fract(sin(dot(floor(vWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
           if (vNormal.y > 0.5) {
             faceShade = 1.16;
             float edge = min(min(vLocalUv.x, 1.0 - vLocalUv.x), min(vLocalUv.y, 1.0 - vLocalUv.y));
-            faceShade += smoothstep(0.14, 0.0, edge) * 0.1;
+            faceShade += smoothstep(0.14, 0.0, edge) * 0.12;
           } else if (vNormal.z > 0.5) {
-            float aoBottom = mix(0.68, 1.05, smoothstep(0.0, 0.48, vLocalUv.y));
-            float topRim = smoothstep(0.84, 1.0, vLocalUv.y) * 0.14;
-            faceShade = 0.94 * aoBottom + topRim;
+            float aoBottom = mix(0.62, 1.06, smoothstep(0.0, 0.48, vLocalUv.y));
+            float topRim = smoothstep(0.84, 1.0, vLocalUv.y) * 0.16;
+            faceShade = 0.96 * aoBottom + topRim;
+          } else if (vNormal.x > 0.5) {
+            float aoBottom = mix(0.66, 1.04, smoothstep(0.0, 0.48, vLocalUv.y));
+            faceShade = 0.86 * aoBottom;
           } else {
-            float aoBottom = mix(0.66, 1.02, smoothstep(0.0, 0.48, vLocalUv.y));
-            faceShade = 0.72 * aoBottom;
+            float aoBottom = mix(0.64, 1.0, smoothstep(0.0, 0.48, vLocalUv.y));
+            faceShade = 0.66 * aoBottom;
+            shadowTint = vec3(0.92, 0.96, 1.05);
           }
+          faceShade *= blockVar;
           `
               : ''
           }
 
-          vec3 litColor = tex.rgb * light * faceShade;
-          float pulse = 0.7 + 0.3 * sin(uTime * 3.8 + vWorldPos.x * 1.9 + vWorldPos.z * 2.3);
-          float sparkle = pow(max(0.0, sin(uTime * 2.9 + vWorldPos.x * 4.3 - vWorldPos.z * 3.7)), 6.0);
-          litColor += tex.rgb * (oreGlow * (0.95 * pulse + 0.55 * sparkle) + ${isWall ? '0.0' : 'vEmissive * 0.85 * pulse'});
+          vec3 litColor = tex.rgb * light * faceShade * shadowTint;
+
+          ${
+            isWall
+              ? ''
+              : `
+          if (surfaceType > 0.5 && surfaceType < 1.5) {
+            float caustic = pow(max(0.0, 0.5 + 0.5 * sin(vWorldPos.x * 3.8 + uTime * 2.1) * cos(vWorldPos.z * 3.5 - uTime * 1.7)), 4.0);
+            float lum = max(light.r, max(light.g, light.b));
+            litColor += vec3(0.18, 0.46, 0.64) * (caustic * 0.28 * min(1.5, lum));
+            float foamWave = 0.08 + 0.04 * sin(uTime * 2.6 + vWorldPos.x * 3.1 + vWorldPos.z * 2.7);
+            float shore = 0.0;
+            if (edgeN > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, 1.0 - vLocalUv.y));
+            if (edgeE > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, 1.0 - vLocalUv.x));
+            if (edgeS > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, vLocalUv.y));
+            if (edgeW > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, vLocalUv.x));
+            litColor = mix(litColor, litColor + vec3(0.45, 0.72, 0.85) * min(1.2, lum + 0.22), shore * 0.45);
+          } else if (surfaceType > 1.5 && surfaceType < 2.5) {
+            float molten = 0.82 + 0.28 * sin(uTime * 2.4 + vWorldPos.x * 1.7 + sin(vWorldPos.z * 1.3 + uTime * 0.8));
+            litColor *= molten;
+          } else {
+            float macro = 0.95 + 0.09 * sin(vWorldPos.x * 0.42 + cos(vWorldPos.z * 0.37)) * cos(vWorldPos.z * 0.46 - sin(vWorldPos.x * 0.31));
+            litColor *= macro;
+            if (surfaceType < 3.5) {
+              float ao = 0.0;
+              if (edgeN > 0.5) ao = max(ao, smoothstep(0.46, 0.0, 1.0 - vLocalUv.y) * 0.40);
+              if (edgeE > 0.5) ao = max(ao, smoothstep(0.32, 0.0, 1.0 - vLocalUv.x) * 0.28);
+              if (edgeS > 0.5) ao = max(ao, smoothstep(0.30, 0.0, vLocalUv.y) * 0.24);
+              if (edgeW > 0.5) ao = max(ao, smoothstep(0.32, 0.0, vLocalUv.x) * 0.28);
+              litColor *= (1.0 - min(0.56, ao));
+            }
+            if (surfaceType > 2.5 && surfaceType < 3.5) {
+              float cellSeed = fract(sin(dot(floor(vWorldPos.xz * 2.0), vec2(27.1, 61.7))) * 43758.5453);
+              float glint = pow(max(0.0, sin(uTime * 2.6 + cellSeed * 31.4)), 14.0);
+              litColor += vec3(0.42, 0.28, 0.65) * (glint * 0.35);
+            } else if (surfaceType > 3.5) {
+              float starSeed = fract(sin(dot(floor(vWorldPos.xz * 3.0), vec2(17.3, 91.7))) * 43758.5453);
+              if (starSeed > 0.985) {
+                float twinkle = 0.5 + 0.5 * sin(uTime * 2.2 + starSeed * 90.0);
+                litColor += vec3(0.22, 0.32, 0.55) * twinkle;
+              }
+            }
+          }
+          `
+          }
+
+          float glowWeight = ${isWall ? 'oreGlow' : 'vEmissive'};
+          if (glowWeight > 0.001) {
+            float pulse = 0.7 + 0.3 * sin(uTime * 3.8 + vWorldPos.x * 1.9 + vWorldPos.z * 2.3);
+            float sparkle = pow(max(0.0, sin(uTime * 2.9 + vWorldPos.x * 4.3 - vWorldPos.z * 3.7)), 6.0);
+            litColor += tex.rgb * (glowWeight * (${isWall ? '0.95' : '0.85'} * pulse + ${isWall ? '0.55 * sparkle' : '0.0'}));
+          }
 
           // Filmic shoulder keeping overlapping torchlight warm & golden without blowing out
           litColor = litColor / (1.0 + litColor * 0.24);
+
+          // Unified atmospheric distance fog matching biome scene fog
+          float camDist = length(vWorldPos.xz - uFocusPos);
+          float fogFactor = clamp(1.0 - exp(-pow(max(0.0, camDist - 12.5) * uFogDensity * 1.45, 2.0)), 0.0, 0.80);
+          litColor = mix(litColor, uFogColor, fogFactor);
 
           gl_FragColor = vec4(litColor, 1.0);
         }
@@ -402,6 +544,9 @@ export class ChunkMeshManager {
         uLightMap: this.lighting.uniforms.uLightMap,
         uLightOrigin: this.lighting.uniforms.uLightOrigin,
         uLightSize: this.lighting.uniforms.uLightSize,
+        uFogColor: this.uFogColor,
+        uFogDensity: this.uFogDensity,
+        uFocusPos: this.uFocusPos,
       },
       vertexShader: /* glsl */ `
         attribute vec4 aUvTop;
@@ -422,6 +567,9 @@ export class ChunkMeshManager {
         uniform sampler2D uLightMap;
         uniform vec2 uLightOrigin;
         uniform float uLightSize;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform vec2 uFocusPos;
 
         varying vec2 vLocalUv;
         varying vec4 vUvTop;
@@ -439,6 +587,9 @@ export class ChunkMeshManager {
           }
           vec3 col = tex.rgb * light;
           col = col / (1.0 + col * 0.24);
+          float camDist = length(vWorldPos.xz - uFocusPos);
+          float fogFactor = clamp(1.0 - exp(-pow(max(0.0, camDist - 12.5) * uFogDensity * 1.45, 2.0)), 0.0, 0.80);
+          col = mix(col, uFogColor, fogFactor);
           gl_FragColor = vec4(col, tex.a);
         }
       `,
@@ -743,26 +894,31 @@ export class ChunkMeshManager {
   private allocateSector(chunk: ChunkData, sx: number, sy: number, chunkGroup: THREE.Group): SectorVisual {
     const startX = chunk.cx * CHUNK_SIZE + sx * SECTOR_SIZE;
     const startY = chunk.cy * CHUNK_SIZE + sy * SECTOR_SIZE;
+    const centerX = startX + SECTOR_SIZE * 0.5;
+    const centerZ = startY + SECTOR_SIZE * 0.5;
     const boundingSphere = new THREE.Sphere(
-      new THREE.Vector3(startX + SECTOR_SIZE * 0.5, 0.4, startY + SECTOR_SIZE * 0.5),
+      new THREE.Vector3(centerX, 0.4, centerZ),
       SECTOR_SIZE * 1.15,
     );
 
     const sectorGroup = new THREE.Group();
+    sectorGroup.matrixAutoUpdate = false;
+    sectorGroup.updateMatrix();
 
     // 1. Ground InstancedMesh (fixed 256 instances, persistent buffers updated in-place)
     const groundGeo = this.groundGeoBase.clone();
     const gUvTop = new Float32Array(SECTOR_TILES * 4);
-    const gUvFront = new Float32Array(SECTOR_TILES * 4);
-    const gUvOverlay = new Float32Array(SECTOR_TILES * 4);
     const gEmissive = new Float32Array(SECTOR_TILES);
+    const gTileFx = new Float32Array(SECTOR_TILES);
     groundGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(gUvTop, 4));
-    groundGeo.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(gUvFront, 4));
-    groundGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(gUvOverlay, 4));
     groundGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(gEmissive, 1));
+    groundGeo.setAttribute('aTileFx', new THREE.InstancedBufferAttribute(gTileFx, 1));
     const groundMesh = new THREE.InstancedMesh(groundGeo, this.groundMaterial, SECTOR_TILES);
+    initIdentityInstanceMatrices(groundMesh, SECTOR_TILES);
     groundMesh.boundingSphere = boundingSphere.clone();
     groundMesh.frustumCulled = true;
+    groundMesh.matrixAutoUpdate = false;
+    groundMesh.updateMatrix();
     sectorGroup.add(groundMesh);
 
     // 2. Wall InstancedMesh (persistent capacity 256, count updated in-place with zero GC)
@@ -776,8 +932,11 @@ export class ChunkMeshManager {
     wallGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(wUvOverlay, 4));
     wallGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(wEmissive, 1));
     const wallMesh = new THREE.InstancedMesh(wallGeo, this.wallMaterial, SECTOR_TILES);
+    initIdentityInstanceMatrices(wallMesh, SECTOR_TILES);
     wallMesh.boundingSphere = boundingSphere.clone();
     wallMesh.frustumCulled = true;
+    wallMesh.matrixAutoUpdate = false;
+    wallMesh.updateMatrix();
     wallMesh.count = 0;
     wallMesh.visible = false;
     sectorGroup.add(wallMesh);
@@ -787,8 +946,11 @@ export class ChunkMeshManager {
     const bUvTop = new Float32Array(SECTOR_TILES * 4);
     ovGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(bUvTop, 4));
     const overlayMesh = new THREE.InstancedMesh(ovGeo, this.overlayMaterial, SECTOR_TILES);
+    initIdentityInstanceMatrices(overlayMesh, SECTOR_TILES);
     overlayMesh.boundingSphere = boundingSphere.clone();
     overlayMesh.frustumCulled = true;
+    overlayMesh.matrixAutoUpdate = false;
+    overlayMesh.updateMatrix();
     overlayMesh.count = 0;
     overlayMesh.visible = false;
     sectorGroup.add(overlayMesh);
@@ -796,11 +958,12 @@ export class ChunkMeshManager {
     chunkGroup.add(sectorGroup);
     return {
       group: sectorGroup,
+      centerX,
+      centerZ,
       groundMesh,
       gUvTop,
-      gUvFront,
-      gUvOverlay,
       gEmissive,
+      gTileFx,
       wallMesh,
       wUvTop,
       wUvFront,
@@ -844,10 +1007,14 @@ export class ChunkMeshManager {
       sector.flameMeshes.length = 0;
     }
 
-    const { gUvTop, gUvFront, gUvOverlay, gEmissive, wUvTop, wUvFront, wUvOverlay, wEmissive, bUvTop } = sector;
-    gUvOverlay.fill(0);
+    const { gUvTop, gEmissive, gTileFx, wUvTop, wUvFront, wUvOverlay, wEmissive, bUvTop } = sector;
     wUvOverlay.fill(0);
     wEmissive.fill(0);
+
+    const gArr = sector.groundMesh.instanceMatrix.array;
+    const wArr = sector.wallMesh.instanceMatrix.array;
+    const bArr = sector.overlayMesh.instanceMatrix.array;
+    const cells = chunk.cells;
 
     let gi = 0;
     let wi = 0;
@@ -855,9 +1022,15 @@ export class ChunkMeshManager {
 
     for (let dy = 0; dy < SECTOR_SIZE; dy++) {
       const wz = startY + dy;
+      const wzCenter = wz + 0.5;
+      const ly = localStartY + dy;
+      const rowBase = ly * CHUNK_SIZE + localStartX;
       for (let dx = 0; dx < SECTOR_SIZE; dx++) {
         const wx = startX + dx;
-        const cell = chunk.cells[localIndex(localStartX + dx, localStartY + dy)];
+        const wxCenter = wx + 0.5;
+        const lx = localStartX + dx;
+        const cellIdx = rowBase + dx;
+        const cell = cells[cellIdx];
         const groundId = getGroundId(cell);
         const wallId = getWallId(cell);
         const overlayId = getOverlayId(cell);
@@ -867,20 +1040,71 @@ export class ChunkMeshManager {
         const gRect = this.atlas.getUvRect(groundDef.atlasTile);
 
         const groundY = groundId === GroundId.Void ? -0.45 : groundDef.isWater || groundDef.isLava ? -0.1 : 0;
-        _pos.set(wx + 0.5, groundY, wz + 0.5);
-        _mat4.compose(_pos, _quat, _scale);
-        sector.groundMesh.setMatrixAt(gi, _mat4);
+        const gMatOff = gi * 16;
+        gArr[gMatOff + 12] = wxCenter;
+        gArr[gMatOff + 13] = groundY;
+        gArr[gMatOff + 14] = wzCenter;
         gUvTop.set(gRect, gi * 4);
-        gUvFront.set(gRect, gi * 4);
         gEmissive[gi] = groundDef.isLava ? 1.0 : 0.0;
+
+        let surfaceType = GROUND_FX_NORMAL;
+        if (groundDef.isWater) surfaceType = GROUND_FX_WATER;
+        else if (groundDef.isLava) surfaceType = GROUND_FX_LAVA;
+        else if (groundId === GroundId.Crystal || groundId === GroundId.VoidRift) {
+          surfaceType = GROUND_FX_CRYSTAL;
+        } else if (groundId === GroundId.Void) surfaceType = GROUND_FX_VOID;
+
+        let edgeMask = 0;
+        if (surfaceType === GROUND_FX_WATER) {
+          if (ly > 0) {
+            const nc = cells[cellIdx - CHUNK_SIZE];
+            const ng = getGroundId(nc);
+            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+              edgeMask |= 1;
+            }
+          }
+          if (lx < CHUNK_SIZE - 1) {
+            const nc = cells[cellIdx + 1];
+            const ng = getGroundId(nc);
+            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+              edgeMask |= 2;
+            }
+          }
+          if (ly < CHUNK_SIZE - 1) {
+            const nc = cells[cellIdx + CHUNK_SIZE];
+            const ng = getGroundId(nc);
+            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+              edgeMask |= 4;
+            }
+          }
+          if (lx > 0) {
+            const nc = cells[cellIdx - 1];
+            const ng = getGroundId(nc);
+            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+              edgeMask |= 8;
+            }
+          }
+        } else if (
+          (surfaceType === GROUND_FX_NORMAL || surfaceType === GROUND_FX_CRYSTAL) &&
+          wallId === WallId.None
+        ) {
+          if (ly > 0 && getWallId(cells[cellIdx - CHUNK_SIZE]) !== WallId.None) edgeMask |= 1;
+          if (lx < CHUNK_SIZE - 1 && getWallId(cells[cellIdx + 1]) !== WallId.None) edgeMask |= 2;
+          if (ly < CHUNK_SIZE - 1 && getWallId(cells[cellIdx + CHUNK_SIZE]) !== WallId.None) {
+            edgeMask |= 4;
+          }
+          if (lx > 0 && getWallId(cells[cellIdx - 1]) !== WallId.None) edgeMask |= 8;
+        }
+        gTileFx[gi] = packGroundTileFx(edgeMask, surfaceType);
         gi++;
 
         if (wallId !== WallId.None) {
           const wallDef = getWallDef(wallId);
           if (wallDef) {
-            _pos.set(wx + 0.5, WALL_HEIGHT * 0.5, wz + 0.5);
-            _mat4.compose(_pos, _quat, _scale);
-            sector.wallMesh.setMatrixAt(wi, _mat4);
+            const wMatOff = wi * 16;
+            wArr[wMatOff + 12] = wxCenter;
+            wArr[wMatOff + 13] = WALL_HEIGHT * 0.5;
+            wArr[wMatOff + 14] = wzCenter;
             wUvTop.set(this.atlas.getUvRect(wallDef.atlasTop), wi * 4);
             wUvFront.set(this.atlas.getUvRect(wallDef.atlasFront), wi * 4);
 
@@ -898,13 +1122,15 @@ export class ChunkMeshManager {
           }
         } else if (overlayId === OverlayId.WoodBridge) {
           const bridgeDef = getOverlayDef(OverlayId.WoodBridge)!;
-          _pos.set(wx + 0.5, 0.025, wz + 0.5);
-          _mat4.compose(_pos, _quat, _scale);
-          sector.overlayMesh.setMatrixAt(bi, _mat4);
+          const bMatOff = bi * 16;
+          bArr[bMatOff + 12] = wxCenter;
+          bArr[bMatOff + 13] = 0.025;
+          bArr[bMatOff + 14] = wzCenter;
           bUvTop.set(this.atlas.getUvRect(bridgeDef.atlasTile), bi * 4);
           bi++;
         } else if (rebuildProps && overlayId === OverlayId.Torch) {
           const torch = this.createCompositeTorch(wx, wz);
+          freezeStaticProp(torch);
           sector.group.add(torch);
           sector.propMeshes.push(torch);
           const flame = torch.getObjectByName('torch_flame');
@@ -920,14 +1146,17 @@ export class ChunkMeshManager {
           }
         } else if (rebuildProps && overlayId === OverlayId.GlowMushroom) {
           const mush = this.createCompositeMushroom(wx, wz);
+          freezeStaticProp(mush);
           sector.group.add(mush);
           sector.propMeshes.push(mush);
         } else if (rebuildProps && overlayId === OverlayId.WoodenChest) {
           const chest = this.createCompositeChest(wx, wz);
+          freezeStaticProp(chest);
           sector.group.add(chest);
           sector.propMeshes.push(chest);
         } else if (rebuildProps && overlayId === OverlayId.Furnace) {
           const furn = this.createCompositeFurnace(wx, wz);
+          freezeStaticProp(furn);
           sector.group.add(furn);
           sector.propMeshes.push(furn);
           const flame = furn.getObjectByName('torch_flame');
@@ -943,6 +1172,7 @@ export class ChunkMeshManager {
           }
         } else if (rebuildProps && overlayId === OverlayId.ReinforceBench) {
           const rb = this.createCompositeReinforceBench(wx, wz);
+          freezeStaticProp(rb);
           sector.group.add(rb);
           sector.propMeshes.push(rb);
           const rune = rb.getObjectByName('torch_flame');
@@ -963,10 +1193,12 @@ export class ChunkMeshManager {
         ) {
           const ovDef = getOverlayDef(overlayId);
           const wb = this.createCompositeWorkbench(wx, wz, overlayId, ovDef?.baseHex ?? '#a87744');
+          freezeStaticProp(wb);
           sector.group.add(wb);
           sector.propMeshes.push(wb);
         } else if (rebuildProps && overlayId === OverlayId.CookingPot) {
           const pot = this.createCompositeCookingPot(wx, wz);
+          freezeStaticProp(pot);
           sector.group.add(pot);
           sector.propMeshes.push(pot);
           const flame = pot.getObjectByName('torch_flame');
@@ -982,10 +1214,12 @@ export class ChunkMeshManager {
           }
         } else if (rebuildProps && overlayId === OverlayId.FeedingTrough) {
           const trough = this.createCompositeFeedingTrough(wx, wz);
+          freezeStaticProp(trough);
           sector.group.add(trough);
           sector.propMeshes.push(trough);
         } else if (rebuildProps && overlayId === OverlayId.HardenedSap) {
           const sap = this.createCompositeHardenedSap(wx, wz);
+          freezeStaticProp(sap);
           sector.group.add(sap);
           sector.propMeshes.push(sap);
         }
@@ -995,9 +1229,8 @@ export class ChunkMeshManager {
     // Mark updated attributes for GPU upload
     sector.groundMesh.instanceMatrix.needsUpdate = true;
     (sector.groundMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
-    (sector.groundMesh.geometry.getAttribute('aUvFront') as THREE.BufferAttribute).needsUpdate = true;
-    (sector.groundMesh.geometry.getAttribute('aUvOverlay') as THREE.BufferAttribute).needsUpdate = true;
     (sector.groundMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
+    (sector.groundMesh.geometry.getAttribute('aTileFx') as THREE.BufferAttribute).needsUpdate = true;
 
     sector.wallMesh.count = wi;
     sector.wallMesh.visible = wi > 0;
@@ -1031,6 +1264,8 @@ export class ChunkMeshManager {
 
     if (!visual) {
       const group = new THREE.Group();
+      group.matrixAutoUpdate = false;
+      group.updateMatrix();
       const sectors: SectorVisual[] = [];
       for (let sy = 0; sy < SECTORS_PER_AXIS; sy++) {
         for (let sx = 0; sx < SECTORS_PER_AXIS; sx++) {
@@ -1057,9 +1292,16 @@ export class ChunkMeshManager {
     chunk.dirtySectorMask = 0;
   }
 
-  public animateProps(elapsedSec: number): void {
+  public animateProps(elapsedSec: number, focusX?: number, focusZ?: number): void {
     if (this.sectorsWithFlames.size === 0) return;
+    const cull = focusX !== undefined && focusZ !== undefined;
     for (const sector of this.sectorsWithFlames) {
+      if (
+        cull &&
+        (Math.abs(sector.centerX - focusX) > 40 || Math.abs(sector.centerZ - focusZ) > 40)
+      ) {
+        continue;
+      }
       const flames = sector.flameMeshes;
       for (let i = 0; i < flames.length; i++) {
         const entry = flames[i];

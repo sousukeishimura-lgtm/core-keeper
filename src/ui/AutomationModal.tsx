@@ -49,16 +49,15 @@ export const AutomationModal: React.FC<AutomationModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.8)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="automation-modal-title"
       data-testid="automation-modal"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-4xl p-4 sm:p-5 space-y-4 max-h-[90vh] flex flex-col">
+      <div className="abyss-panel rounded-lg w-full max-w-4xl p-4 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[92dvh] flex flex-col">
         {/* Header */}
-        <div className="space-y-1.5 border-b border-[#c89a4b]/25 pb-3">
+        <div className="space-y-1.5 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
           <div className="flex items-center justify-between gap-2">
             <h2
               id="automation-modal-title"
@@ -69,18 +68,19 @@ export const AutomationModal: React.FC<AutomationModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer shrink-0"
+              className="abyss-btn-close cursor-pointer shrink-0 whitespace-nowrap"
             >
-              閉じる
+              <span>閉じる</span>
+              <span className="abyss-kbd">Esc</span>
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] sm:text-xs text-[#b5ac9a]">
-            <span>発電機 S0=23 (18+減衰5) · レバー/感圧板 S0=11 · 論理回路: 3入力中ちょうど2通電で出力</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-[#b5ac9a]">
+            <span>配線・発電機・自動採掘ドリル・アームの稼働状況を一元管理（大鉱石あたりドリル最大4基）</span>
             <button
               type="button"
               data-testid="automation-rotate-dir-btn"
               onClick={onRotatePlacement}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0c1c2c] hover:bg-[#142d45] border border-[#38bdf8]/45 text-[#7dd3fc] font-medium cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0c1c2c] hover:bg-[#142d45] border border-[#38bdf8]/45 text-[#7dd3fc] font-medium cursor-pointer shrink-0"
             >
               設置方向: <strong>{DIR_LABELS[hud.placementDir]}</strong> (回転)
             </button>

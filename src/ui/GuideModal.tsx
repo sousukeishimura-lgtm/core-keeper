@@ -40,16 +40,15 @@ export const GuideModal: React.FC<GuideModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-3 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.8)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="guide-modal-title"
       data-testid="guide-modal"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-4xl p-4 sm:p-5 space-y-4 max-h-[90vh] flex flex-col">
+      <div className="abyss-panel rounded-lg w-full max-w-4xl p-4 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[92dvh] flex flex-col">
         {/* Header */}
-        <div className="space-y-1.5 border-b border-[#c89a4b]/25 pb-3">
+        <div className="space-y-1 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
           <div className="flex items-center justify-between gap-2">
             <h2
               id="guide-modal-title"
@@ -60,9 +59,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer shrink-0 whitespace-nowrap"
+              className="abyss-btn-close cursor-pointer shrink-0 whitespace-nowrap"
             >
-              閉じる
+              <span>閉じる</span>
+              <span className="abyss-kbd">Esc</span>
             </button>
           </div>
           <p className="text-[11px] sm:text-xs text-[#b5ac9a]">

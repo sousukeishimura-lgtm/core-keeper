@@ -1,26 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { createEmptyLoadout, createStarterHotbar, createStarterInventory } from './data/registry';
 import { GameEngine } from './engine/GameEngine';
 import { createInitialPouches } from './simulation/InventorySystem';
 import { createInitialSkillsState } from './simulation/SurvivalSystem';
 import { DebugMetrics, HudSnapshot } from './types/entity';
-import { AutomationModal } from './ui/AutomationModal';
-import { CookingModal } from './ui/CookingModal';
-import { CoreModal } from './ui/CoreModal';
-import { CraftingPanel } from './ui/CraftingPanel';
-import { DebugOverlay } from './ui/DebugOverlay';
-import { GuideModal } from './ui/GuideModal';
+import type { TouchControlMode } from './ui/PauseModal';
 import { HudOverlay } from './ui/HudOverlay';
-import { InventoryModal } from './ui/InventoryModal';
-import { MobileTouchControls } from './ui/MobileTouchControls';
-import { PauseModal, TouchControlMode } from './ui/PauseModal';
-import { RanchModal } from './ui/RanchModal';
-import { SkillTreeModal } from './ui/SkillTreeModal';
 import { TitleOverlay } from './ui/TitleOverlay';
-import { WorldMapModal } from './ui/WorldMapModal';
 import { AllyEdgeIndicators } from './ui/AllyEdgeIndicators';
 import { ChatBox } from './ui/ChatBox';
 import { safeLocalStorageSet, setLocalStorageErrorHandler } from './storage/safeLocalStorage';
+
+const AutomationModal = lazy(() =>
+  import('./ui/AutomationModal').then((m) => ({ default: m.AutomationModal })),
+);
+const CookingModal = lazy(() =>
+  import('./ui/CookingModal').then((m) => ({ default: m.CookingModal })),
+);
+const CoreModal = lazy(() =>
+  import('./ui/CoreModal').then((m) => ({ default: m.CoreModal })),
+);
+const CraftingPanel = lazy(() =>
+  import('./ui/CraftingPanel').then((m) => ({ default: m.CraftingPanel })),
+);
+const DebugOverlay = lazy(() =>
+  import('./ui/DebugOverlay').then((m) => ({ default: m.DebugOverlay })),
+);
+const GuideModal = lazy(() =>
+  import('./ui/GuideModal').then((m) => ({ default: m.GuideModal })),
+);
+const InventoryModal = lazy(() =>
+  import('./ui/InventoryModal').then((m) => ({ default: m.InventoryModal })),
+);
+const MobileTouchControls = lazy(() =>
+  import('./ui/MobileTouchControls').then((m) => ({ default: m.MobileTouchControls })),
+);
+const PauseModal = lazy(() =>
+  import('./ui/PauseModal').then((m) => ({ default: m.PauseModal })),
+);
+const RanchModal = lazy(() =>
+  import('./ui/RanchModal').then((m) => ({ default: m.RanchModal })),
+);
+const SkillTreeModal = lazy(() =>
+  import('./ui/SkillTreeModal').then((m) => ({ default: m.SkillTreeModal })),
+);
+const WorldMapModal = lazy(() =>
+  import('./ui/WorldMapModal').then((m) => ({ default: m.WorldMapModal })),
+);
 
 const TOUCH_MODE_STORAGE_KEY = 'abyssal_touch_mode';
 
@@ -355,166 +381,168 @@ export default function App() {
         </>
       )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'none' && showTouchControls && (
-        <MobileTouchControls
-          hud={hud}
-          iconUrls={iconUrls}
-          onMove={handleTouchMove}
-          onPrimaryChange={handleTouchPrimary}
-          onSecondaryChange={handleTouchSecondary}
-          onBlockChange={handleTouchBlock}
-          onDash={handleTouchDash}
-          onCycleHotbar={handleCycleHotbar}
-          onCycleLoadout={handleCycleLoadout}
-          onRotatePlacement={handleRotatePlacement}
-        />
-      )}
+      <Suspense fallback={null}>
+        {hud.phase === 'playing' && hud.activeModal === 'none' && showTouchControls && (
+          <MobileTouchControls
+            hud={hud}
+            iconUrls={iconUrls}
+            onMove={handleTouchMove}
+            onPrimaryChange={handleTouchPrimary}
+            onSecondaryChange={handleTouchSecondary}
+            onBlockChange={handleTouchBlock}
+            onDash={handleTouchDash}
+            onCycleHotbar={handleCycleHotbar}
+            onCycleLoadout={handleCycleLoadout}
+            onRotatePlacement={handleRotatePlacement}
+          />
+        )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'inventory' && (
-        <InventoryModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={handleCloseModal}
-          onSwitchLoadout={(idx) => engineRef.current?.switchLoadout(idx)}
-          onSwapSlots={(a, b) => engineRef.current?.swapSlots(a, b)}
-          onQuickAction={(ref) => engineRef.current?.quickEquipOrTransfer(ref)}
-          onRenameChest={(id, label) => engineRef.current?.renameChest(id, label)}
-          onDepositAll={() => engineRef.current?.depositAllToOpenChest()}
-          onStoreToPouches={() => engineRef.current?.storeToPouches()}
-          onUpgradePouch={(kind) => engineRef.current?.upgradePouch(kind)}
-          onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
-        />
-      )}
+        {hud.phase === 'playing' && hud.activeModal === 'inventory' && (
+          <InventoryModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={handleCloseModal}
+            onSwitchLoadout={(idx) => engineRef.current?.switchLoadout(idx)}
+            onSwapSlots={(a, b) => engineRef.current?.swapSlots(a, b)}
+            onQuickAction={(ref) => engineRef.current?.quickEquipOrTransfer(ref)}
+            onRenameChest={(id, label) => engineRef.current?.renameChest(id, label)}
+            onDepositAll={() => engineRef.current?.depositAllToOpenChest()}
+            onStoreToPouches={() => engineRef.current?.storeToPouches()}
+            onUpgradePouch={(kind) => engineRef.current?.upgradePouch(kind)}
+            onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
+          />
+        )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'crafting' && (
-        <CraftingPanel
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onCraft={(id, count) => engineRef.current?.craftById(id, count)}
-          onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
-          onReinforce={(ref) => engineRef.current?.reinforceByRef(ref)}
-        />
-      )}
+        {hud.phase === 'playing' && hud.activeModal === 'crafting' && (
+          <CraftingPanel
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onCraft={(id, count) => engineRef.current?.craftById(id, count)}
+            onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
+            onReinforce={(ref) => engineRef.current?.reinforceByRef(ref)}
+          />
+        )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'core' && (
-        <CoreModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
-          onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
-          onTeleportBoss={(bossId, tx, ty) => engineRef.current?.warpToArena(bossId, tx, ty)}
-        />
-      )}
+        {hud.phase === 'playing' && hud.activeModal === 'core' && (
+          <CoreModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
+            onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
+            onTeleportBoss={(bossId, tx, ty) => engineRef.current?.warpToArena(bossId, tx, ty)}
+          />
+        )}
 
-      {hud.phase === 'playing' && hud.activeModal === 'ranch' && (
-        <RanchModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
-          onSimulateTime={(mins) => engineRef.current?.simulateRanchTime(mins)}
-          onHandFeed={(id) => engineRef.current?.handFeedCattle(id)}
-          onToggleBreeding={(id) => engineRef.current?.toggleCattleBreeding(id)}
-          onStockTrough={(key, itemId, amt) =>
-            engineRef.current?.stockTrough(key, itemId, amt)
-          }
-          onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
-        />
-      )}
-
-      {hud.phase === 'playing' && hud.activeModal === 'skills' && (
-        <SkillTreeModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onAllocateTalent={(skillId, talentId) =>
-            engineRef.current?.allocateTalent(skillId, talentId)
-          }
-          onResetSkillTalents={(skillId) =>
-            engineRef.current?.resetSkillTalentsWithCoins(skillId)
-          }
-        />
-      )}
-
-      {hud.phase === 'playing' && hud.activeModal === 'cooking' && (
-        <CookingModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onSetInput={(slotIndex, itemId) =>
-            engineRef.current?.setCookingInput(slotIndex, itemId)
-          }
-          onCook={() => engineRef.current?.cookInPot()}
-          onTakeOutput={() => engineRef.current?.takeCookedDish()}
-        />
-      )}
-
-      {hud.phase === 'playing' && hud.activeModal === 'worldmap' && (
-        <WorldMapModal
-          getWorldMapData={handleGetWorldMapData}
-          getWorldMapRevision={handleGetWorldMapRevision}
-          onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-        />
-      )}
-
-      {hud.phase === 'playing' && hud.activeModal === 'automation' && (
-        <AutomationModal
-          hud={hud}
-          iconUrls={iconUrls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onSetArmFilter={(armKey, filterItemId) =>
-            engineRef.current?.setRobotArmFilter(armKey, filterItemId)
-          }
-          onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
-          onSimulateOfflineHour={() => engineRef.current?.simulateAutomationOffline(1)}
-          onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
-          onRotatePlacement={() => engineRef.current?.rotatePlacementDir()}
-        />
-      )}
-
-      {hud.phase === 'playing' && hud.activeModal === 'guide' && (
-        <GuideModal
-          hud={hud}
-          isTouchActive={showTouchControls}
-          onClose={() => engineRef.current?.setActiveModal('none')}
-          onOpenModal={(modal) => {
-            if (modal === 'crafting') {
-              engineRef.current?.openHandOrNearbyCrafting();
-            } else {
-              engineRef.current?.setActiveModal(modal);
+        {hud.phase === 'playing' && hud.activeModal === 'ranch' && (
+          <RanchModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
+            onSimulateTime={(mins) => engineRef.current?.simulateRanchTime(mins)}
+            onHandFeed={(id) => engineRef.current?.handFeedCattle(id)}
+            onToggleBreeding={(id) => engineRef.current?.toggleCattleBreeding(id)}
+            onStockTrough={(key, itemId, amt) =>
+              engineRef.current?.stockTrough(key, itemId, amt)
             }
-          }}
-          onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
-        />
-      )}
+            onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
+          />
+        )}
 
-      {hud.phase === 'paused' && (
-        <PauseModal
-          hud={hud}
-          touchMode={touchMode}
-          onCycleTouchMode={handleCycleTouchMode}
-          onResume={() => engineRef.current?.togglePause()}
-          onToggleHardMode={() => engineRef.current?.toggleHardMode()}
-          onSave={() => void engineRef.current?.saveAll(true)}
-          onExport={() => void engineRef.current?.exportSaveFile()}
-          onImport={(file) => void engineRef.current?.importSaveFile(file)}
-          onResetWorld={() =>
-            void engineRef.current?.resetWorldWithSeed(
-              Math.floor(Math.random() * 89999999 + 10000000),
-              true,
-            )
-          }
-          onReturnTitle={() => engineRef.current?.setPhase('title')}
-        />
-      )}
+        {hud.phase === 'playing' && hud.activeModal === 'skills' && (
+          <SkillTreeModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onAllocateTalent={(skillId, talentId) =>
+              engineRef.current?.allocateTalent(skillId, talentId)
+            }
+            onResetSkillTalents={(skillId) =>
+              engineRef.current?.resetSkillTalentsWithCoins(skillId)
+            }
+          />
+        )}
+
+        {hud.phase === 'playing' && hud.activeModal === 'cooking' && (
+          <CookingModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onSetInput={(slotIndex, itemId) =>
+              engineRef.current?.setCookingInput(slotIndex, itemId)
+            }
+            onCook={() => engineRef.current?.cookInPot()}
+            onTakeOutput={() => engineRef.current?.takeCookedDish()}
+          />
+        )}
+
+        {hud.phase === 'playing' && hud.activeModal === 'worldmap' && (
+          <WorldMapModal
+            getWorldMapData={handleGetWorldMapData}
+            getWorldMapRevision={handleGetWorldMapRevision}
+            onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+          />
+        )}
+
+        {hud.phase === 'playing' && hud.activeModal === 'automation' && (
+          <AutomationModal
+            hud={hud}
+            iconUrls={iconUrls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onSetArmFilter={(armKey, filterItemId) =>
+              engineRef.current?.setRobotArmFilter(armKey, filterItemId)
+            }
+            onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
+            onSimulateOfflineHour={() => engineRef.current?.simulateAutomationOffline(1)}
+            onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
+            onRotatePlacement={() => engineRef.current?.rotatePlacementDir()}
+          />
+        )}
+
+        {hud.phase === 'playing' && hud.activeModal === 'guide' && (
+          <GuideModal
+            hud={hud}
+            isTouchActive={showTouchControls}
+            onClose={() => engineRef.current?.setActiveModal('none')}
+            onOpenModal={(modal) => {
+              if (modal === 'crafting') {
+                engineRef.current?.openHandOrNearbyCrafting();
+              } else {
+                engineRef.current?.setActiveModal(modal);
+              }
+            }}
+            onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
+          />
+        )}
+
+        {hud.phase === 'paused' && (
+          <PauseModal
+            hud={hud}
+            touchMode={touchMode}
+            onCycleTouchMode={handleCycleTouchMode}
+            onResume={() => engineRef.current?.togglePause()}
+            onToggleHardMode={() => engineRef.current?.toggleHardMode()}
+            onSave={() => void engineRef.current?.saveAll(true)}
+            onExport={() => void engineRef.current?.exportSaveFile()}
+            onImport={(file) => void engineRef.current?.importSaveFile(file)}
+            onResetWorld={() =>
+              void engineRef.current?.resetWorldWithSeed(
+                Math.floor(Math.random() * 89999999 + 10000000),
+                true,
+              )
+            }
+            onReturnTitle={() => engineRef.current?.setPhase('title')}
+          />
+        )}
+      </Suspense>
 
       {hud.phase === 'gameover' && (
         <div
-          className="fixed inset-0 z-30 flex items-center justify-center p-4"
-          style={{ backgroundColor: 'rgba(12, 6, 8, 0.84)' }}
+          className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-4"
+          style={{ backgroundColor: 'rgba(14, 7, 9, 0.84)' }}
           role="dialog"
           aria-modal="true"
           aria-labelledby="gameover-title"
@@ -571,20 +599,22 @@ export default function App() {
       )}
 
       {showDebug && (
-        <DebugOverlay
-          playMode={hud.playMode}
-          metrics={debugMetrics}
-          bossSummaries={hud.bossSummaries}
-          onSetTimeScale={(scale) => engineRef.current?.setTimeScale(scale)}
-          onTeleport={(tx, ty) => engineRef.current?.teleportTo(tx, ty, { bypassBarrierLock: true })}
-          onGrantCombatKit={() => engineRef.current?.grantDevCombatKit()}
-          onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
-          onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
-          onSimulateOfflineHour={() => engineRef.current?.simulateAutomationOffline(1)}
-          onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
-          onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
-          onClose={() => setShowDebug(false)}
-        />
+        <Suspense fallback={null}>
+          <DebugOverlay
+            playMode={hud.playMode}
+            metrics={debugMetrics}
+            bossSummaries={hud.bossSummaries}
+            onSetTimeScale={(scale) => engineRef.current?.setTimeScale(scale)}
+            onTeleport={(tx, ty) => engineRef.current?.teleportTo(tx, ty, { bypassBarrierLock: true })}
+            onGrantCombatKit={() => engineRef.current?.grantDevCombatKit()}
+            onGrantAutomationKit={() => engineRef.current?.grantAutomationKit()}
+            onBuildDemoFactory={() => engineRef.current?.buildDemoFactory()}
+            onSimulateOfflineHour={() => engineRef.current?.simulateAutomationOffline(1)}
+            onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
+            onGrantPhase5Kit={() => engineRef.current?.grantPhase5Kit()}
+            onClose={() => setShowDebug(false)}
+          />
+        </Suspense>
       )}
     </main>
   );

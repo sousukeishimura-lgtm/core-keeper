@@ -206,7 +206,9 @@ export class AutomationSystem {
   public boulders = new Map<string, OreBoulderEntity>();
   public furnaces = new Map<string, AutoFurnaceState>();
   public lightingDirtyVersion = 0;
+  public visualVersion = 0;
 
+  private closedDoorCount = 0;
   private doorLampState = new Map<string, number>();
   private trapRollCounter = 0;
   private readonly bfsDevQueue: AutomationDevice[] = [];
@@ -219,6 +221,8 @@ export class AutomationSystem {
     this.devices.clear();
     this.boulders.clear();
     this.furnaces.clear();
+    this.closedDoorCount = 0;
+    this.visualVersion += 1;
     if (this.doorLampState.size > 0) {
       this.doorLampState.clear();
       this.lightingDirtyVersion += 1;
@@ -256,8 +260,11 @@ export class AutomationSystem {
       wallProgress: 0,
     };
     this.devices.set(key, device);
+    this.visualVersion += 1;
     if (!deferEval) {
       this.evaluatePowerNetwork();
+    } else if (kind === 'electric_door') {
+      this.closedDoorCount += 1;
     }
     return device;
   }
@@ -267,6 +274,7 @@ export class AutomationSystem {
     const existing = this.devices.get(key) ?? null;
     if (existing) {
       this.devices.delete(key);
+      this.visualVersion += 1;
       if (!deferEval) {
         this.evaluatePowerNetwork();
       }
@@ -275,6 +283,7 @@ export class AutomationSystem {
   }
 
   public getDevice(tx: number, ty: number): AutomationDevice | undefined {
+    if (this.devices.size === 0) return undefined;
     return this.devices.get(tileKey(tx, ty));
   }
 
@@ -294,6 +303,7 @@ export class AutomationSystem {
   }
 
   public getBoulder(tx: number, ty: number): OreBoulderEntity | undefined {
+    if (this.boulders.size === 0) return undefined;
     return this.boulders.get(tileKey(tx, ty));
   }
 
@@ -327,6 +337,7 @@ export class AutomationSystem {
     const d = this.devices.get(tileKey(tx, ty));
     if (!d || d.kind !== 'lever') return null;
     d.leverOn = !d.leverOn;
+    this.visualVersion += 1;
     this.evaluatePowerNetwork();
     return d.leverOn;
   }
@@ -335,6 +346,7 @@ export class AutomationSystem {
     const d = this.devices.get(tileKey(tx, ty));
     if (!d || d.kind !== 'kinetic_dynamo') return false;
     d.pulseTimer = AUTOMATION_CONFIG.power.kineticDynamoPulseSec;
+    this.visualVersion += 1;
     this.evaluatePowerNetwork();
     return true;
   }
@@ -350,11 +362,17 @@ export class AutomationSystem {
     const d = this.devices.get(tileKey(tx, ty));
     if (!d) return null;
     d.dir = rotateDirCW(d.dir);
+    this.visualVersion += 1;
     this.evaluatePowerNetwork();
     return d.dir;
   }
 
+  public hasClosedDoors(): boolean {
+    return this.closedDoorCount > 0;
+  }
+
   public isDoorBlocking(tx: number, ty: number): boolean {
+    if (this.closedDoorCount === 0) return false;
     const d = this.devices.get(tileKey(tx, ty));
     if (!d || d.kind !== 'electric_door') return false;
     return d.power <= 0;
@@ -580,10 +598,12 @@ export class AutomationSystem {
     // Track whether any electric_door open/closed state or electric_lamp power changed
     let lightingChanged = false;
     let activeDoorLampCount = 0;
+    let closedDoors = 0;
     for (const dev of this.devices.values()) {
       if (dev.kind === 'electric_door') {
         activeDoorLampCount++;
         const stateVal = dev.power > 0 ? 1 : 0;
+        if (stateVal === 0) closedDoors++;
         if (this.doorLampState.get(dev.key) !== stateVal) {
           this.doorLampState.set(dev.key, stateVal);
           lightingChanged = true;
@@ -597,6 +617,7 @@ export class AutomationSystem {
         }
       }
     }
+    this.closedDoorCount = closedDoors;
     if (activeDoorLampCount !== this.doorLampState.size) {
       for (const key of this.doorLampState.keys()) {
         const dev = this.devices.get(key);
@@ -609,6 +630,7 @@ export class AutomationSystem {
     if (lightingChanged) {
       this.lightingDirtyVersion += 1;
     }
+    this.visualVersion += 1;
   }
 
   /**

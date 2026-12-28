@@ -295,6 +295,117 @@ export function getAmbientParticleProfile(biomeId: string): AmbientParticleProfi
   return BIOME_AMBIENT_PROFILES[canonical];
 }
 
+export interface BiomeAtmosphereProfile {
+  fogHex: string;
+  fogDensity: number;
+  hemiSkyHex: string;
+  hemiGroundHex: string;
+  keyLightHex: string;
+  footstepDustHex: string;
+}
+
+export const BIOME_ATMOSPHERE_PROFILES: Record<
+  import('../src/types/world').BiomeId,
+  BiomeAtmosphereProfile
+> = {
+  primordial_dirt: {
+    fogHex: '#070911',
+    fogDensity: 0.019,
+    hemiSkyHex: '#7ca7d6',
+    hemiGroundHex: '#231814',
+    keyLightHex: '#ffe0b2',
+    footstepDustHex: '#c7a480',
+  },
+  inner_chasm: {
+    fogHex: '#05070e',
+    fogDensity: 0.023,
+    hemiSkyHex: '#64748b',
+    hemiGroundHex: '#0f1320',
+    keyLightHex: '#cbd5e1',
+    footstepDustHex: '#94a3b8',
+  },
+  red_clay: {
+    fogHex: '#140a0b',
+    fogDensity: 0.02,
+    hemiSkyHex: '#d89b78',
+    hemiGroundHex: '#2a1310',
+    keyLightHex: '#ffd2a6',
+    footstepDustHex: '#d48262',
+  },
+  ancient_stone: {
+    fogHex: '#080e16',
+    fogDensity: 0.019,
+    hemiSkyHex: '#8ab4d8',
+    hemiGroundHex: '#18202c',
+    keyLightHex: '#dbeafe',
+    footstepDustHex: '#9aa8ba',
+  },
+  great_barrier: {
+    fogHex: '#070c16',
+    fogDensity: 0.021,
+    hemiSkyHex: '#7aa7db',
+    hemiGroundHex: '#141c2a',
+    keyLightHex: '#cfe6ff',
+    footstepDustHex: '#8fa3be',
+  },
+  jade_forest: {
+    fogHex: '#06120d',
+    fogDensity: 0.019,
+    hemiSkyHex: '#72cf9d',
+    hemiGroundHex: '#11261b',
+    keyLightHex: '#d9f99d',
+    footstepDustHex: '#68b882',
+  },
+  sunken_sea: {
+    fogHex: '#05111c',
+    fogDensity: 0.019,
+    hemiSkyHex: '#67c8f0',
+    hemiGroundHex: '#0e2233',
+    keyLightHex: '#bae6fd',
+    footstepDustHex: '#7cc7e0',
+  },
+  scorching_desert: {
+    fogHex: '#170b06',
+    fogDensity: 0.018,
+    hemiSkyHex: '#f6b16a',
+    hemiGroundHex: '#2d170c',
+    keyLightHex: '#fde68a',
+    footstepDustHex: '#e2b16e',
+  },
+  starlight_frontier: {
+    fogHex: '#10081c',
+    fogDensity: 0.019,
+    hemiSkyHex: '#c490fa',
+    hemiGroundHex: '#1f1233',
+    keyLightHex: '#f0abfc',
+    footstepDustHex: '#c4b5fd',
+  },
+  fossil_passage: {
+    fogHex: '#100d0a',
+    fogDensity: 0.021,
+    hemiSkyHex: '#c4b394',
+    hemiGroundHex: '#231d16',
+    keyLightHex: '#fef3c7',
+    footstepDustHex: '#b8aa90',
+  },
+  void_reach: {
+    fogHex: '#0a0516',
+    fogDensity: 0.022,
+    hemiSkyHex: '#a78bfa',
+    hemiGroundHex: '#170c2b',
+    keyLightHex: '#ddd6fe',
+    footstepDustHex: '#a78bfa',
+  },
+};
+
+export function getBiomeAtmosphere(biomeId: string): BiomeAtmosphereProfile {
+  const canonical =
+    (biomeId in BIOME_ATMOSPHERE_PROFILES
+      ? (biomeId as import('../src/types/world').BiomeId)
+      : LEGACY_BIOME_ALIASES[biomeId]) ?? 'primordial_dirt';
+  return BIOME_ATMOSPHERE_PROFILES[canonical];
+}
+
 export function wrapAmbientCoord(worldCoord: number, focusCoord: number, span: number): number {
   const half = span * 0.5;
   const rel = ((((worldCoord - focusCoord + half) % span) + span) % span) - half;

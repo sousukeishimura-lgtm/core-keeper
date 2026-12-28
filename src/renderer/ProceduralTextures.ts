@@ -49,23 +49,33 @@ export function createProceduralTextures(): ProceduralTextureBundle {
   // 1. Expressive 16x16 pixel-art explorer face
   const face = makeCanvas(16, 16);
   const fctx = face.ctx;
-  fctx.fillStyle = '#f2c7a2';
+  fctx.fillStyle = '#f4cca6';
   fctx.fillRect(0, 0, 16, 16);
-  // Subtle hair/brow shadow at top and chin shading at bottom
-  fctx.fillStyle = '#d9a47e';
-  fctx.fillRect(0, 0, 16, 3);
+  // Soft forehead/brow shadow & cheek/chin shading
+  fctx.fillStyle = '#d39d76';
+  fctx.fillRect(0, 0, 16, 2);
   fctx.fillRect(0, 14, 16, 2);
-  fctx.fillStyle = '#e5b38c';
+  fctx.fillStyle = '#e4ae86';
+  fctx.fillRect(0, 2, 16, 1);
   fctx.fillRect(0, 12, 16, 2);
-  // Left & right pixel eyes with crisp white glint
+  fctx.fillRect(0, 0, 1, 16);
+  fctx.fillRect(15, 0, 1, 16);
+  // Subtle brows
+  fctx.fillStyle = '#8b5e42';
+  fctx.fillRect(3, 5, 3, 1);
+  fctx.fillRect(10, 5, 3, 1);
+  // Left & right pixel eyes with iris tint and crisp white glint
   fctx.fillStyle = '#141926';
   fctx.fillRect(3, 6, 3, 4);
   fctx.fillRect(10, 6, 3, 4);
+  fctx.fillStyle = '#334155';
+  fctx.fillRect(4, 9, 2, 1);
+  fctx.fillRect(11, 9, 2, 1);
   fctx.fillStyle = '#ffffff';
   fctx.fillRect(3, 6, 1, 1);
   fctx.fillRect(10, 6, 1, 1);
-  // Subtle rosy cheeks
-  fctx.fillStyle = '#e6988a';
+  // Soft rosy cheeks
+  fctx.fillStyle = '#ea9384';
   fctx.fillRect(2, 10, 2, 1);
   fctx.fillRect(12, 10, 2, 1);
   // Tiny determined mouth
@@ -78,38 +88,60 @@ export function createProceduralTextures(): ProceduralTextureBundle {
   const actx = armor.ctx;
   actx.fillStyle = '#d8dce3';
   actx.fillRect(0, 0, 16, 16);
-  // Top shoulder sheen
-  actx.fillStyle = '#f1f5f9';
-  actx.fillRect(0, 0, 16, 3);
-  // Vertical chest seam & rivets
-  actx.fillStyle = '#b6beca';
+  // Beveled pauldrons & top shoulder sheen
+  actx.fillStyle = '#f8fafc';
+  actx.fillRect(0, 0, 16, 2);
+  actx.fillRect(1, 2, 4, 2);
+  actx.fillRect(11, 2, 4, 2);
+  // Vertical chest ridge highlight & seam
+  actx.fillStyle = '#eef2f6';
+  actx.fillRect(6, 2, 1, 8);
+  actx.fillStyle = '#aeb6c4';
   actx.fillRect(7, 3, 2, 10);
   actx.fillRect(0, 12, 16, 4);
-  // Dark belt band with brass center buckle feel (value contrast)
-  actx.fillStyle = '#5c6472';
+  // Corner metallic rivets
+  actx.fillStyle = '#64748b';
+  actx.fillRect(2, 3, 1, 1);
+  actx.fillRect(13, 3, 1, 1);
+  actx.fillRect(2, 8, 1, 1);
+  actx.fillRect(13, 8, 1, 1);
+  // Shaded belt band with beveled brass center buckle
+  actx.fillStyle = '#475569';
   actx.fillRect(0, 10, 16, 2);
-  actx.fillStyle = '#fde68a';
+  actx.fillStyle = '#f59e0b';
   actx.fillRect(6, 10, 4, 2);
+  actx.fillStyle = '#fef3c7';
+  actx.fillRect(6, 10, 3, 1);
   // Edge border bevel
-  actx.fillStyle = '#949eab';
+  actx.fillStyle = '#8b95a5';
   actx.fillRect(0, 0, 1, 16);
   actx.fillRect(15, 0, 1, 16);
   const armorTexture = finalizePixelTexture(armor.canvas);
 
-  // 3. Woven 16x16 cloak mantle texture with subtle bottom hem trim
+  // 3. Woven 16x16 cloak mantle texture with multi-tone folds & stitched hem trim
   const cloak = makeCanvas(16, 16);
   const cctx = cloak.ctx;
   cctx.fillStyle = '#e5e7eb';
   cctx.fillRect(0, 0, 16, 16);
-  // Fabric folds
-  cctx.fillStyle = '#c4c9d4';
-  cctx.fillRect(3, 0, 2, 14);
-  cctx.fillRect(11, 0, 2, 14);
+  // Shoulder sheen
   cctx.fillStyle = '#f8fafc';
   cctx.fillRect(0, 0, 16, 2);
-  // Hem trim
+  // Multi-tone vertical fabric folds
+  cctx.fillStyle = '#c4c9d4';
+  cctx.fillRect(3, 1, 2, 12);
+  cctx.fillRect(11, 1, 2, 12);
+  cctx.fillStyle = '#d1d5db';
+  cctx.fillRect(7, 2, 2, 11);
+  cctx.fillStyle = '#f1f5f9';
+  cctx.fillRect(5, 2, 1, 10);
+  cctx.fillRect(10, 2, 1, 10);
+  // Stitched lower border trim
   cctx.fillStyle = '#9ca3af';
   cctx.fillRect(0, 13, 16, 3);
+  cctx.fillStyle = '#f8fafc';
+  for (let x = 1; x < 16; x += 3) {
+    cctx.fillRect(x, 14, 1, 1);
+  }
   const cloakTexture = finalizePixelTexture(cloak.canvas);
 
   // 4. Soft radial contact shadow disc (64x64)

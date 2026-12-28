@@ -61,16 +61,15 @@ export const RanchModal: React.FC<RanchModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="ranch-modal-title"
       data-testid="ranch-modal"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-4 max-h-[92dvh] flex flex-col">
+      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[92dvh] flex flex-col">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-[#c89a4b]/25 pb-3 shrink-0">
+        <div className="flex items-start justify-between gap-3 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
           <div className="min-w-0">
             <h2
               id="ranch-modal-title"
@@ -78,16 +77,17 @@ export const RanchModal: React.FC<RanchModalProps> = ({
             >
               牧場管理 · 全7種家畜<span className="hidden sm:inline">システム (V)</span>
             </h2>
-            <p className="text-[11px] sm:text-xs text-[#a9a08d] mt-0.5">
-              成体は10分毎2食で産物生産 / 幼体は20分毎1食×8回で成長 / 同種成体ペア+累計30食以上で繁殖・色遺伝
+            <p className="text-[11px] sm:text-xs text-[#a9a08d] mt-0.5 truncate">
+              給餌・成長・繁殖・色変異遺伝およびエサ箱を一元管理
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer whitespace-nowrap shrink-0"
+            className="abyss-btn-close cursor-pointer whitespace-nowrap shrink-0"
           >
-            閉じる (Esc)
+            <span>閉じる</span>
+            <span className="abyss-kbd">Esc</span>
           </button>
         </div>
 

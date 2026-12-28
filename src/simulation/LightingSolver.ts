@@ -235,6 +235,92 @@ function isRayOccludedGrid(
   return false;
 }
 
+function isRayOccludedLocalFast(
+  lx0: number,
+  ly0: number,
+  startLx: number,
+  startLy: number,
+  targetLx: number,
+  targetLy: number,
+  size: number,
+  opaqueCache: Uint8Array,
+): boolean {
+  let tx = startLx;
+  let ty = startLy;
+  const adx = Math.abs(targetLx - startLx);
+  const ady = Math.abs(targetLy - startLy);
+  if (adx + ady <= 1) {
+    return false;
+  }
+
+  const dx = targetLx + 0.5 - lx0;
+  const dy = targetLy + 0.5 - ly0;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+
+  const tDeltaX = stepX !== 0 ? Math.abs(1 / dx) : Number.POSITIVE_INFINITY;
+  const tDeltaY = stepY !== 0 ? Math.abs(1 / dy) : Number.POSITIVE_INFINITY;
+
+  let tMaxX =
+    stepX > 0
+      ? (tx + 1 - lx0) / dx
+      : stepX < 0
+        ? (tx - lx0) / dx
+        : Number.POSITIVE_INFINITY;
+  let tMaxY =
+    stepY > 0
+      ? (ty + 1 - ly0) / dy
+      : stepY < 0
+        ? (ty - ly0) / dy
+        : Number.POSITIVE_INFINITY;
+
+  const EPS = 1e-9;
+  const maxSteps = adx + ady + 2;
+
+  for (let i = 0; i < maxSteps && (tx !== targetLx || ty !== targetLy); i++) {
+    if (Math.abs(tMaxX - tMaxY) <= EPS) {
+      const flank1X = tx + stepX;
+      const flank1Y = ty;
+      const flank2X = tx;
+      const flank2Y = ty + stepY;
+      const flank1Blocked =
+        !(flank1X === startLx && flank1Y === startLy) &&
+        !(flank1X === targetLx && flank1Y === targetLy) &&
+        opaqueCache[flank1Y * size + flank1X] === 1;
+      if (
+        flank1Blocked &&
+        !(flank2X === startLx && flank2Y === startLy) &&
+        !(flank2X === targetLx && flank2Y === targetLy) &&
+        opaqueCache[flank2Y * size + flank2X] === 1
+      ) {
+        return true;
+      }
+      tx += stepX;
+      ty += stepY;
+      tMaxX += tDeltaX;
+      tMaxY += tDeltaY;
+    } else if (tMaxX < tMaxY) {
+      tx += stepX;
+      tMaxX += tDeltaX;
+    } else {
+      ty += stepY;
+      tMaxY += tDeltaY;
+    }
+
+    if (tx === targetLx && ty === targetLy) {
+      return false;
+    }
+    if (tx === startLx && ty === startLy) {
+      continue;
+    }
+    if (opaqueCache[ty * size + tx] === 1) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Computes a wall-occluded dynamic lightmap over a (size x size) tile window
  * centered on (centerX, centerY). Written into an RGBA Uint8Array for GPU DataTexture upload.
@@ -248,6 +334,7 @@ export function solveDynamicLightMap(
   lights: LightSource[],
   isOpaque: (tx: number, ty: number) => boolean,
   outBuffer?: Uint8Array,
+  fillOpacityGrid?: (originX: number, originY: number, size: number, outOpaque: Uint8Array) => void,
 ): LightGridOutput {
   const half = Math.floor(size / 2);
   const originX = Math.floor(centerX) - half;
@@ -259,12 +346,16 @@ export function solveDynamicLightMap(
   const pool = getWorkPool(size);
   const { opaqueCache, accumR, accumG, accumB } = pool;
 
-  // Pre-build local opacity cache to avoid repeated chunk lookups during raymarch
-  for (let gy = 0; gy < size; gy++) {
-    const ty = originY + gy;
-    const rowOff = gy * size;
-    for (let gx = 0; gx < size; gx++) {
-      opaqueCache[rowOff + gx] = isOpaque(originX + gx, ty) ? 1 : 0;
+  if (fillOpacityGrid) {
+    fillOpacityGrid(originX, originY, size, opaqueCache);
+  } else {
+    // Pre-build local opacity cache to avoid repeated chunk lookups during raymarch
+    for (let gy = 0; gy < size; gy++) {
+      const ty = originY + gy;
+      const rowOff = gy * size;
+      for (let gx = 0; gx < size; gx++) {
+        opaqueCache[rowOff + gx] = isOpaque(originX + gx, ty) ? 1 : 0;
+      }
     }
   }
 
@@ -277,13 +368,28 @@ export function solveDynamicLightMap(
     const r = light.radius;
     if (r <= 0.1 || light.intensity <= 0.01) continue;
 
-    const minGx = Math.max(0, Math.floor(light.x - r) - originX);
-    const maxGx = Math.min(size - 1, Math.ceil(light.x + r) - originX);
-    const minGy = Math.max(0, Math.floor(light.y - r) - originY);
-    const maxGy = Math.min(size - 1, Math.ceil(light.y + r) - originY);
+    // Conservative effective cutoff radius so zero tiles with falloff > 0.008 are skipped
+    const minNorm = Math.sqrt(0.0079 / light.intensity);
+    if (minNorm >= 1) continue;
+    const effR = r * (1 - minNorm);
+    const effRSq = effR * effR;
 
-    const rSq = r * r;
+    const minGx = Math.max(0, Math.floor(light.x - effR) - originX);
+    const maxGx = Math.min(size - 1, Math.ceil(light.x + effR) - originX);
+    const minGy = Math.max(0, Math.floor(light.y - effR) - originY);
+    const maxGy = Math.min(size - 1, Math.ceil(light.y + effR) - originY);
+    if (minGx > maxGx || minGy > maxGy) continue;
+
     const invR = 1 / r;
+    const startLx = Math.floor(light.x) - originX;
+    const startLy = Math.floor(light.y) - originY;
+    const lightInsideGrid = startLx >= 0 && startLx < size && startLy >= 0 && startLy < size;
+    const lx0 = light.x - originX;
+    const ly0 = light.y - originY;
+    const lightIntensity = light.intensity;
+    const lightR = light.color[0];
+    const lightG = light.color[1];
+    const lightB = light.color[2];
 
     for (let gy = minGy; gy <= maxGy; gy++) {
       const ty = originY + gy + 0.5;
@@ -294,14 +400,17 @@ export function solveDynamicLightMap(
         const tx = originX + gx + 0.5;
         const dx = tx - light.x;
         const distSq = dx * dx + dySq;
-        if (distSq >= rSq) continue;
+        if (distSq >= effRSq) continue;
 
         const dist = Math.sqrt(distSq);
         const norm = 1 - dist * invR;
-        const falloff = norm * norm * light.intensity;
+        const falloff = norm * norm * lightIntensity;
         if (falloff <= 0.008) continue;
 
-        if (isRayOccludedGrid(light.x, light.y, tx, ty, originX, originY, size, opaqueCache, isOpaque)) {
+        const occluded = lightInsideGrid
+          ? isRayOccludedLocalFast(lx0, ly0, startLx, startLy, gx, gy, size, opaqueCache)
+          : isRayOccludedGrid(light.x, light.y, tx, ty, originX, originY, size, opaqueCache, isOpaque);
+        if (occluded) {
           continue;
         }
 
@@ -309,9 +418,9 @@ export function solveDynamicLightMap(
         // Walls facing the light receive a crisp rim so cavern silhouettes read clearly
         const wallAtten = opaqueCache[idx] === 1 ? 0.88 : 1.0;
         const contrib = falloff * wallAtten;
-        accumR[idx] += light.color[0] * contrib;
-        accumG[idx] += light.color[1] * contrib;
-        accumB[idx] += light.color[2] * contrib;
+        accumR[idx] += lightR * contrib;
+        accumG[idx] += lightG * contrib;
+        accumB[idx] += lightB * contrib;
       }
     }
   }

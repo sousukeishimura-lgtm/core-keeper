@@ -101,21 +101,20 @@ export const CookingModal: React.FC<CookingModalProps> = ({
     <div
       ref={dialogRef}
       tabIndex={-1}
-      className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.80)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2.5 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="cooking-modal-title"
     >
-      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 flex flex-col gap-3.5 sm:gap-4 max-h-[94dvh] overflow-y-auto">
+      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 flex flex-col gap-3.5 sm:gap-4 max-h-[92dvh] overflow-y-auto">
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3 shrink-0">
+          <div className="min-w-0">
             <h2 id="cooking-modal-title" className="font-display text-lg sm:text-xl font-bold text-[#f5ecd7]">
               調理鍋 · 2スロット料理合成
             </h2>
-            <p className="text-xs text-[#a9a08d]">
-              順序無関係合成 · 同種バフは最大値適用 · 手動で料理を取り出すたびに調理XP +1 (Lv100まで累計5,000回)
+            <p className="text-xs text-[#a9a08d] truncate">
+              2つの食材からバフ料理を合成・図鑑登録（手動取出で調理XP獲得）
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -125,9 +124,10 @@ export const CookingModal: React.FC<CookingModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer"
+              className="abyss-btn-close cursor-pointer whitespace-nowrap shrink-0"
             >
-              閉じる (Esc)
+              <span>閉じる</span>
+              <span className="abyss-kbd">Esc</span>
             </button>
           </div>
         </div>

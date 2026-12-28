@@ -73,6 +73,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   useModalFocusTrap(dialogRef, onClose);
   const [selectedRef, setSelectedRef] = useState<SlotLocationRef | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<InventorySlot | null>(null);
+  const [pouchFilter, setPouchFilter] = useState<'all' | PouchKind>('all');
 
   const isOnline = hud.playMode === 'online';
   const canSmeltHere = Boolean(hud.nearbyHasFurnace);
@@ -275,8 +276,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
-      style={{ backgroundColor: 'rgba(7, 9, 14, 0.78)' }}
+      className="abyss-backdrop fixed inset-0 z-30 flex items-center justify-center p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="inv-modal-title"
@@ -284,7 +284,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
       ref={dialogRef}
       tabIndex={-1}
     >
-      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[94dvh] overflow-y-auto">
+      <div className="abyss-panel rounded-lg w-full max-w-5xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 max-h-[92dvh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-[#c89a4b]/25 pb-2.5 sm:pb-3">
           <div className="min-w-0">
@@ -292,15 +292,16 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
               インベントリ · 装備 · 4種専用ポーチ
             </h2>
             <p className="text-[11px] sm:text-xs text-[#a9a08d]">
-              タップで選択・入替 / ダブルタップで即時装備・使用・格納（ポーチ内素材も製作に自動使用）
+              タップで選択・入替 / ダブルタップで即時装備・使用・格納
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium text-[#e7e2d5] bg-[#1a202b] hover:bg-[#252e3e] border border-[#8c7e66]/35 rounded cursor-pointer shrink-0"
+            className="abyss-btn-close cursor-pointer shrink-0 whitespace-nowrap"
           >
-            閉じる (Esc)
+            <span>閉じる</span>
+            <span className="abyss-kbd">Esc</span>
           </button>
         </div>
 
@@ -309,7 +310,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           {/* Left: 3 Switchable Equipment Loadouts & Combat Stats */}
           <div className="space-y-3 border-b lg:border-b-0 lg:border-r border-[#c89a4b]/15 pb-3 lg:pb-0 lg:pr-4">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#e6d9bf]">装備セット (Q切替)</span>
+              <span className="abyss-section-label">装備セット (Q切替)</span>
               <div className="flex gap-1">
                 {[0, 1, 2].map((idx) => (
                   <button
@@ -369,7 +370,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           {/* Center: 10-slot Hotbar + 30-slot Main Bag */}
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-[#d6be8a]">ホットバー (10枠)</div>
+              <div className="abyss-section-label">ホットバー (10枠)</div>
               <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 sm:gap-1 justify-items-center">
                 {hud.hotbar.map((slot, idx) =>
                   renderSlotCell(
@@ -382,7 +383,7 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-[#c7beab]">メインバッグ (30枠)</div>
+              <div className="abyss-section-label">メインバッグ (30枠)</div>
               <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 sm:gap-1 justify-items-center">
                 {hud.inventory.map((slot, idx) =>
                   renderSlotCell(slot, { container: 'inventory', index: idx }),
@@ -391,11 +392,11 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             </div>
 
             {/* Selected / Hovered Item Inspector */}
-            <div className="bg-[#0d1017] border border-[#8c7e66]/25 rounded p-2.5 min-h-[62px] flex items-center justify-between gap-3">
+            <div className="abyss-panel-subtle rounded p-2.5 min-h-[60px] flex items-center justify-between gap-3">
               {inspectDef && inspectSlot ? (
                 <>
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-[#f5ecd7]">
                         {inspectSlot.cookedData ? inspectSlot.cookedData.dishName : inspectDef.name}
                       </span>
@@ -454,8 +455,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             <div className="space-y-3 border-t lg:border-t-0 lg:border-l border-[#c89a4b]/15 pt-3 lg:pt-0 lg:pl-4">
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="block text-xs font-semibold text-[#e2a94b]">
-                    チェスト名 (座標 {openChest.tx}, {openChest.ty})
+                  <label className="abyss-section-label">
+                    チェスト ({openChest.tx}, {openChest.ty})
                   </label>
                   {openChestSummary && (
                     <span
@@ -515,23 +516,19 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
           )}
         </div>
 
-        {/* Phase 5: 4 Scrollable Dedicated Pouches (Ore / Seed / Fish / Valuable) */}
+        {/* Dedicated Pouches Section */}
         <div
           data-testid="inventory-pouches-section"
           className="border-t border-[#c89a4b]/25 pt-3 space-y-2.5"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-xs sm:text-sm font-bold text-[#f5e7c9]">
-                4種専用ポーチ（スクロール対応 · 拡張 5→8→10枠）
-              </h3>
-              <p className="text-[11px] text-[#9e9684]">
-                {isOnline
-                  ? 'オンラインモードでは専用ポーチは利用できません（サーバー非同期のため読み取り専用）'
-                  : '鉱石・種・魚・貴重品を自動で分別収納。製作や調理、補強時にそのまま消費できます。'}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
+          {isOnline ? (
+            <div className="abyss-panel-subtle rounded px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="abyss-section-label shrink-0">専用ポーチ</span>
+                <span className="text-xs text-[#9fb3c8]">
+                  専用ポーチはローカル専用です（オンラインではバッグとチェストを利用）
+                </span>
+              </div>
               <button
                 type="button"
                 data-testid="inventory-craft-all-ingots-btn"
@@ -539,113 +536,165 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
                 onClick={onCraftAllIngots}
                 title={
                   canSmeltHere
-                    ? 'インベントリと鉱石ポーチ内の鉱石をまとめてインゴットに精錬します'
+                    ? 'インベントリ内の鉱石をまとめてインゴットに精錬します'
                     : '精錬炉を設置し、その近くで使用できます'
                 }
-                className={`px-3 py-1.5 text-xs font-bold rounded shrink-0 transition-colors ${
+                className={`px-3 py-1 text-xs font-bold rounded shrink-0 transition-colors ${
                   canSmeltHere && craftableIngotTotal > 0
                     ? 'bg-[#f59e0b] hover:bg-[#fbbf24] text-[#13110d] cursor-pointer'
                     : 'bg-[#1a1f29] text-[#7a7364] border border-[#8c7e66]/25 cursor-not-allowed'
                 }`}
               >
                 {!canSmeltHere
-                  ? 'インゴット一括製作 (精錬炉が必要)'
+                  ? '一括精錬 (精錬炉が必要)'
                   : craftableIngotTotal > 0
-                    ? `インゴット一括製作 (×${craftableIngotTotal})`
-                    : 'インゴット一括製作 (鉱石なし)'}
-              </button>
-              <button
-                type="button"
-                data-testid="pouch-autostore-btn"
-                disabled={isOnline}
-                onClick={() => {
-                  if (!isOnline) onStoreToPouches();
-                }}
-                className={`px-3 py-1.5 text-xs font-bold rounded shrink-0 ${
-                  isOnline
-                    ? 'bg-[#1a1f29] text-[#7a7364] border border-[#8c7e66]/25 cursor-not-allowed'
-                    : 'bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer'
-                }`}
-              >
-                対応アイテムを自動収納
+                    ? `一括精錬 (×${craftableIngotTotal})`
+                    : '一括精錬 (鉱石なし)'}
               </button>
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {POUCH_KINDS.map((kind) => {
-              const pouch = hud.pouches[kind];
-              const used = pouch.slots.filter((s) => s !== null).length;
-              const upgrade = getPouchUpgradeCost(pouch.tier);
-
-              return (
-                <div
-                  key={kind}
-                  data-testid={`pouch-panel-${kind}`}
-                  className="bg-[#11151f] border border-[#8c7e66]/25 rounded p-2.5 space-y-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="text-xs font-bold truncate"
-                        style={{ color: POUCH_LABELS[kind].accentHex }}
-                      >
-                        {POUCH_LABELS[kind].name}
-                      </span>
-                      <span className="text-[10px] font-mono-num text-[#a9a08d]">
-                        {POUCH_TIER_LABEL[pouch.tier]} · {used}/{pouch.slots.length}
-                      </span>
-                    </div>
-                    {upgrade ? (
-                      <button
-                        type="button"
-                        data-testid={`pouch-upgrade-${kind}`}
-                        disabled={isOnline}
-                        onClick={() => {
-                          if (!isOnline) onUpgradePouch(kind);
-                        }}
-                        title={upgrade.ingredients
-                          .map((i) => `${getItemDef(i.itemId)?.name ?? i.itemId}×${i.count}`)
-                          .join(' + ')}
-                        className={`px-2 py-0.5 text-[10px] font-semibold rounded border shrink-0 whitespace-nowrap ${
-                          isOnline
-                            ? 'bg-[#1a1f29] border-[#8c7e66]/25 text-[#7a7364] cursor-not-allowed'
-                            : 'bg-[#182534] hover:bg-[#22354a] border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer'
-                        }`}
-                      >
-                        拡張→{upgrade.nextSlots}枠 (
-                        {upgrade.ingredients
-                          .map((i) => {
-                            const shortNames: Record<string, string> = {
-                              copper_ingot: '銅塊',
-                              slime_gel: 'ジェル',
-                              iron_ingot: '鉄塊',
-                              ranch_wool: 'ウール',
-                            };
-                            const label =
-                              shortNames[i.itemId] ?? getItemDef(i.itemId)?.name ?? i.itemId;
-                            return `${label}${i.count}`;
-                          })
-                          .join('+')}
-                        )
-                      </button>
-                    ) : (
-                      <span className="text-[10px] font-mono-num text-[#34d399] shrink-0">
-                        最大拡張済
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Horizontally scrollable pouch slots */}
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-                    {pouch.slots.map((slot, idx) =>
-                      renderSlotCell(slot, { container: 'pouch', pouchKind: kind, index: idx }),
-                    )}
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="abyss-section-label">専用ポーチ (5→8→10枠)</span>
+                  <div className="flex items-center gap-1" role="tablist" aria-label="ポーチ表示フィルタ">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={pouchFilter === 'all'}
+                      onClick={() => setPouchFilter('all')}
+                      className={`px-2 py-0.5 text-[10px] font-semibold rounded border cursor-pointer transition-colors ${
+                        pouchFilter === 'all'
+                          ? 'bg-[#2a2215] text-[#fde68a] border-[#e2a94b]/65'
+                          : 'bg-[#121620] text-[#b5ac9a] border-[#8c7e66]/25 hover:text-[#f5ecd7]'
+                      }`}
+                    >
+                      全て
+                    </button>
+                    {POUCH_KINDS.map((kind) => {
+                      const active = pouchFilter === kind;
+                      return (
+                        <button
+                          key={kind}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setPouchFilter(kind)}
+                          className={`px-2 py-0.5 text-[10px] font-semibold rounded border cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-[#2a2215] text-[#fde68a] border-[#e2a94b]/65'
+                              : 'bg-[#121620] text-[#b5ac9a] border-[#8c7e66]/25 hover:text-[#f5ecd7]'
+                          }`}
+                        >
+                          {POUCH_LABELS[kind].name.replace('ポーチ', '')}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="inventory-craft-all-ingots-btn"
+                    disabled={!canSmeltHere || craftableIngotTotal <= 0}
+                    onClick={onCraftAllIngots}
+                    title={
+                      canSmeltHere
+                        ? 'インベントリと鉱石ポーチ内の鉱石をまとめてインゴットに精錬します'
+                        : '精錬炉を設置し、その近くで使用できます'
+                    }
+                    className={`px-2.5 py-1 text-xs font-bold rounded shrink-0 transition-colors ${
+                      canSmeltHere && craftableIngotTotal > 0
+                        ? 'bg-[#f59e0b] hover:bg-[#fbbf24] text-[#13110d] cursor-pointer'
+                        : 'bg-[#1a1f29] text-[#7a7364] border border-[#8c7e66]/25 cursor-not-allowed'
+                    }`}
+                  >
+                    {!canSmeltHere
+                      ? '一括精錬 (精錬炉が必要)'
+                      : craftableIngotTotal > 0
+                        ? `一括精錬 (×${craftableIngotTotal})`
+                        : '一括精錬 (鉱石なし)'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="pouch-autostore-btn"
+                    onClick={onStoreToPouches}
+                    className="px-2.5 py-1 text-xs font-bold rounded shrink-0 bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer"
+                  >
+                    自動収納
+                  </button>
+                </div>
+              </div>
+
+              <div className={`grid gap-2.5 ${pouchFilter === 'all' ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'}`}>
+                {POUCH_KINDS.filter((kind) => pouchFilter === 'all' || pouchFilter === kind).map((kind) => {
+                  const pouch = hud.pouches[kind];
+                  const used = pouch.slots.filter((s) => s !== null).length;
+                  const upgrade = getPouchUpgradeCost(pouch.tier);
+
+                  return (
+                    <div
+                      key={kind}
+                      data-testid={`pouch-panel-${kind}`}
+                      className="abyss-panel-subtle rounded p-2.5 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="text-xs font-bold truncate"
+                            style={{ color: POUCH_LABELS[kind].accentHex }}
+                          >
+                            {POUCH_LABELS[kind].name}
+                          </span>
+                          <span className="text-[10px] font-mono-num text-[#a9a08d]">
+                            {POUCH_TIER_LABEL[pouch.tier]} · {used}/{pouch.slots.length}
+                          </span>
+                        </div>
+                        {upgrade ? (
+                          <button
+                            type="button"
+                            data-testid={`pouch-upgrade-${kind}`}
+                            onClick={() => onUpgradePouch(kind)}
+                            title={upgrade.ingredients
+                              .map((i) => `${getItemDef(i.itemId)?.name ?? i.itemId}×${i.count}`)
+                              .join(' + ')}
+                            className="px-2 py-0.5 text-[10px] font-semibold rounded border shrink-0 whitespace-nowrap bg-[#182534] hover:bg-[#22354a] border-[#38bdf8]/45 text-[#bae6fd] cursor-pointer"
+                          >
+                            拡張→{upgrade.nextSlots}枠 (
+                            {upgrade.ingredients
+                              .map((i) => {
+                                const shortNames: Record<string, string> = {
+                                  copper_ingot: '銅塊',
+                                  slime_gel: 'ジェル',
+                                  iron_ingot: '鉄塊',
+                                  ranch_wool: 'ウール',
+                                };
+                                const label =
+                                  shortNames[i.itemId] ?? getItemDef(i.itemId)?.name ?? i.itemId;
+                                return `${label}${i.count}`;
+                              })
+                              .join('+')}
+                            )
+                          </button>
+                        ) : (
+                          <span className="text-[10px] font-mono-num text-[#34d399] shrink-0">
+                            最大拡張済
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Horizontally scrollable pouch slots */}
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                        {pouch.slots.map((slot, idx) =>
+                          renderSlotCell(slot, { container: 'pouch', pouchKind: kind, index: idx }),
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

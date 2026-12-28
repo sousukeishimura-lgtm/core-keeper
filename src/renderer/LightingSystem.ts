@@ -108,6 +108,7 @@ export class LightingSystem {
     lights: LightSource[],
     isOpaque: (tx: number, ty: number) => boolean,
     elapsedSec: number,
+    fillOpacityGrid?: (originX: number, originY: number, size: number, outOpaque: Uint8Array) => void,
   ): void {
     this.uniforms.uTime.value = elapsedSec;
 
@@ -139,6 +140,7 @@ export class LightingSystem {
       lights,
       isOpaque,
       this.data,
+      fillOpacityGrid,
     );
     this.lastOriginX = result.originX;
     this.lastOriginY = result.originY;

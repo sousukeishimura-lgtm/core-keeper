@@ -2,12 +2,13 @@ import {
   ALL_BOSSES,
   ALL_CATTLE_SPECIES,
   BOUNDARY_WAVE_AMPLITUDE,
+  GROUND_WALKABLE,
+  OVERLAY_BLOCKS_MOVEMENT,
+  OVERLAY_IS_BRIDGE,
   SPAWN_SAFE_RADIUS,
+  WALL_BLOCKS_LIGHT,
   WORLD_RADIUS_LIMIT,
   getBiomeDef,
-  getGroundDef,
-  getOverlayDef,
-  getWallDef,
 } from '../data/registry';
 import {
   BiomeDef,
@@ -114,6 +115,32 @@ export function voronoi2D(
   return { f1, edgeDist: f2 - f1, cellHash: nearestHash };
 }
 
+function voronoiEdgeDist(x: number, y: number, seed: number): number {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  let f1Sq = 999999;
+  let f2Sq = 999999;
+
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = xi + dx;
+      const cy = yi + dy;
+      const px = cx + hash2D(cx, cy, seed + 17);
+      const py = cy + hash2D(cx, cy, seed + 53);
+      const ddx = x - px;
+      const ddy = y - py;
+      const distSq = ddx * ddx + ddy * ddy;
+      if (distSq < f1Sq) {
+        f2Sq = f1Sq;
+        f1Sq = distSq;
+      } else if (distSq < f2Sq) {
+        f2Sq = distSq;
+      }
+    }
+  }
+  return Math.sqrt(f2Sq) - Math.sqrt(f1Sq);
+}
+
 const BOUNDARY_LUT_SIZE = 720; // 0.5-degree angular resolution covering full [0, 2*PI)
 const TWO_PI = Math.PI * 2;
 const RAD_TO_LUT = BOUNDARY_LUT_SIZE / TWO_PI;
@@ -183,17 +210,18 @@ function boundaryConvolutionOffset(angle: number, constants: SeedBiomeConstants,
   return (lut[idx0] + (lut[idx1] - lut[idx0]) * frac) * chaos;
 }
 
-/**
- * Resolves the concentric biome at tile coordinates (tx, ty) matching Section 4.3.
- */
-export function getBiomeIdAt(tx: number, ty: number, config: WorldConfig): BiomeId {
-  const constants = getSeedConstants(config.seed);
-  const dist = Math.hypot(tx, ty);
+function resolveBiomeIdWithDist(
+  tx: number,
+  ty: number,
+  dist: number,
+  constants: SeedBiomeConstants,
+  biomeChaos: number,
+): BiomeId {
   const angle = Math.atan2(ty, tx); // -PI..PI
   const normalizedAngle = ((angle * 180) / Math.PI + 360) % 360;
   const rotatedAngle = (normalizedAngle + constants.seedRotation) % 360;
 
-  const wave = boundaryConvolutionOffset(angle, constants, config.biomeChaos);
+  const wave = boundaryConvolutionOffset(angle, constants, biomeChaos);
   const warpedDist = Math.max(0, dist + wave * (dist > 30 ? 1 : dist / 30));
 
   if (warpedDist < 140) return 'primordial_dirt';
@@ -226,26 +254,33 @@ export function getBiomeIdAt(tx: number, ty: number, config: WorldConfig): Biome
   return 'void_reach';
 }
 
+/**
+ * Resolves the concentric biome at tile coordinates (tx, ty) matching Section 4.3.
+ */
+export function getBiomeIdAt(tx: number, ty: number, config: WorldConfig): BiomeId {
+  return resolveBiomeIdWithDist(
+    tx,
+    ty,
+    Math.hypot(tx, ty),
+    getSeedConstants(config.seed),
+    config.biomeChaos,
+  );
+}
+
 export function getBiomeAt(tx: number, ty: number, config: WorldConfig): BiomeDef {
   return getBiomeDef(getBiomeIdAt(tx, ty, config));
 }
 
 export function isTileWalkable(cell: number): boolean {
-  const wallId = getWallId(cell);
-  if (wallId !== WallId.None) return false;
-  const overlayId = getOverlayId(cell);
-  const overlayDef = getOverlayDef(overlayId);
-  if (overlayDef?.blocksMovement) return false;
-  if (overlayDef?.isBridge) return true;
-  const groundDef = getGroundDef(getGroundId(cell));
-  return groundDef.walkable;
+  if (getWallId(cell) !== WallId.None) return false;
+  const ov = getOverlayId(cell);
+  if (OVERLAY_BLOCKS_MOVEMENT[ov] === 1) return false;
+  if (OVERLAY_IS_BRIDGE[ov] === 1) return true;
+  return GROUND_WALKABLE[getGroundId(cell)] === 1;
 }
 
 export function doesTileBlockLight(cell: number): boolean {
-  const wallId = getWallId(cell);
-  if (wallId === WallId.None) return false;
-  const wallDef = getWallDef(wallId);
-  return wallDef ? wallDef.blocksLight : false;
+  return WALL_BLOCKS_LIGHT[(cell >>> 8) & 0xff] === 1;
 }
 
 export interface BossArenaPlacement {
@@ -449,6 +484,13 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
     }
   }
 
+  const seed = config.seed;
+  const biomeChaos = config.biomeChaos;
+  const cavernDensity = config.cavernDensity;
+  const oreDensity = config.oreDensity;
+  const tunnelThresh = 0.095 * cavernDensity;
+  const constants = getSeedConstants(seed);
+
   for (let ly = 0; ly < CHUNK_SIZE; ly++) {
     const ty = startY + ly;
     for (let lx = 0; lx < CHUNK_SIZE; lx++) {
@@ -470,7 +512,7 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           const adx = tx - arena.x;
           const ady = ty - arena.y;
           if (adx * adx + ady * ady <= arena.radius * arena.radius) {
-            if (getBiomeIdAt(tx, ty, config) === 'great_barrier') {
+            if (resolveBiomeIdWithDist(tx, ty, dist, constants, biomeChaos) === 'great_barrier') {
               break;
             }
             const torchRing = Math.max(5, Math.min(8, Math.floor(arena.radius * 0.65)));
@@ -544,11 +586,11 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
         continue;
       }
 
-      const biome = getBiomeAt(tx, ty, config);
+      const biome = getBiomeDef(resolveBiomeIdWithDist(tx, ty, dist, constants, biomeChaos));
 
       // Inner chasm ring (140..150): dramatic canyon with rocky stepping-stone islands & cardinal crossings
       if (biome.id === 'inner_chasm') {
-        const islandNoise = fbm2D(tx * 0.16, ty * 0.16, config.seed + 2207, 2);
+        const islandNoise = fbm2D(tx * 0.16, ty * 0.16, seed + 2207, 2);
         const onCardinalCrossing =
           (Math.abs(tx) <= 1 || Math.abs(ty) <= 1) && (dist < 143.5 || dist > 146.5);
         const isRockyIsland = islandNoise > 0.54;
@@ -556,7 +598,7 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           cells[idx] = packCell(GroundId.Stone, WallId.None, OverlayId.None);
         } else if (isRockyIsland) {
           const isPillar = islandNoise > 0.72;
-          const isOrePillar = isPillar && hash2D(tx, ty, config.seed + 2251) < 0.28;
+          const isOrePillar = isPillar && hash2D(tx, ty, seed + 2251) < 0.28;
           cells[idx] = packCell(
             GroundId.Dirt,
             isPillar ? WallId.Dirt : WallId.None,
@@ -574,20 +616,17 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
         continue;
       }
 
-      // Voronoi tunnels & chambers + FBM wall pockets
-      const vor = voronoi2D(tx * 0.055, ty * 0.055, config.seed + 307);
-      const caveNoise = fbm2D(tx * 0.075, ty * 0.075, config.seed + 911, 3);
-      const waterNoise = fbm2D(tx * 0.045, ty * 0.045, config.seed + 1777, 3);
-
-      // Winding Voronoi corridor passages ensure explorable caverns everywhere
-      const isTunnel = vor.edgeDist < 0.095 * config.cavernDensity;
-      const isChamber = caveNoise < (1 - biome.wallDensity) * config.cavernDensity;
+      // FBM chamber test first; skip Voronoi edge calculation when already open chamber
+      const caveNoise = fbm2D(tx * 0.075, ty * 0.075, seed + 911, 3);
+      const isChamber = caveNoise < (1 - biome.wallDensity) * cavernDensity;
+      const isTunnel = !isChamber && voronoiEdgeDist(tx * 0.055, ty * 0.055, seed + 307) < tunnelThresh;
 
       let groundId = biome.groundId;
       let wallId = WallId.None;
       let overlayId = OverlayId.None;
 
       if (isTunnel || isChamber) {
+        const waterNoise = fbm2D(tx * 0.045, ty * 0.045, seed + 1777, 3);
         // Open floor — occasionally water, lava (desert), or chasm pockets
         if (biome.id === 'sunken_sea' && waterNoise > 0.53) {
           groundId = GroundId.Water;
@@ -604,7 +643,7 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           groundId === biome.groundId &&
           (biome.id === 'primordial_dirt' || biome.id === 'jade_forest' || biome.id === 'red_clay')
         ) {
-          const propRoll = hash2D(tx, ty, config.seed + 4211);
+          const propRoll = hash2D(tx, ty, seed + 4211);
           if (propRoll < 0.014) {
             overlayId = OverlayId.GlowMushroom;
           }
@@ -617,7 +656,7 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           dist > SPAWN_SAFE_RADIUS + 4 &&
           (tx & 7) === 3 &&
           (ty & 7) === 3 &&
-          hash2D(tx, ty, config.seed + 13107) < 0.08
+          hash2D(tx, ty, seed + 13107) < 0.08
         ) {
           if (biome.id === 'primordial_dirt') {
             overlayId = OverlayId.OreBoulderCopper;
@@ -638,24 +677,31 @@ export function generateChunkCells(cx: number, cy: number, config: WorldConfig):
           }
         }
       } else {
-        // Solid wall with embedded ore veins
+        // Solid wall with embedded ore veins (hash gate skips FBM for non-candidate tiles)
         wallId = biome.wallId;
-        const oreCluster = fbm2D(tx * 0.18, ty * 0.18, config.seed + 6011, 2);
-        const oreRoll = hash2D(tx, ty, config.seed + 8831);
-        const threshold = biome.oreChance * config.oreDensity;
-        if (oreCluster > 0.62 && oreRoll < threshold * 2.4 && biome.primaryOreId !== OverlayId.None) {
-          overlayId =
-            oreRoll < threshold * 0.65 && biome.secondaryOreId !== OverlayId.None
-              ? biome.secondaryOreId
-              : biome.primaryOreId;
-        } else if (biome.id === 'primordial_dirt' || biome.id === 'jade_forest') {
+        const oreRoll = hash2D(tx, ty, seed + 8831);
+        const threshold = biome.oreChance * oreDensity;
+        if (biome.primaryOreId !== OverlayId.None && oreRoll < threshold * 2.4) {
+          const oreCluster = fbm2D(tx * 0.18, ty * 0.18, seed + 6011, 2);
+          if (oreCluster > 0.62) {
+            overlayId =
+              oreRoll < threshold * 0.65 && biome.secondaryOreId !== OverlayId.None
+                ? biome.secondaryOreId
+                : biome.primaryOreId;
+          }
+        }
+        if (
+          overlayId === OverlayId.None &&
+          (biome.id === 'primordial_dirt' || biome.id === 'jade_forest')
+        ) {
           // Natural underground tree roots / timber veins
-          const woodCluster = fbm2D(tx * 0.17, ty * 0.17, config.seed + 7331, 2);
-          const woodRoll = hash2D(tx, ty, config.seed + 9127);
-          const isDirtWood = biome.id === 'primordial_dirt' && woodCluster > 0.66 && woodRoll < 0.28;
-          const isForestWood = biome.id === 'jade_forest' && woodCluster > 0.58 && woodRoll < 0.42;
-          if (isDirtWood || isForestWood) {
-            wallId = WallId.Wood;
+          const woodRoll = hash2D(tx, ty, seed + 9127);
+          const isDirtBiome = biome.id === 'primordial_dirt';
+          if (woodRoll < (isDirtBiome ? 0.28 : 0.42)) {
+            const woodCluster = fbm2D(tx * 0.17, ty * 0.17, seed + 7331, 2);
+            if (woodCluster > (isDirtBiome ? 0.66 : 0.58)) {
+              wallId = WallId.Wood;
+            }
           }
         }
       }
