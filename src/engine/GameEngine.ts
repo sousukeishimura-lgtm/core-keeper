@@ -5442,7 +5442,7 @@ export class GameEngine {
     const movedDist = Math.hypot(this.player.x - prevX, this.player.y - prevY);
     if (movedDist > 0.0005) {
       this.markMetaDirty();
-      if (!dashStep.isDashing && Math.hypot(move.x, move.y) > 0.1) {
+      if (!dashStep.isDashing && this.player.swingTimer <= 0 && Math.hypot(move.x, move.y) > 0.1) {
         this.player.facingX = move.x;
         this.player.facingY = move.y;
       }
@@ -5587,7 +5587,7 @@ export class GameEngine {
         ? baseOnlineSpeed * ONLINE_BLOCK_SPEED_MULTIPLIER
         : baseOnlineSpeed;
 
-    if (Math.hypot(activeMoveX, activeMoveY) > 0.05) {
+    if (this.player.swingTimer <= 0 && Math.hypot(activeMoveX, activeMoveY) > 0.05) {
       this.player.facingX = activeMoveX;
       this.player.facingY = activeMoveY;
     }
@@ -6427,6 +6427,16 @@ export class GameEngine {
             };
           }
         }
+      }
+    }
+
+    if (wantsPrimary && !primaryHandledByPlacement && inReach) {
+      const aimDx = tx + 0.5 - this.player.x;
+      const aimDy = ty + 0.5 - this.player.y;
+      const aimLen = Math.hypot(aimDx, aimDy);
+      if (aimLen > 0.05) {
+        this.player.facingX = aimDx / aimLen;
+        this.player.facingY = aimDy / aimLen;
       }
     }
 

@@ -2001,6 +2001,14 @@ export class WorldSimulation {
 
     if (!result.hit) return rejectMine();
 
+    const mineDx = tx + 0.5 - runtime.record.x;
+    const mineDy = ty + 0.5 - runtime.record.y;
+    const mineLen = Math.hypot(mineDx, mineDy);
+    if (mineLen > 0.05) {
+      runtime.facingX = mineDx / mineLen;
+      runtime.facingY = mineDy / mineLen;
+    }
+
     const mineCooldownMs =
       !effectiveBareHand && selDef?.attackCooldownMs
         ? Math.max(ONLINE_MIN_MINE_COOLDOWN_MS, selDef.attackCooldownMs)

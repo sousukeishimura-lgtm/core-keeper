@@ -26,7 +26,7 @@ export const CHUNK_UNLOAD_GRACE_MS = 60_000;
 export const EMPTY_WORLD_UNLOAD_GRACE_MS = 60_000;
 export const WS_HEARTBEAT_INTERVAL_MS = 15_000;
 
-export const ONLINE_PLAYER_SPEED = 7.0;
+export const ONLINE_PLAYER_SPEED = 5.8;
 export const ONLINE_PLAYER_RADIUS = 0.28;
 export const ONLINE_DASH_SPEED_MULTIPLIER = DASH_CONFIG.speedMultiplier;
 export const ONLINE_DASH_DURATION_SEC = DASH_CONFIG.durationSec;
