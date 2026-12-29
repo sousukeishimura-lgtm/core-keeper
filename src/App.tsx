@@ -163,6 +163,9 @@ const INITIAL_DEBUG: DebugMetrics = {
   timeScale: 1,
   isSoftwareGl: false,
   activeEnemies: 0,
+  dpr: 1,
+  renderedGroundInstances: 0,
+  renderedWallInstances: 0,
 };
 
 export default function App() {

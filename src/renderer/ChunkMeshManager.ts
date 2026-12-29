@@ -14,6 +14,11 @@ import {
 } from '../types/world';
 import { LightingSystem } from './LightingSystem';
 import { ProceduralAtlasBundle } from './ProceduralAtlas';
+import {
+  computeWallHiddenFaceMask,
+  createCulledWallGeometry,
+  shouldSkipGroundTile,
+} from './WallCullingMath';
 
 const SECTOR_SIZE = 16; // 4x4 frustum-culled GPU sectors per 64x64 logical chunk
 const SECTORS_PER_AXIS = CHUNK_SIZE / SECTOR_SIZE;
@@ -50,6 +55,7 @@ interface SectorVisual {
   wUvFront: Float32Array;
   wUvOverlay: Float32Array;
   wEmissive: Float32Array;
+  wHiddenFaces: Float32Array;
   overlayMesh: THREE.InstancedMesh;
   bUvTop: Float32Array;
   propMeshes: THREE.Object3D[];
@@ -95,7 +101,7 @@ export class ChunkMeshManager {
   private sectorsWithFlames = new Set<SectorVisual>();
 
   private groundGeoBase: THREE.PlaneGeometry;
-  private wallGeoBase: THREE.BoxGeometry;
+  private wallGeoBase: THREE.BufferGeometry;
   private overlayGeoBase: THREE.PlaneGeometry;
 
   private groundMaterial: THREE.ShaderMaterial;
@@ -216,7 +222,7 @@ export class ChunkMeshManager {
     this.groundGeoBase = new THREE.PlaneGeometry(1, 1);
     this.groundGeoBase.rotateX(-Math.PI / 2);
 
-    this.wallGeoBase = new THREE.BoxGeometry(1, WALL_HEIGHT, 1);
+    this.wallGeoBase = createCulledWallGeometry(1, WALL_HEIGHT, 1);
 
     this.overlayGeoBase = new THREE.PlaneGeometry(1, 1);
     this.overlayGeoBase.rotateX(-Math.PI / 2);
@@ -334,7 +340,7 @@ export class ChunkMeshManager {
       },
       vertexShader: /* glsl */ `
         attribute vec4 aUvTop;
-        ${isWall ? 'attribute vec4 aUvFront;\n        attribute vec4 aUvOverlay;' : 'attribute float aTileFx;'}
+        ${isWall ? 'attribute vec4 aUvFront;\n        attribute vec4 aUvOverlay;\n        attribute float aHiddenFaces;' : 'attribute float aTileFx;'}
         attribute float aEmissive;
 
         varying vec2 vLocalUv;
@@ -345,6 +351,18 @@ export class ChunkMeshManager {
         varying float vEmissive;
 
         void main() {
+          ${
+            isWall
+              ? `float hf = floor(aHiddenFaces + 0.5);
+          bool hideEast = mod(hf, 2.0) > 0.5;
+          bool hideWest = mod(floor(hf * 0.5), 2.0) > 0.5;
+          bool hideSouth = mod(floor(hf * 0.25), 2.0) > 0.5;
+          if ((normal.x > 0.5 && hideEast) || (normal.x < -0.5 && hideWest) || (normal.z > 0.5 && hideSouth)) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }`
+              : ''
+          }
           vLocalUv = uv;
           vUvTop = aUvTop;
           ${isWall ? 'vUvFront = aUvFront;\n          vUvOverlay = aUvOverlay;' : 'vTileFx = aTileFx;'}
@@ -927,10 +945,12 @@ export class ChunkMeshManager {
     const wUvFront = new Float32Array(SECTOR_TILES * 4);
     const wUvOverlay = new Float32Array(SECTOR_TILES * 4);
     const wEmissive = new Float32Array(SECTOR_TILES);
+    const wHiddenFaces = new Float32Array(SECTOR_TILES);
     wallGeo.setAttribute('aUvTop', new THREE.InstancedBufferAttribute(wUvTop, 4));
     wallGeo.setAttribute('aUvFront', new THREE.InstancedBufferAttribute(wUvFront, 4));
     wallGeo.setAttribute('aUvOverlay', new THREE.InstancedBufferAttribute(wUvOverlay, 4));
     wallGeo.setAttribute('aEmissive', new THREE.InstancedBufferAttribute(wEmissive, 1));
+    wallGeo.setAttribute('aHiddenFaces', new THREE.InstancedBufferAttribute(wHiddenFaces, 1));
     const wallMesh = new THREE.InstancedMesh(wallGeo, this.wallMaterial, SECTOR_TILES);
     initIdentityInstanceMatrices(wallMesh, SECTOR_TILES);
     wallMesh.boundingSphere = boundingSphere.clone();
@@ -969,6 +989,7 @@ export class ChunkMeshManager {
       wUvFront,
       wUvOverlay,
       wEmissive,
+      wHiddenFaces,
       overlayMesh,
       bUvTop,
       propMeshes: [],
@@ -977,9 +998,17 @@ export class ChunkMeshManager {
     };
   }
 
-  private updateSector(chunk: ChunkData, sx: number, sy: number, sector: SectorVisual): void {
-    const startX = chunk.cx * CHUNK_SIZE + sx * SECTOR_SIZE;
-    const startY = chunk.cy * CHUNK_SIZE + sy * SECTOR_SIZE;
+  private updateSector(
+    chunk: ChunkData,
+    sx: number,
+    sy: number,
+    sector: SectorVisual,
+    getTileAt?: (tx: number, ty: number) => number,
+  ): void {
+    const chunkBaseX = chunk.cx * CHUNK_SIZE;
+    const chunkBaseY = chunk.cy * CHUNK_SIZE;
+    const startX = chunkBaseX + sx * SECTOR_SIZE;
+    const startY = chunkBaseY + sy * SECTOR_SIZE;
     const localStartX = sx * SECTOR_SIZE;
     const localStartY = sy * SECTOR_SIZE;
 
@@ -1007,7 +1036,17 @@ export class ChunkMeshManager {
       sector.flameMeshes.length = 0;
     }
 
-    const { gUvTop, gEmissive, gTileFx, wUvTop, wUvFront, wUvOverlay, wEmissive, bUvTop } = sector;
+    const {
+      gUvTop,
+      gEmissive,
+      gTileFx,
+      wUvTop,
+      wUvFront,
+      wUvOverlay,
+      wEmissive,
+      wHiddenFaces,
+      bUvTop,
+    } = sector;
     wUvOverlay.fill(0);
     wEmissive.fill(0);
 
@@ -1015,6 +1054,15 @@ export class ChunkMeshManager {
     const wArr = sector.wallMesh.instanceMatrix.array;
     const bArr = sector.overlayMesh.instanceMatrix.array;
     const cells = chunk.cells;
+
+    const sampleTileAt = (tx: number, ty: number): number => {
+      const nlx = tx - chunkBaseX;
+      const nly = ty - chunkBaseY;
+      if (nlx >= 0 && nlx < CHUNK_SIZE && nly >= 0 && nly < CHUNK_SIZE) {
+        return cells[nly * CHUNK_SIZE + nlx];
+      }
+      return getTileAt ? getTileAt(tx, ty) : 0;
+    };
 
     let gi = 0;
     let wi = 0;
@@ -1036,67 +1084,73 @@ export class ChunkMeshManager {
         const overlayId = getOverlayId(cell);
         const damageStage = getDamageStage(cell);
 
-        const groundDef = getGroundDef(groundId);
-        const gRect = this.atlas.getUvRect(groundDef.atlasTile);
+        // Unit A-2: Skip ground quad underneath fully opaque solid walls
+        if (!shouldSkipGroundTile(wallId)) {
+          const groundDef = getGroundDef(groundId);
+          const gRect = this.atlas.getUvRect(groundDef.atlasTile);
 
-        const groundY = groundId === GroundId.Void ? -0.45 : groundDef.isWater || groundDef.isLava ? -0.1 : 0;
-        const gMatOff = gi * 16;
-        gArr[gMatOff + 12] = wxCenter;
-        gArr[gMatOff + 13] = groundY;
-        gArr[gMatOff + 14] = wzCenter;
-        gUvTop.set(gRect, gi * 4);
-        gEmissive[gi] = groundDef.isLava ? 1.0 : 0.0;
+          const groundY =
+            groundId === GroundId.Void ? -0.45 : groundDef.isWater || groundDef.isLava ? -0.1 : 0;
+          const gMatOff = gi * 16;
+          gArr[gMatOff + 12] = wxCenter;
+          gArr[gMatOff + 13] = groundY;
+          gArr[gMatOff + 14] = wzCenter;
+          gUvTop.set(gRect, gi * 4);
+          gEmissive[gi] = groundDef.isLava ? 1.0 : 0.0;
 
-        let surfaceType = GROUND_FX_NORMAL;
-        if (groundDef.isWater) surfaceType = GROUND_FX_WATER;
-        else if (groundDef.isLava) surfaceType = GROUND_FX_LAVA;
-        else if (groundId === GroundId.Crystal || groundId === GroundId.VoidRift) {
-          surfaceType = GROUND_FX_CRYSTAL;
-        } else if (groundId === GroundId.Void) surfaceType = GROUND_FX_VOID;
+          let surfaceType = GROUND_FX_NORMAL;
+          if (groundDef.isWater) surfaceType = GROUND_FX_WATER;
+          else if (groundDef.isLava) surfaceType = GROUND_FX_LAVA;
+          else if (groundId === GroundId.Crystal || groundId === GroundId.VoidRift) {
+            surfaceType = GROUND_FX_CRYSTAL;
+          } else if (groundId === GroundId.Void) surfaceType = GROUND_FX_VOID;
 
-        let edgeMask = 0;
-        if (surfaceType === GROUND_FX_WATER) {
-          if (ly > 0) {
-            const nc = cells[cellIdx - CHUNK_SIZE];
-            const ng = getGroundId(nc);
-            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
-              edgeMask |= 1;
+          let edgeMask = 0;
+          if (surfaceType === GROUND_FX_WATER) {
+            const nCell = ly > 0 ? cells[cellIdx - CHUNK_SIZE] : sampleTileAt(wx, wz - 1);
+            if (nCell !== 0) {
+              const ng = getGroundId(nCell);
+              if (getWallId(nCell) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+                edgeMask |= 1;
+              }
             }
-          }
-          if (lx < CHUNK_SIZE - 1) {
-            const nc = cells[cellIdx + 1];
-            const ng = getGroundId(nc);
-            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
-              edgeMask |= 2;
+            const eCell = lx < CHUNK_SIZE - 1 ? cells[cellIdx + 1] : sampleTileAt(wx + 1, wz);
+            if (eCell !== 0) {
+              const ng = getGroundId(eCell);
+              if (getWallId(eCell) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+                edgeMask |= 2;
+              }
             }
-          }
-          if (ly < CHUNK_SIZE - 1) {
-            const nc = cells[cellIdx + CHUNK_SIZE];
-            const ng = getGroundId(nc);
-            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
-              edgeMask |= 4;
+            const sCell = ly < CHUNK_SIZE - 1 ? cells[cellIdx + CHUNK_SIZE] : sampleTileAt(wx, wz + 1);
+            if (sCell !== 0) {
+              const ng = getGroundId(sCell);
+              if (getWallId(sCell) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+                edgeMask |= 4;
+              }
             }
-          }
-          if (lx > 0) {
-            const nc = cells[cellIdx - 1];
-            const ng = getGroundId(nc);
-            if (getWallId(nc) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
-              edgeMask |= 8;
+            const wCell = lx > 0 ? cells[cellIdx - 1] : sampleTileAt(wx - 1, wz);
+            if (wCell !== 0) {
+              const ng = getGroundId(wCell);
+              if (getWallId(wCell) !== WallId.None || (ng !== GroundId.Water && ng !== GroundId.Void)) {
+                edgeMask |= 8;
+              }
             }
+          } else if (
+            (surfaceType === GROUND_FX_NORMAL || surfaceType === GROUND_FX_CRYSTAL) &&
+            wallId === WallId.None
+          ) {
+            const nCell = ly > 0 ? cells[cellIdx - CHUNK_SIZE] : sampleTileAt(wx, wz - 1);
+            if (nCell !== 0 && getWallId(nCell) !== WallId.None) edgeMask |= 1;
+            const eCell = lx < CHUNK_SIZE - 1 ? cells[cellIdx + 1] : sampleTileAt(wx + 1, wz);
+            if (eCell !== 0 && getWallId(eCell) !== WallId.None) edgeMask |= 2;
+            const sCell = ly < CHUNK_SIZE - 1 ? cells[cellIdx + CHUNK_SIZE] : sampleTileAt(wx, wz + 1);
+            if (sCell !== 0 && getWallId(sCell) !== WallId.None) edgeMask |= 4;
+            const wCell = lx > 0 ? cells[cellIdx - 1] : sampleTileAt(wx - 1, wz);
+            if (wCell !== 0 && getWallId(wCell) !== WallId.None) edgeMask |= 8;
           }
-        } else if (
-          (surfaceType === GROUND_FX_NORMAL || surfaceType === GROUND_FX_CRYSTAL) &&
-          wallId === WallId.None
-        ) {
-          if (ly > 0 && getWallId(cells[cellIdx - CHUNK_SIZE]) !== WallId.None) edgeMask |= 1;
-          if (lx < CHUNK_SIZE - 1 && getWallId(cells[cellIdx + 1]) !== WallId.None) edgeMask |= 2;
-          if (ly < CHUNK_SIZE - 1 && getWallId(cells[cellIdx + CHUNK_SIZE]) !== WallId.None) {
-            edgeMask |= 4;
-          }
-          if (lx > 0 && getWallId(cells[cellIdx - 1]) !== WallId.None) edgeMask |= 8;
+          gTileFx[gi] = packGroundTileFx(edgeMask, surfaceType);
+          gi++;
         }
-        gTileFx[gi] = packGroundTileFx(edgeMask, surfaceType);
-        gi++;
 
         if (wallId !== WallId.None) {
           const wallDef = getWallDef(wallId);
@@ -1107,6 +1161,7 @@ export class ChunkMeshManager {
             wArr[wMatOff + 14] = wzCenter;
             wUvTop.set(this.atlas.getUvRect(wallDef.atlasTop), wi * 4);
             wUvFront.set(this.atlas.getUvRect(wallDef.atlasFront), wi * 4);
+            wHiddenFaces[wi] = computeWallHiddenFaceMask(wx, wz, sampleTileAt);
 
             if (damageStage > 0) {
               wUvOverlay.set(this.atlas.getUvRect(69 + damageStage), wi * 4);
@@ -1227,10 +1282,14 @@ export class ChunkMeshManager {
     }
 
     // Mark updated attributes for GPU upload
-    sector.groundMesh.instanceMatrix.needsUpdate = true;
-    (sector.groundMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
-    (sector.groundMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
-    (sector.groundMesh.geometry.getAttribute('aTileFx') as THREE.BufferAttribute).needsUpdate = true;
+    sector.groundMesh.count = gi;
+    sector.groundMesh.visible = gi > 0;
+    if (gi > 0) {
+      sector.groundMesh.instanceMatrix.needsUpdate = true;
+      (sector.groundMesh.geometry.getAttribute('aUvTop') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.groundMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.groundMesh.geometry.getAttribute('aTileFx') as THREE.BufferAttribute).needsUpdate = true;
+    }
 
     sector.wallMesh.count = wi;
     sector.wallMesh.visible = wi > 0;
@@ -1240,6 +1299,7 @@ export class ChunkMeshManager {
       (sector.wallMesh.geometry.getAttribute('aUvFront') as THREE.BufferAttribute).needsUpdate = true;
       (sector.wallMesh.geometry.getAttribute('aUvOverlay') as THREE.BufferAttribute).needsUpdate = true;
       (sector.wallMesh.geometry.getAttribute('aEmissive') as THREE.BufferAttribute).needsUpdate = true;
+      (sector.wallMesh.geometry.getAttribute('aHiddenFaces') as THREE.BufferAttribute).needsUpdate = true;
     }
 
     sector.overlayMesh.count = bi;
@@ -1258,7 +1318,7 @@ export class ChunkMeshManager {
     }
   }
 
-  public syncChunk(chunk: ChunkData): void {
+  public syncChunk(chunk: ChunkData, getTileAt?: (tx: number, ty: number) => number): void {
     let visual = this.visuals.get(chunk.key);
     let mask = chunk.dirtySectorMask ?? 0xffff;
 
@@ -1284,12 +1344,32 @@ export class ChunkMeshManager {
       for (let sx = 0; sx < SECTORS_PER_AXIS; sx++) {
         const idx = sy * SECTORS_PER_AXIS + sx;
         if (((mask >> idx) & 1) === 0) continue;
-        this.updateSector(chunk, sx, sy, visual.sectors[idx]);
+        this.updateSector(chunk, sx, sy, visual.sectors[idx], getTileAt);
       }
     }
 
     chunk.dirtyMesh = false;
     chunk.dirtySectorMask = 0;
+  }
+
+  public getInstanceStats(
+    out: { groundInstances: number; wallInstances: number } = {
+      groundInstances: 0,
+      wallInstances: 0,
+    },
+  ): { groundInstances: number; wallInstances: number } {
+    let groundInstances = 0;
+    let wallInstances = 0;
+    for (const visual of this.visuals.values()) {
+      const sectors = visual.sectors;
+      for (let i = 0; i < sectors.length; i++) {
+        groundInstances += sectors[i].groundMesh.count;
+        wallInstances += sectors[i].wallMesh.count;
+      }
+    }
+    out.groundInstances = groundInstances;
+    out.wallInstances = wallInstances;
+    return out;
   }
 
   public animateProps(elapsedSec: number, focusX?: number, focusZ?: number): void {

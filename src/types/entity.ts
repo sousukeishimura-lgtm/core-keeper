@@ -361,6 +361,9 @@ export interface DebugMetrics {
   timeScale: number;
   isSoftwareGl: boolean;
   activeEnemies: number;
+  dpr: number;
+  renderedGroundInstances: number;
+  renderedWallInstances: number;
 }
 
 export type AutomationDeviceKind =

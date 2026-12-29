@@ -14,6 +14,14 @@ import {
 import type { RemotePlayerSnapshot } from '../../shared/protocol';
 import { getEnemyDef, getItemDef } from '../data/registry';
 import {
+  BASE_CAMERA_FOV_DEG,
+  DASH_FOV_KICK_DEG,
+  type EnemyHitReaction,
+  computeEnemyHitReaction,
+  computeHoverPulseScale,
+  stepDashFovKick,
+} from '../simulation/GameFeelMath';
+import {
   type CharacterRigAnimOutput,
   type CharacterRigAnimState,
   type SmoothCameraState,
@@ -415,6 +423,25 @@ export class SceneRenderer {
   private explorerAnim: CharacterRigAnimState = createCharacterRigAnimState(0);
   private readonly rigAnimOut: CharacterRigAnimOutput = createCharacterRigAnimOutput();
   private trauma = 0;
+  private currentDpr = 1;
+  private onResizeCallback?: () => void;
+  private activeParticleCount = 0;
+  private hoverPulseTimer = 0;
+  private hoverHasWall = false;
+  private dashFovKickOffset = 0;
+  private readonly enemyHitReactionScratch: EnemyHitReaction = {
+    scaleX: 1,
+    scaleY: 1,
+    scaleZ: 1,
+    emissiveIntensity: 0,
+  };
+  private readonly pendingRingBursts: Array<{
+    wx: number;
+    wz: number;
+    colorHex: string;
+    delaySec: number;
+    particles: number;
+  }> = [];
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -427,7 +454,8 @@ export class SceneRenderer {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.14;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.currentDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.shadowMap.enabled = false;
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
@@ -1365,6 +1393,25 @@ export class SceneRenderer {
     }
   }
 
+  public getPixelRatio(): number {
+    return this.currentDpr;
+  }
+
+  public setOnResizeCallback(cb: (() => void) | undefined): void {
+    this.onResizeCallback = cb;
+  }
+
+  public setAdaptivePixelRatio(dpr: number): void {
+    const clamped = this.isSoftwareGl ? 1 : Math.max(0.5, Math.min(2, dpr));
+    if (Math.abs(clamped - this.currentDpr) < 1e-4) return;
+    this.currentDpr = clamped;
+    this.renderer.setPixelRatio(clamped);
+    const width = Math.max(1, Math.floor(this.canvasRect.width || this.container.clientWidth || 1));
+    const height = Math.max(1, Math.floor(this.canvasRect.height || this.container.clientHeight || 1));
+    this.renderer.setSize(width, height, false);
+    this.floatingText.resize(width, height, clamped);
+  }
+
   public handleResize(): void {
     const rect = this.container.getBoundingClientRect();
     const width = Math.max(1, Math.floor(rect.width));
@@ -1372,8 +1419,10 @@ export class SceneRenderer {
     this.canvasRect = { left: rect.left, top: rect.top, width, height };
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(width, height, false);
-    this.floatingText.resize(width, height, this.renderer.getPixelRatio());
+    this.floatingText.resize(width, height, this.currentDpr);
+    this.onResizeCallback?.();
   }
 
   public screenToWorldTile(clientX: number, clientY: number): { wx: number; wz: number; tx: number; ty: number } {
@@ -1418,6 +1467,7 @@ export class SceneRenderer {
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
       const angle = Math.random() * Math.PI * 2;
       const spd = (0.35 + Math.random() * 0.75) * speed;
+      if (!p.active) this.activeParticleCount++;
       p.active = true;
       p.x = wx + (Math.random() - 0.5) * 0.35;
       p.y = wy + Math.random() * 0.25;
@@ -1611,8 +1661,14 @@ export class SceneRenderer {
     this.dashGhosts.push(dg);
   }
 
-  public syncChunk(chunk: ChunkData): void {
-    this.chunkMeshes.syncChunk(chunk);
+  public syncChunk(chunk: ChunkData, getTileAt?: (tx: number, ty: number) => number): void {
+    this.chunkMeshes.syncChunk(chunk, getTileAt);
+  }
+
+  public getChunkInstanceStats(
+    out?: { groundInstances: number; wallInstances: number },
+  ): { groundInstances: number; wallInstances: number } {
+    return this.chunkMeshes.getInstanceStats(out);
   }
 
   public removeChunk(key: string): void {
@@ -1621,6 +1677,26 @@ export class SceneRenderer {
 
   public clearChunks(): void {
     this.chunkMeshes.clearAll();
+  }
+
+  public triggerDashFovKick(): void {
+    if (this.reducedMotion) return;
+    this.dashFovKickOffset = DASH_FOV_KICK_DEG;
+  }
+
+  public spawnBossDefeatBurst(wx: number, wz: number, colorHex = '#fbbf24'): void {
+    this.spawnGuardBurst(wx, wz, colorHex);
+    this.spawnParticles(wx, 0.55, wz, colorHex, this.reducedMotion ? 10 : 24, 4.2);
+    if (this.reducedMotion) return;
+    this.pendingRingBursts.push(
+      { wx, wz, colorHex: '#fef08a', delaySec: 0.14, particles: 16 },
+      { wx, wz, colorHex, delaySec: 0.3, particles: 18 },
+    );
+  }
+
+  public pulseHoverCursor(strength = 1): void {
+    if (this.reducedMotion) return;
+    this.hoverPulseTimer = Math.max(this.hoverPulseTimer, 0.12 * Math.max(0.4, Math.min(1.5, strength)));
   }
 
   public updateHoverCursor(tx: number | null, ty: number | null, inReach: boolean, hasWall: boolean): void {
@@ -1634,6 +1710,7 @@ export class SceneRenderer {
     const key = `${tx},${ty},${inReach ? 1 : 0},${hasWall ? 1 : 0}`;
     if (this.lastHoverKey === key && this.hoverCursor.visible) return;
     this.lastHoverKey = key;
+    this.hoverHasWall = hasWall;
     this.hoverCursor.visible = true;
     this.hoverCursor.position.set(tx + 0.5, hasWall ? 0.45 : 0.08, ty + 0.5);
     this.hoverCursor.scale.set(1, hasWall ? 1 : 0.16, 1);
@@ -2091,14 +2168,20 @@ export class SceneRenderer {
         vis.smoothHop = dampScalar(vis.smoothHop, targetHop, 14, dt);
         vis.bodyGroup.position.y = vis.smoothHop;
 
-        const targetSquash =
-          enemy.hitFlashTimer > 0
-            ? 1.18
-            : enemy.state === 'windup'
-              ? 1 + Math.sin(elapsedSec * 22) * 0.12
-              : 1;
-        vis.smoothSquash = dampScalar(vis.smoothSquash, targetSquash, 18, dt);
-        vis.bodyGroup.scale.set(vis.smoothSquash, 1 / vis.smoothSquash, vis.smoothSquash);
+        if (enemy.hitFlashTimer > 0 && !this.reducedMotion) {
+          const hitReact = computeEnemyHitReaction(
+            enemy.hitFlashTimer,
+            0.14,
+            this.enemyHitReactionScratch,
+          );
+          vis.smoothSquash = dampScalar(vis.smoothSquash, hitReact.scaleX, 22, dt);
+          vis.bodyGroup.scale.set(hitReact.scaleX, hitReact.scaleY, hitReact.scaleZ);
+        } else {
+          const targetSquash =
+            enemy.state === 'windup' ? 1 + Math.sin(elapsedSec * 22) * 0.12 : 1;
+          vis.smoothSquash = dampScalar(vis.smoothSquash, targetSquash, 18, dt);
+          vis.bodyGroup.scale.set(vis.smoothSquash, 1 / vis.smoothSquash, vis.smoothSquash);
+        }
       }
 
       // Lightmap sampling so cave shadows naturally cloak distant monsters
@@ -2108,8 +2191,15 @@ export class SceneRenderer {
       vis.accentMat.color.copy(vis.baseAccentColor).multiplyScalar(shade);
 
       if (enemy.hitFlashTimer > 0) {
+        const hitReact = computeEnemyHitReaction(
+          enemy.hitFlashTimer,
+          0.14,
+          this.enemyHitReactionScratch,
+        );
         vis.bodyMat.emissive.setHex(0xffffff);
-        vis.bodyMat.emissiveIntensity = 1.5;
+        vis.bodyMat.emissiveIntensity = this.reducedMotion
+          ? Math.min(0.65, hitReact.emissiveIntensity)
+          : 0.65 + hitReact.emissiveIntensity;
       } else {
         vis.bodyMat.emissive.copy(vis.baseEmissive);
         vis.bodyMat.emissiveIntensity =
@@ -2312,6 +2402,7 @@ export class SceneRenderer {
       const p = this.particles[idx];
       this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
       const lateral = footSide * 0.1 + (Math.random() - 0.5) * 0.08;
+      if (!p.active) this.activeParticleCount++;
       p.active = true;
       p.x = wx + rightX * lateral + backX * (0.08 + Math.random() * 0.08);
       p.y = 0.04 + Math.random() * 0.03;
@@ -2480,8 +2571,26 @@ export class SceneRenderer {
       }
     }
 
+    if (this.hoverPulseTimer > 0 && this.hoverCursor.visible) {
+      this.hoverPulseTimer = Math.max(0, this.hoverPulseTimer - dt);
+      const hs = computeHoverPulseScale(this.hoverPulseTimer);
+      this.hoverCursor.scale.set(hs, (this.hoverHasWall ? 1 : 0.16) * hs, hs);
+    }
+
+    for (let i = this.pendingRingBursts.length - 1; i >= 0; i--) {
+      const b = this.pendingRingBursts[i];
+      b.delaySec -= dt;
+      if (b.delaySec <= 0) {
+        this.pendingRingBursts.splice(i, 1);
+        this.spawnGuardBurst(b.wx, b.wz, b.colorHex);
+        this.spawnParticles(b.wx, 0.5, b.wz, b.colorHex, b.particles, 3.8);
+      }
+    }
+
     // 3. Camera choreography (analytical critically damped spring + smooth shake + dash FOV kick)
-    const targetFov = phase === 'playing' ? 36 + anim.dashFovKick * 1.35 : 36;
+    this.dashFovKickOffset = stepDashFovKick(this.dashFovKickOffset, dt, this.reducedMotion);
+    const fovKick = Math.max(anim.dashFovKick * 1.35, this.dashFovKickOffset);
+    const targetFov = phase === 'playing' ? BASE_CAMERA_FOV_DEG + fovKick : BASE_CAMERA_FOV_DEG;
     if (Math.abs(targetFov - this.camera.fov) > 0.002) {
       this.camera.fov = targetFov;
       this.camera.updateProjectionMatrix();
@@ -2604,6 +2713,7 @@ export class SceneRenderer {
   }
 
   private updateParticles(dt: number): void {
+    if (this.activeParticleCount <= 0 && !this.particleColorDirty) return;
     let anyChanged = false;
     const pArr = this.particleMesh.instanceMatrix.array;
     for (let i = 0; i < MAX_PARTICLES; i++) {
@@ -2614,6 +2724,7 @@ export class SceneRenderer {
       const off = i * 16;
       if (p.life >= p.maxLife) {
         p.active = false;
+        this.activeParticleCount = Math.max(0, this.activeParticleCount - 1);
         pArr[off] = 0;
         pArr[off + 5] = 0;
         pArr[off + 10] = 0;
@@ -2937,6 +3048,7 @@ export class SceneRenderer {
   }
 
   public dispose(): void {
+    this.pendingRingBursts.length = 0;
     this.resizeObserver.disconnect();
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.chunkMeshes.dispose();

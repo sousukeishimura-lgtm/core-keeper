@@ -1256,6 +1256,7 @@ export class OnlineCombatSystem {
         this.host.broadcastEventAt(e.x, e.y, {
           type: 'combat_event', kind: 'enemy_die', x: e.x, y: e.y,
           actorId, label: def.isBoss ? def.name : undefined,
+          isBoss: def.isBoss ? true : undefined,
         });
       }
     }

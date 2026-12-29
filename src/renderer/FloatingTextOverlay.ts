@@ -153,7 +153,7 @@ export class FloatingTextOverlay {
   public resize(width: number, height: number, dpr = Math.min(window.devicePixelRatio || 1, 2)): void {
     const safeW = Math.max(1, Math.floor(width));
     const safeH = Math.max(1, Math.floor(height));
-    const safeDpr = Math.max(1, Math.min(2, dpr));
+    const safeDpr = Math.max(0.5, Math.min(2, dpr));
     if (safeW === this.width && safeH === this.height && safeDpr === this.dpr) {
       return;
     }

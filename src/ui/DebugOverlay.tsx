@@ -86,6 +86,10 @@ export const DebugOverlay: React.FC<DebugOverlayProps> = ({
         <div>Chunks: {metrics.loadedChunks}</div>
         <div>Enemies: {metrics.activeEnemies}</div>
         <div>Storage: {metrics.storageUsedKb} KB</div>
+        <div>DPR: {metrics.dpr.toFixed(2)}</div>
+        <div>
+          G/W: {metrics.renderedGroundInstances}/{metrics.renderedWallInstances}
+        </div>
         <div className="col-span-2">
           Pos: ({metrics.playerX}, {metrics.playerY}) · {metrics.biomeName}
         </div>

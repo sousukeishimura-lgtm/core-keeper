@@ -215,6 +215,13 @@ import {
   sanitizeActiveFoodBuff,
 } from '../../shared/protocol';
 import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/appearance';
+import { AdaptiveDprController } from '../renderer/AdaptiveDpr';
+import { classifyFootstepSurface } from '../simulation/GameFeelMath';
+import {
+  computeAdjacentChunkEdgeMasks,
+  computeDirtyChunkSectorsForWorldTile,
+  computeDirtySectorMaskForLocalTile as computeDirtySectorMaskForLocalTileCore,
+} from '../renderer/WallCullingMath';
 import {
   clampWalkableVisualOffset,
   isBlockingPlaceableItem,
@@ -390,16 +397,7 @@ export function buildEquipDurabilityKey(loadout: EquipmentLoadout): string {
 }
 
 export function computeDirtySectorMaskForLocalTile(lx: number, ly: number): number {
-  const sx = lx >> 4;
-  const sy = ly >> 4;
-  let mask = 1 << (sy * 4 + sx);
-  const rx = lx & 15;
-  const ry = ly & 15;
-  if (rx === 0 && sx > 0) mask |= 1 << (sy * 4 + (sx - 1));
-  else if (rx === 15 && sx < 3) mask |= 1 << (sy * 4 + (sx + 1));
-  if (ry === 0 && sy > 0) mask |= 1 << ((sy - 1) * 4 + sx);
-  else if (ry === 15 && sy < 3) mask |= 1 << ((sy + 1) * 4 + sx);
-  return mask;
+  return computeDirtySectorMaskForLocalTileCore(lx, ly);
 }
 
 export type SlotLocationRef =
@@ -557,7 +555,13 @@ export class GameEngine {
   private hudProgressVersion = 1;
   private lastTickBiomeKey = '';
   private lastTickBiome: ReturnType<typeof getBiomeAt> | null = null;
-  private lastAppearanceCacheKey = '';
+  private lastAppearanceInvVersion = -1;
+  private lastAppearanceHotbarIdx = -1;
+  private lastAppearanceLoadoutIdx = -1;
+  private readonly adaptiveDpr: AdaptiveDprController;
+  private readonly chunkStatsScratch = { groundInstances: 0, wallInstances: 0 };
+  private readonly getLoadedTileFastBound = (tx: number, ty: number): number =>
+    this.getLoadedTileFast(tx, ty);
   private readonly locomotionVelOut = { vx: 0, vy: 0 };
   private lastFootstepSurfaceKey = -1;
   private cachedNearbyStationsKey = '';
@@ -763,6 +767,12 @@ export class GameEngine {
     };
     this.audio = new AudioEngine();
     this.renderer = new SceneRenderer(container);
+    this.adaptiveDpr = new AdaptiveDprController({
+      nativeDpr: this.renderer.getPixelRatio(),
+      isSoftwareGl: this.renderer.isSoftwareGl,
+    });
+    this.renderer.setAdaptivePixelRatio(this.adaptiveDpr.getCurrentDpr());
+    this.renderer.setOnResizeCallback(() => this.adaptiveDpr.notifyResize());
     this.combat = new CombatController({
       getPlayer: () => this.player,
       getPlayerStats: () => this.getPlayerStats(),
@@ -1616,9 +1626,32 @@ export class GameEngine {
     this.chunks.set(key, chunk);
     this.invalidateChunkLookupCache();
     this.worldMap.syncChunk(chunk, this.resolveChestLabel);
-    this.renderer.syncChunk(chunk);
+    this.renderer.syncChunk(chunk, this.getLoadedTileFastBound);
+    this.markAdjacentChunkEdgeSectorsDirty(cx, cy);
     this.worldMap.minimapDirty = true;
     this.staticLightsDirty = true;
+  }
+
+  private markTileAndNeighborSectorsDirty(tx: number, ty: number): void {
+    const entries = computeDirtyChunkSectorsForWorldTile(tx, ty);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const target = this.chunks.get(chunkKey(entry.cx, entry.cy));
+      if (!target) continue;
+      target.dirtyMesh = true;
+      target.dirtySectorMask = (target.dirtySectorMask ?? 0) | entry.sectorMask;
+    }
+  }
+
+  private markAdjacentChunkEdgeSectorsDirty(cx: number, cy: number): void {
+    const entries = computeAdjacentChunkEdgeMasks(cx, cy);
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const neighbor = this.chunks.get(chunkKey(entry.cx, entry.cy));
+      if (!neighbor) continue;
+      neighbor.dirtyMesh = true;
+      neighbor.dirtySectorMask = (neighbor.dirtySectorMask ?? 0) | entry.sectorMask;
+    }
   }
 
   public setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
@@ -1852,7 +1885,7 @@ export class GameEngine {
       this.bootstrapGeneration++;
       this.chunks.clear();
       this.invalidateChunkLookupCache();
-      this.lastAppearanceCacheKey = '';
+      this.lastAppearanceInvVersion = -1;
       this.lastTickBiomeKey = '';
       this.pendingChunks.clear();
       this.pendingChunkInstallQueue = [];
@@ -1891,7 +1924,7 @@ export class GameEngine {
 
     this.chunks.clear();
     this.invalidateChunkLookupCache();
-    this.lastAppearanceCacheKey = '';
+    this.lastAppearanceInvVersion = -1;
     this.lastTickBiomeKey = '';
     this.onlineServerChunks.clear();
     this.pendingChunks.clear();
@@ -1976,7 +2009,7 @@ export class GameEngine {
     this.onlineServerChunks.clear();
     this.chunks.clear();
     this.invalidateChunkLookupCache();
-    this.lastAppearanceCacheKey = '';
+    this.lastAppearanceInvVersion = -1;
     this.lastTickBiomeKey = '';
     this.pendingChunks.clear();
     this.pendingChunkInstallQueue = [];
@@ -2168,7 +2201,15 @@ export class GameEngine {
     }
 
     renderChunk.dirtyMesh = true;
-    renderChunk.dirtySectorMask = (renderChunk.dirtySectorMask ?? 0) | (1 << (subY * 4 + subX));
+    let onlineMask = 1 << (subY * 4 + subX);
+    if (subX > 0) onlineMask |= 1 << (subY * 4 + (subX - 1));
+    if (subX < 3) onlineMask |= 1 << (subY * 4 + (subX + 1));
+    if (subY > 0) onlineMask |= 1 << ((subY - 1) * 4 + subX);
+    if (subY < 3) onlineMask |= 1 << ((subY + 1) * 4 + subX);
+    renderChunk.dirtySectorMask = (renderChunk.dirtySectorMask ?? 0) | onlineMask;
+    if (subX === 0 || subX === 3 || subY === 0 || subY === 3) {
+      this.markAdjacentChunkEdgeSectorsDirty(rcx, rcy);
+    }
     this.onlineServerChunks.set(serverChunkKey(scx, scy), { scx, scy });
     this.worldTileMutationVersion++;
     this.staticLightsDirty = true;
@@ -2260,7 +2301,7 @@ export class GameEngine {
         if (isReconnect) {
           this.chunks.clear();
           this.invalidateChunkLookupCache();
-          this.lastAppearanceCacheKey = '';
+          this.lastAppearanceInvVersion = -1;
           this.lastTickBiomeKey = '';
           this.onlineServerChunks.clear();
           this.chests.clear();
@@ -2357,9 +2398,7 @@ export class GameEngine {
           const lx = worldToLocalCoord(msg.tx);
           const ly = worldToLocalCoord(msg.ty);
           renderChunk.cells[localIndex(lx, ly)] = nextCell;
-          renderChunk.dirtyMesh = true;
-          renderChunk.dirtySectorMask =
-            (renderChunk.dirtySectorMask ?? 0) | computeDirtySectorMaskForLocalTile(lx, ly);
+          this.markTileAndNeighborSectorsDirty(msg.tx, msg.ty);
           this.worldMap.updateTile(msg.tx, msg.ty, nextCell, true, this.resolveChestLabel);
           this.worldTileMutationVersion++;
           this.staticLightsDirty = true;
@@ -2453,17 +2492,31 @@ export class GameEngine {
             this.renderer.addCameraTrauma(0.28);
             this.hitstopSec = 0.028;
           }
+          const isOre = Boolean(getOverlayDef(prevOvId)?.isOre || prevWallDef?.dropItemId?.endsWith('_ore') || prevWallDef?.key.endsWith('_ore'));
+          if (isSelf) {
+            this.renderer.pulseHoverCursor(1.2);
+          }
+          this.audio.setMineAudioHint(1, isOre);
           this.audio.playWallBreak(prevWallDef?.soundPitch ?? 1, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.45, msg.ty + 0.5, chipHex, 14, 3.4);
+          if (isOre) {
+            this.renderer.spawnParticles(msg.tx + 0.5, 0.55, msg.ty + 0.5, '#fde047', 6, 3.8);
+          }
           this.emitHud(true);
         } else if (msg.damaged) {
+          const isOre = Boolean(getOverlayDef(prevOvId)?.isOre || prevWallDef?.dropItemId?.endsWith('_ore') || prevWallDef?.key.endsWith('_ore'));
           if (isSelf) {
             acknowledgeMatchedMineTool();
             this.renderer.addCameraTrauma(0.1);
+            this.renderer.pulseHoverCursor(0.9);
             this.emitHud(true);
           }
+          this.audio.setMineAudioHint(0.5, isOre);
           this.audio.playMineHit(prevWallDef?.soundPitch ?? 1, false, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.5, msg.ty + 0.5, chipHex, 6, 2.2);
+          if (isOre) {
+            this.renderer.spawnParticles(msg.tx + 0.5, 0.55, msg.ty + 0.5, '#fde047', 3, 2.8);
+          }
         } else if (msg.placed) {
           if (isSelf) {
             this.player.blocksPlaced += 1;
@@ -2719,7 +2772,12 @@ export class GameEngine {
             );
             break;
           case 'enemy_die':
-            this.renderer.spawnParticles(msg.x, 0.55, msg.y, msg.colorHex ?? '#f97316', 14, 3.2);
+            if (msg.isBoss) {
+              this.renderer.spawnBossDefeatBurst(msg.x, msg.y, msg.colorHex ?? '#fbbf24');
+              this.audio.playBossDefeatFanfare();
+            } else {
+              this.renderer.spawnParticles(msg.x, 0.55, msg.y, msg.colorHex ?? '#f97316', 14, 3.2);
+            }
             if (isSelf) {
               this.player.enemiesDefeated += 1;
               this.emitHud(true);
@@ -2972,7 +3030,7 @@ export class GameEngine {
 
     this.chunks.clear();
     this.invalidateChunkLookupCache();
-    this.lastAppearanceCacheKey = '';
+    this.lastAppearanceInvVersion = -1;
     this.lastTickBiomeKey = '';
     this.hudProgressVersion++;
     this.depletedBoulderTiles.clear();
@@ -3154,6 +3212,7 @@ export class GameEngine {
       this.grantSkillXp('running', DASH_CONFIG.runningXpGain);
     }
     this.audio.playDash();
+    this.renderer.triggerDashFovKick();
     this.renderer.spawnParticles(this.player.x, 0.35, this.player.y, '#bae6fd', 10, 3.0);
     this.renderer.spawnDashGhost(
       this.player.x,
@@ -4914,7 +4973,7 @@ export class GameEngine {
 
       this.chunks.clear();
       this.invalidateChunkLookupCache();
-      this.lastAppearanceCacheKey = '';
+      this.lastAppearanceInvVersion = -1;
       this.lastTickBiomeKey = '';
       this.hudProgressVersion++;
       this.worldMap.restorePersisted(
@@ -5022,10 +5081,9 @@ export class GameEngine {
       if (!chunk.pendingEditIndices) chunk.pendingEditIndices = new Set<number>();
       chunk.pendingEditIndices.add(idx);
     }
-    chunk.dirtyMesh = true;
     chunk.dirtySave = true;
     chunk.dirtyTerrain = true;
-    chunk.dirtySectorMask = (chunk.dirtySectorMask ?? 0) | computeDirtySectorMaskForLocalTile(lx, ly);
+    this.markTileAndNeighborSectorsDirty(tx, ty);
     this.worldTileMutationVersion++;
     this.markMetaDirty();
     this.worldMap.updateTile(tx, ty, cell, true, this.resolveChestLabel);
@@ -5203,6 +5261,11 @@ export class GameEngine {
     this.fpsSmooth = this.fpsSmooth * 0.9 + instantFps * 0.1;
     this.frameMsSmooth = this.frameMsSmooth * 0.9 + rawDt * 1000 * 0.1;
 
+    const nextDpr = this.adaptiveDpr.step(rawDt * 1000, dt);
+    if (nextDpr !== null) {
+      this.renderer.setAdaptivePixelRatio(nextDpr);
+    }
+
     if (this.toastMessage && this.elapsedRealSec > this.toastUntilSec) {
       this.toastMessage = null;
       this.emitHud(true);
@@ -5280,7 +5343,7 @@ export class GameEngine {
 
     for (const chunk of this.chunks.values()) {
       if (chunk.dirtyMesh) {
-        this.renderer.syncChunk(chunk);
+        this.renderer.syncChunk(chunk, this.getLoadedTileFastBound);
         this.staticLightsDirty = true;
         this.renderer.lighting.markDirty();
       }
@@ -5373,9 +5436,14 @@ export class GameEngine {
         this.renderer.setFootstepTint(gDef.isChasm || gDef.isWater ? null : gDef.accentHex);
       }
     }
-    const appKey = `${this.hudInventoryVersion}:${this.player.selectedHotbarIndex}:${this.player.activeLoadoutIndex}`;
-    if (appKey !== this.lastAppearanceCacheKey) {
-      this.lastAppearanceCacheKey = appKey;
+    if (
+      this.hudInventoryVersion !== this.lastAppearanceInvVersion ||
+      this.player.selectedHotbarIndex !== this.lastAppearanceHotbarIdx ||
+      this.player.activeLoadoutIndex !== this.lastAppearanceLoadoutIdx
+    ) {
+      this.lastAppearanceInvVersion = this.hudInventoryVersion;
+      this.lastAppearanceHotbarIdx = this.player.selectedHotbarIndex;
+      this.lastAppearanceLoadoutIdx = this.player.activeLoadoutIndex;
       this.renderer.updatePlayerAppearance(
         extractPlayerAppearance(
           this.player.hotbar,
@@ -5505,7 +5573,8 @@ export class GameEngine {
       this.footstepAccum += movedDist;
       if (this.footstepAccum >= 1.1) {
         this.footstepAccum = 0;
-        this.audio.playFootstep();
+        const fCell = this.getLoadedTileFast(Math.floor(this.player.x), Math.floor(this.player.y));
+        this.audio.playFootstep(classifyFootstepSurface(getGroundId(fCell), getOverlayId(fCell)));
       }
       // Exact Section 5.3 walking hunger drain (-1 per 20 tiles + Running stride talent)
       const drain = stepWalkingHungerDrain(this.player.walkDistanceAccum, movedDist, {
@@ -5587,7 +5656,11 @@ export class GameEngine {
       this.footstepAccum += movedDist;
       if (this.footstepAccum >= 1.1) {
         this.footstepAccum = 0;
-        this.audio.playFootstep();
+        const fCell = this.getLoadedTileFast(
+          Math.floor(this.onlineLogicX),
+          Math.floor(this.onlineLogicY),
+        );
+        this.audio.playFootstep(classifyFootstepSurface(getGroundId(fCell), getOverlayId(fCell)));
       }
       const curTileX = Math.floor(this.onlineLogicX);
       const curTileY = Math.floor(this.onlineLogicY);
@@ -7010,13 +7083,19 @@ export class GameEngine {
     }
 
     const chipHex = wallDef?.baseHex ?? '#d97706';
+    const isOre = Boolean(getOverlayDef(prevOvId)?.isOre || wallDef?.dropItemId?.endsWith('_ore') || wallDef?.key.endsWith('_ore'));
     if (result.destroyed) {
       const skillBonuses = computeSkillBonuses(this.player.skills);
       this.handleOverlayDestroyed(tx, ty, prevOvId);
 
       this.player.tilesMined += 1;
+      this.audio.setMineAudioHint(1, isOre);
       this.audio.playWallBreak(result.soundPitch, dx, dy);
+      this.renderer.pulseHoverCursor(1.2);
       this.renderer.spawnParticles(tx + 0.5, 0.45, ty + 0.5, chipHex, 16, 3.6);
+      if (isOre) {
+        this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 8, 4.0);
+      }
       this.renderer.addCameraTrauma(0.32);
       this.hitstopSec = 0.032;
 
@@ -7045,8 +7124,18 @@ export class GameEngine {
       this.worldMap.minimapDirty = true;
       this.emitHud(true);
     } else {
+      const dmgEntry = this.wallDamage.get(tileKey(tx, ty));
+      const damageStage =
+        dmgEntry && dmgEntry.maxHp > 0
+          ? Math.max(0, Math.min(1, (dmgEntry.maxHp - dmgEntry.currentHp) / dmgEntry.maxHp))
+          : 0;
+      this.audio.setMineAudioHint(damageStage, isOre);
       this.audio.playMineHit(result.soundPitch, false, dx, dy);
+      this.renderer.pulseHoverCursor(0.9);
       this.renderer.spawnParticles(tx + 0.5, 0.5, ty + 0.5, chipHex, 6, 2.4);
+      if (isOre) {
+        this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#fde047', 3, 2.8);
+      }
       this.renderer.addCameraTrauma(0.11);
       this.emitHud(true);
     }
@@ -7838,6 +7927,7 @@ export class GameEngine {
 
   private emitDebug(): void {
     const biome = getBiomeAt(Math.floor(this.player.x), Math.floor(this.player.y), this.worldConfig);
+    const instStats = this.renderer.getChunkInstanceStats(this.chunkStatsScratch);
     this.cb.onDebugUpdate({
       fps: Math.round(this.fpsSmooth),
       frameMs: Number(this.frameMsSmooth.toFixed(1)),
@@ -7855,6 +7945,9 @@ export class GameEngine {
         this.playMode === 'online'
           ? this.onlineEnemies.filter((e) => e.state !== 'dying').length
           : this.combat.getActiveEnemyCount(),
+      dpr: Number(this.renderer.getPixelRatio().toFixed(2)),
+      renderedGroundInstances: instStats.groundInstances,
+      renderedWallInstances: instStats.wallInstances,
     });
   }
 

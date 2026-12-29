@@ -1,10 +1,14 @@
 import * as THREE from 'three';
 import { WallId } from '../types/world';
+import {
+  createCulledWallGeometry as createCulledWallBoxGeometry,
+  shouldSkipGroundTile,
+} from './WallCullingMath';
 
 /**
  * Pure 3D rendering optimization utilities:
- * - Camera-culled 4-face wall geometry (omits invisible -Y bottom and -Z back faces)
- * - Ground occlusion predicate (skips floor quads hidden under solid walls)
+ * - Camera-culled 4-face wall geometry (delegates to WallCullingMath.ts)
+ * - Ground occlusion predicate (delegates to WallCullingMath.ts)
  * - Squared-distance render culling
  * - Reusable dynamically resizing InstancedMesh pool with optional per-instance color
  * - Static hierarchy matrix freezing
@@ -13,92 +17,17 @@ import { WallId } from '../types/world';
 /**
  * Builds a 1 x height x 1 wall block geometry containing only the 4 faces visible
  * from the fixed tilted 2.5D top-down camera (+Y top, +Z front, -X left, +X right).
- * Reduces wall vertex and triangle count by 33.3% (16 verts / 8 tris vs 24 verts / 12 tris)
- * while matching Three.js BoxGeometry normals, winding, and UV orientation identically.
  */
 export function createCulledWallGeometry(height: number): THREE.BufferGeometry {
-  const hy = height * 0.5;
-  const hx = 0.5;
-  const hz = 0.5;
-
-  // 4 faces * 4 vertices = 16 vertices
-  const positions = new Float32Array([
-    // +Y (top): x [-0.5..+0.5], z [-0.5..+0.5], normal (0, 1, 0)
-    -hx,  hy, -hz,
-     hx,  hy, -hz,
-    -hx,  hy,  hz,
-     hx,  hy,  hz,
-
-    // +Z (front): x [-0.5..+0.5], y [+hy..-hy], normal (0, 0, 1)
-    -hx,  hy,  hz,
-     hx,  hy,  hz,
-    -hx, -hy,  hz,
-     hx, -hy,  hz,
-
-    // +X (right): z [+0.5..-0.5], y [+hy..-hy], normal (1, 0, 0)
-     hx,  hy,  hz,
-     hx,  hy, -hz,
-     hx, -hy,  hz,
-     hx, -hy, -hz,
-
-    // -X (left): z [-0.5..+0.5], y [+hy..-hy], normal (-1, 0, 0)
-    -hx,  hy, -hz,
-    -hx,  hy,  hz,
-    -hx, -hy, -hz,
-    -hx, -hy,  hz,
-  ]);
-
-  const normals = new Float32Array([
-    // +Y
-    0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0,
-    // +Z
-    0, 0, 1,  0, 0, 1,  0, 0, 1,  0, 0, 1,
-    // +X
-    1, 0, 0,  1, 0, 0,  1, 0, 0,  1, 0, 0,
-    // -X
-    -1, 0, 0, -1, 0, 0, -1, 0, 0, -1, 0, 0,
-  ]);
-
-  // Exact BoxGeometry UV mapping: top edge v=1, bottom edge v=0
-  const uvs = new Float32Array([
-    // +Y
-    0, 1,  1, 1,  0, 0,  1, 0,
-    // +Z
-    0, 1,  1, 1,  0, 0,  1, 0,
-    // +X
-    0, 1,  1, 1,  0, 0,  1, 0,
-    // -X
-    0, 1,  1, 1,  0, 0,  1, 0,
-  ]);
-
-  // CCW outward-facing triangles (matches BoxGeometry: a=0,b=2,d=1 and b=2,c=3,d=1)
-  const indices = new Uint16Array([
-    // +Y
-    0, 2, 1,  2, 3, 1,
-    // +Z
-    4, 6, 5,  6, 7, 5,
-    // +X
-    8, 10, 9,  10, 11, 9,
-    // -X
-    12, 14, 13,  14, 15, 13,
-  ]);
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setIndex(new THREE.BufferAttribute(indices, 1));
-  geo.computeBoundingBox();
-  geo.computeBoundingSphere();
-  return geo;
+  return createCulledWallBoxGeometry(1, height, 1);
 }
 
 /**
- * Ground quads directly underneath solid walls are completely hidden by the 1x1 wall block.
+ * Ground quads directly underneath opaque solid walls are completely hidden by the 1x1 wall block.
  * Skipping them saves 50-70% of ground vertex and fragment work in dense caverns.
  */
 export function shouldEmitGroundInstance(wallId: WallId): boolean {
-  return wallId === WallId.None;
+  return !shouldSkipGroundTile(wallId);
 }
 
 /**

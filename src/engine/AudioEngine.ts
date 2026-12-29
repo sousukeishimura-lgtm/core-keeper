@@ -1,4 +1,5 @@
 import { BiomeId } from '../types/world';
+import { FootstepSurface, computeMineHitPitchMultiplier } from '../simulation/GameFeelMath';
 
 type MusicThemeKey =
   | 'cavern_warm'
@@ -342,11 +343,73 @@ export class AudioEngine {
     this.restartBgmScheduler();
   }
 
+  private ambientTextureTimer: number | null = null;
+
+  private stopAmbientTextureTimer(): void {
+    if (this.ambientTextureTimer !== null) {
+      window.clearTimeout(this.ambientTextureTimer);
+      this.ambientTextureTimer = null;
+    }
+  }
+
+  private scheduleAmbientTexture(): void {
+    this.stopAmbientTextureTimer();
+    const shouldRun = this.unlocked && !this.muted && !this.tabHidden && this.ctx !== null;
+    if (!shouldRun || typeof window === 'undefined') return;
+    const delayMs = 5000 + Math.floor(Math.random() * 6000);
+    this.ambientTextureTimer = window.setTimeout(() => {
+      this.ambientTextureTimer = null;
+      this.playAmbientTextureAccent();
+      this.scheduleAmbientTexture();
+    }, delayMs);
+  }
+
+  private playAmbientTextureAccent(): void {
+    if (!this.unlocked || this.muted || this.tabHidden || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    const pan = (Math.random() - 0.5) * 6;
+    const dest = this.createPanner(pan);
+    // Subtle cave water drop / crystalline shimmer / deep cavern rumble by biome
+    const isCrystal =
+      this.currentBiomeId === 'starlight_frontier' || this.currentBiomeId === 'void_reach';
+    const isHot = this.currentBiomeId === 'scorching_desert';
+    if (isCrystal) {
+      osc.type = 'sine';
+      const base = 980 + Math.random() * 520;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 1.18, now + 0.22);
+      gain.gain.setValueAtTime(0.032, now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
+    } else if (isHot) {
+      osc.type = 'triangle';
+      const base = 78 + Math.random() * 28;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 0.72, now + 0.35);
+      gain.gain.setValueAtTime(0.04, now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.42);
+    } else {
+      osc.type = 'sine';
+      const base = 620 + Math.random() * 240;
+      osc.frequency.setValueAtTime(base, now);
+      osc.frequency.exponentialRampToValueAtTime(base * 0.52, now + 0.09);
+      gain.gain.setValueAtTime(0.03, now);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.14);
+    }
+    osc.connect(gain);
+    gain.connect(dest);
+    this.bindAutoDisconnect(osc, [osc, gain, dest]);
+    osc.start(now);
+    osc.stop(now + 0.45);
+  }
+
   private stopBgmTimer(): void {
     if (this.bgmTimer !== null) {
       window.clearInterval(this.bgmTimer);
       this.bgmTimer = null;
     }
+    this.stopAmbientTextureTimer();
   }
 
   private restartBgmScheduler(): void {
@@ -359,6 +422,9 @@ export class AudioEngine {
     if (!shouldRun) {
       this.stopBgmTimer();
       return;
+    }
+    if (this.ambientTextureTimer === null && typeof window !== 'undefined') {
+      this.scheduleAmbientTexture();
     }
     if (this.bgmTimer !== null || typeof window === 'undefined') {
       return;
@@ -527,19 +593,41 @@ export class AudioEngine {
     osc.stop(now + 0.14);
   }
 
-  public playMineHit(pitch: number, resisted: boolean, relX = 0, relY = 0): void {
+  private nextMineDamageStage = 0;
+  private nextMineIsOre = false;
+
+  public setMineAudioHint(damageStage = 0, isOre = false): void {
+    this.nextMineDamageStage = damageStage;
+    this.nextMineIsOre = isOre;
+  }
+
+  public playMineHit(
+    pitch: number,
+    resisted: boolean,
+    relX = 0,
+    relYOrOptions: number | { damageStage?: number; isOre?: boolean } = 0,
+    maybeOptions?: { damageStage?: number; isOre?: boolean },
+  ): void {
+    const relY = typeof relYOrOptions === 'number' ? relYOrOptions : 0;
+    const opts = typeof relYOrOptions === 'object' ? relYOrOptions : maybeOptions;
+    const damageStage = opts?.damageStage ?? this.nextMineDamageStage;
+    const isOre = opts?.isOre ?? this.nextMineIsOre;
+    this.nextMineDamageStage = 0;
+    this.nextMineIsOre = false;
     const distGain = computeSoundDistanceGain(relX, relY);
     if (distGain <= 0.001) return;
     if (!this.canPlay('mineHit', 35) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const dest = this.createPanner(relX);
     const jitter = 0.94 + Math.random() * 0.12;
+    const pitchMult = computeMineHitPitchMultiplier(damageStage, isOre);
+    const effPitch = pitch * pitchMult;
 
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = resisted ? 'triangle' : 'square';
-    osc.frequency.setValueAtTime((resisted ? 520 : 190) * pitch * jitter, now);
-    osc.frequency.exponentialRampToValueAtTime((resisted ? 340 : 68) * pitch, now + 0.09);
+    osc.frequency.setValueAtTime((resisted ? 520 : 190) * effPitch * jitter, now);
+    osc.frequency.exponentialRampToValueAtTime((resisted ? 340 : 68) * effPitch, now + 0.09);
 
     gain.gain.setValueAtTime((resisted ? 0.16 : 0.22) * distGain, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
@@ -549,9 +637,34 @@ export class AudioEngine {
     this.bindAutoDisconnect(osc, [osc, gain, dest]);
     osc.start(now);
     osc.stop(now + 0.11);
+
+    if (isOre && !resisted) {
+      const shimmer = this.ctx.createOscillator();
+      const sGain = this.ctx.createGain();
+      shimmer.type = 'sine';
+      shimmer.frequency.setValueAtTime(1180 * effPitch * jitter, now);
+      shimmer.frequency.exponentialRampToValueAtTime(1560 * effPitch, now + 0.08);
+      sGain.gain.setValueAtTime(0.09 * distGain, now);
+      sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+      shimmer.connect(sGain);
+      sGain.connect(dest);
+      this.bindAutoDisconnect(shimmer, [shimmer, sGain]);
+      shimmer.start(now);
+      shimmer.stop(now + 0.1);
+    }
   }
 
-  public playWallBreak(pitch: number, relX = 0, relY = 0): void {
+  public playWallBreak(
+    pitch: number,
+    relX = 0,
+    relYOrOptions: number | { isOre?: boolean } = 0,
+    maybeOptions?: { isOre?: boolean },
+  ): void {
+    const relY = typeof relYOrOptions === 'number' ? relYOrOptions : 0;
+    const opts = typeof relYOrOptions === 'object' ? relYOrOptions : maybeOptions;
+    const isOre = opts?.isOre ?? this.nextMineIsOre;
+    this.nextMineDamageStage = 0;
+    this.nextMineIsOre = false;
     const distGain = computeSoundDistanceGain(relX, relY);
     if (distGain <= 0.001) return;
     if (!this.canPlay('wallBreak', 40) || !this.ctx || !this.masterGain) return;
@@ -579,6 +692,21 @@ export class AudioEngine {
     gain.connect(dest);
     this.bindAutoDisconnect(noise, [noise, filter, gain, dest]);
     noise.start(now);
+
+    if (isOre) {
+      const chime = this.ctx.createOscillator();
+      const cGain = this.ctx.createGain();
+      chime.type = 'triangle';
+      chime.frequency.setValueAtTime(920 * pitch, now);
+      chime.frequency.exponentialRampToValueAtTime(1380 * pitch, now + 0.14);
+      cGain.gain.setValueAtTime(0.14 * distGain, now);
+      cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      chime.connect(cGain);
+      cGain.connect(dest);
+      this.bindAutoDisconnect(chime, [chime, cGain]);
+      chime.start(now);
+      chime.stop(now + 0.2);
+    }
   }
 
   public playPlaceBlock(isTorch = false, relX = 0, relY = 0): void {
@@ -620,21 +748,41 @@ export class AudioEngine {
     osc.stop(now + 0.17);
   }
 
-  public playFootstep(): void {
+  public playFootstep(surface: FootstepSurface = 'dirt'): void {
     if (!this.canPlay('footstep', 50) || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(92 + Math.random() * 24, now);
-    osc.frequency.exponentialRampToValueAtTime(48, now + 0.04);
-    gain.gain.setValueAtTime(0.06, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    if (surface === 'stone') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(220 + Math.random() * 45, now);
+      osc.frequency.exponentialRampToValueAtTime(95, now + 0.032);
+      gain.gain.setValueAtTime(0.065, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.038);
+    } else if (surface === 'wood') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(145 + Math.random() * 28, now);
+      osc.frequency.exponentialRampToValueAtTime(72, now + 0.048);
+      gain.gain.setValueAtTime(0.072, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+    } else if (surface === 'water') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(340 + Math.random() * 80, now);
+      osc.frequency.exponentialRampToValueAtTime(160, now + 0.06);
+      gain.gain.setValueAtTime(0.055, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
+    } else {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(92 + Math.random() * 24, now);
+      osc.frequency.exponentialRampToValueAtTime(48, now + 0.04);
+      gain.gain.setValueAtTime(0.06, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    }
     osc.connect(gain);
     gain.connect(this.masterGain);
     this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
-    osc.stop(now + 0.05);
+    osc.stop(now + 0.075);
   }
 
   public playSwordSwing(relX = 0, relY = 0): void {
@@ -692,6 +840,40 @@ export class AudioEngine {
     this.bindAutoDisconnect(osc, [osc, gain]);
     osc.start(now);
     osc.stop(now + 0.17);
+
+    const ring = this.ctx.createOscillator();
+    const rGain = this.ctx.createGain();
+    ring.type = 'sine';
+    ring.frequency.setValueAtTime(1480, now);
+    ring.frequency.exponentialRampToValueAtTime(1120, now + 0.18);
+    rGain.gain.setValueAtTime(0.11, now);
+    rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    ring.connect(rGain);
+    rGain.connect(this.masterGain);
+    this.bindAutoDisconnect(ring, [ring, rGain]);
+    ring.start(now);
+    ring.stop(now + 0.21);
+  }
+
+  public playBossDefeatFanfare(): void {
+    if (!this.canPlay('bossDefeatFanfare', 200) || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const notes = [293.66, 369.99, 440.0, 587.33, 739.99];
+    for (let i = 0; i < notes.length; i++) {
+      const freq = notes[i];
+      const t0 = now + i * 0.085;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = i === notes.length - 1 ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(i === notes.length - 1 ? 0.18 : 0.22, t0);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + (i === notes.length - 1 ? 0.72 : 0.42));
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      this.bindAutoDisconnect(osc, [osc, gain]);
+      osc.start(t0);
+      osc.stop(t0 + (i === notes.length - 1 ? 0.74 : 0.44));
+    }
   }
 
   public playPlayerHurt(): void {

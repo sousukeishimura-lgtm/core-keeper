@@ -97,6 +97,7 @@ export interface CombatAudioBridge {
   playPlayerHurt: () => void;
   playEnemyHit: (isCrit: boolean, panX?: number, relY?: number) => void;
   playCoreAwaken: () => void;
+  playBossDefeatFanfare?: () => void;
 }
 
 export interface CombatRendererBridge {
@@ -111,6 +112,7 @@ export interface CombatRendererBridge {
   addCameraTrauma: (amount: number) => void;
   spawnSlashArc: (x: number, z: number, yaw: number, hexColor: string, kind?: HeldVisualKind) => void;
   spawnGuardBurst?: (x: number, z: number, hexColor?: string) => void;
+  spawnBossDefeatBurst?: (x: number, z: number, hexColor?: string) => void;
   spawnFloatingText?: (
     x: number,
     y: number,
@@ -945,6 +947,7 @@ export class CombatController {
       consumeSlotDurability(shieldSlot, 1);
       this.host.grantSkillXp('vitality', 2);
       this.host.audio.playShieldBlock();
+      this.host.setHitstop(0.02);
       if (this.host.renderer.spawnGuardBurst) {
         this.host.renderer.spawnGuardBurst(player.x, player.y, '#7dd3fc');
       } else {
@@ -1034,6 +1037,8 @@ export class CombatController {
         if (def.isBoss) {
           defeatedBossIds.add(def.id);
           this.host.audio.playCoreAwaken();
+          this.host.audio.playBossDefeatFanfare?.();
+          this.host.renderer.spawnBossDefeatBurst?.(e.x, e.y, def.accentHex ?? '#fbbf24');
           if (def.soulId && !unlockedSoulIds.has(def.soulId)) {
             unlockedSoulIds.add(def.soulId);
             activeSoulIds.add(def.soulId);

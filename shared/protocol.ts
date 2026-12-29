@@ -149,6 +149,7 @@ export interface CombatEventMessage {
   label?: string;
   itemId?: string;
   count?: number;
+  isBoss?: boolean;
 }
 
 export type ChestSlotContainer = 'chest' | 'inventory' | 'hotbar';
