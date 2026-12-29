@@ -216,6 +216,26 @@ export function stepLocomotionVelocity(
   return stepLocomotionVelocityInto(vx, vy, inputX, inputY, maxSpeed, dt, { vx: 0, vy: 0 });
 }
 
+export interface CornerSlideOptions {
+  allowCornerSlide?: boolean;
+  flushToWall?: boolean;
+}
+
+const LOCAL_WALL_FLUSH_EPS = 1e-4;
+
+function computeLocalFlushPos(cur: number, tryPos: number, delta: number, radius: number): number | null {
+  if (radius <= 0) return null;
+  if (delta > 0) {
+    const flush = Math.floor(tryPos + radius) - radius - LOCAL_WALL_FLUSH_EPS;
+    return flush > cur ? flush : null;
+  }
+  if (delta < 0) {
+    const flush = Math.floor(tryPos - radius) + 1 + radius + LOCAL_WALL_FLUSH_EPS;
+    return flush < cur ? flush : null;
+  }
+  return null;
+}
+
 /**
  * Substepped local movement step with single-sided doorway corner-slide assist.
  * Prevents tunneling on fast dashes and gently glides players around clipped corners.
@@ -225,9 +245,12 @@ export function stepLocalPositionWithCornerSlide(
   y: number,
   dx: number,
   dy: number,
-  _radius: number,
+  radius: number,
   canOccupy: (wx: number, wy: number) => boolean,
+  options?: CornerSlideOptions,
 ): CornerSlideResult {
+  const allowCornerSlide = options?.allowCornerSlide !== false;
+  const flushToWall = Boolean(options?.flushToWall);
   const dist = Math.hypot(dx, dy);
   const steps =
     dist > MAX_CORNER_SUBSTEP
@@ -241,18 +264,21 @@ export function stepLocalPositionWithCornerSlide(
   let movedOrSlidX = false;
   let movedOrSlidY = false;
   let cornerSlid = false;
+  let hitWallX = false;
+  let hitWallY = false;
 
   for (let i = 0; i < steps; i++) {
-    if (sdx !== 0) {
-      if (canOccupy(curX + sdx, curY)) {
-        curX += sdx;
+    if (sdx !== 0 && !hitWallX) {
+      const tryX = curX + sdx;
+      if (canOccupy(tryX, curY)) {
+        curX = tryX;
         movedOrSlidX = true;
-      } else if (Math.abs(sdy) <= Math.abs(sdx) * 0.4) {
+      } else if (allowCornerSlide && Math.abs(sdy) <= Math.abs(sdx) * 0.4) {
         let stepSlidX = false;
         for (let p = 0; p < CORNER_SLIDE_PROBES.length; p++) {
           const probe = CORNER_SLIDE_PROBES[p];
-          const posClear = canOccupy(curX + sdx, curY + probe);
-          const negClear = canOccupy(curX + sdx, curY - probe);
+          const posClear = canOccupy(tryX, curY + probe);
+          const negClear = canOccupy(tryX, curY - probe);
           if (posClear !== negClear) {
             const sign = posClear ? 1 : -1;
             const slide = Math.min(Math.abs(sdx) * 0.85, probe);
@@ -269,21 +295,36 @@ export function stepLocalPositionWithCornerSlide(
           }
         }
         if (!stepSlidX) {
-          // Axis blocked cleanly
+          if (flushToWall) {
+            const flushX = computeLocalFlushPos(curX, tryX, sdx, radius);
+            if (flushX !== null && canOccupy(flushX, curY)) {
+              curX = flushX;
+            }
+          }
+          hitWallX = true;
         }
+      } else {
+        if (flushToWall) {
+          const flushX = computeLocalFlushPos(curX, tryX, sdx, radius);
+          if (flushX !== null && canOccupy(flushX, curY)) {
+            curX = flushX;
+          }
+        }
+        hitWallX = true;
       }
     }
 
-    if (sdy !== 0) {
-      if (canOccupy(curX, curY + sdy)) {
-        curY += sdy;
+    if (sdy !== 0 && !hitWallY) {
+      const tryY = curY + sdy;
+      if (canOccupy(curX, tryY)) {
+        curY = tryY;
         movedOrSlidY = true;
-      } else if (Math.abs(sdx) <= Math.abs(sdy) * 0.4) {
+      } else if (allowCornerSlide && Math.abs(sdx) <= Math.abs(sdy) * 0.4) {
         let stepSlidY = false;
         for (let p = 0; p < CORNER_SLIDE_PROBES.length; p++) {
           const probe = CORNER_SLIDE_PROBES[p];
-          const posClear = canOccupy(curX + probe, curY + sdy);
-          const negClear = canOccupy(curX - probe, curY + sdy);
+          const posClear = canOccupy(curX + probe, tryY);
+          const negClear = canOccupy(curX - probe, tryY);
           if (posClear !== negClear) {
             const sign = posClear ? 1 : -1;
             const slide = Math.min(Math.abs(sdy) * 0.85, probe);
@@ -300,8 +341,22 @@ export function stepLocalPositionWithCornerSlide(
           }
         }
         if (!stepSlidY) {
-          // Axis blocked cleanly
+          if (flushToWall) {
+            const flushY = computeLocalFlushPos(curY, tryY, sdy, radius);
+            if (flushY !== null && canOccupy(curX, flushY)) {
+              curY = flushY;
+            }
+          }
+          hitWallY = true;
         }
+      } else {
+        if (flushToWall) {
+          const flushY = computeLocalFlushPos(curY, tryY, sdy, radius);
+          if (flushY !== null && canOccupy(curX, flushY)) {
+            curY = flushY;
+          }
+        }
+        hitWallY = true;
       }
     }
   }

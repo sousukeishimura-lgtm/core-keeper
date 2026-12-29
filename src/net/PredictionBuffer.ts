@@ -7,6 +7,9 @@ export interface PredictedInputRecord {
   moveY: number;
   dt: number;
   speed: number;
+  blockedX: boolean;
+  blockedY: boolean;
+  worldVersion: number;
 }
 
 export interface ReconcileResult {
@@ -46,14 +49,9 @@ export class PredictionBuffer {
     speed: number,
     getTile: TileLookupFn,
     isDoorOpenAt?: DoorOpenLookupFn,
+    worldVersion = 0,
   ): { seq: number; x: number; y: number } {
     const seq = this.nextSeq++;
-    const entry: PredictedInputRecord = { seq, moveX, moveY, dt, speed };
-    this.pending.push(entry);
-    if (this.pending.length > MAX_BUFFERED_INPUTS) {
-      this.pending.shift();
-    }
-
     const res = stepPlayerPositionShared(
       currentX,
       currentY,
@@ -62,12 +60,31 @@ export class PredictionBuffer {
       ONLINE_PLAYER_RADIUS,
       isDoorOpenAt,
     );
+    const blockedX = res.collidedX && Math.abs(res.x - currentX) < 1e-3;
+    const blockedY = res.collidedY && Math.abs(res.y - currentY) < 1e-3;
+    const entry: PredictedInputRecord = {
+      seq,
+      moveX,
+      moveY,
+      dt,
+      speed,
+      blockedX,
+      blockedY,
+      worldVersion,
+    };
+    this.pending.push(entry);
+    if (this.pending.length > MAX_BUFFERED_INPUTS) {
+      this.pending.shift();
+    }
     return { seq, x: res.x, y: res.y };
   }
 
   /**
    * Replays all unacknowledged inputs (`seq > lastProcessedSeq`) on top of the
    * server-confirmed position and blends small errors smoothly to prevent visual jitter.
+   * When `worldVersion` has advanced (e.g. a wall broke via `tile_delta`), pre-break
+   * inputs that were completely pinned against that wall do not replay through the
+   * newly opened tile, avoiding forward overshoot + backward snap-back.
    */
   public reconcile(
     currentPredictedX: number,
@@ -78,6 +95,7 @@ export class PredictionBuffer {
     getTile: TileLookupFn,
     blend = 0.35,
     isDoorOpenAt?: DoorOpenLookupFn,
+    worldVersion = 0,
   ): ReconcileResult {
     // Discard inputs already processed by the server
     let dropCount = 0;
@@ -91,12 +109,16 @@ export class PredictionBuffer {
     let authX = serverX;
     let authY = serverY;
     for (const inp of this.pending) {
+      const worldChangedSinceInput = worldVersion !== inp.worldVersion;
+      const replayMoveX = worldChangedSinceInput && inp.blockedX ? 0 : inp.moveX;
+      const replayMoveY = worldChangedSinceInput && inp.blockedY ? 0 : inp.moveY;
+      if (replayMoveX === 0 && replayMoveY === 0) continue;
       const stepped = stepPlayerPositionShared(
         authX,
         authY,
         {
-          moveX: inp.moveX,
-          moveY: inp.moveY,
+          moveX: replayMoveX,
+          moveY: replayMoveY,
           dt: inp.dt,
           speed: inp.speed,
         },

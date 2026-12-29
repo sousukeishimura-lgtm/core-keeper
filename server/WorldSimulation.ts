@@ -2009,10 +2009,11 @@ export class WorldSimulation {
       runtime.facingY = mineDy / mineLen;
     }
 
-    const mineCooldownMs =
+    const rawMineCooldownMs =
       !effectiveBareHand && selDef?.attackCooldownMs
         ? Math.max(ONLINE_MIN_MINE_COOLDOWN_MS, selDef.attackCooldownMs)
         : ONLINE_DEFAULT_MINE_COOLDOWN_MS;
+    const mineCooldownMs = Math.max(ONLINE_MIN_MINE_COOLDOWN_MS, rawMineCooldownMs - 25);
     runtime.mineCooldownUntilMs = nowMs + mineCooldownMs;
     runtime.mineCooldownDurationMs = mineCooldownMs;
 

@@ -99,6 +99,10 @@ import {
   tryPlaceItemAt,
 } from '../simulation/MiningSystem';
 import {
+  resolveDirectionalMiningWall,
+  shouldInterceptMiningForEnemy,
+} from '../simulation/MiningAim';
+import {
   addSkillXp,
   allocateTalentPoint,
   applyPermanentHpSources,
@@ -192,6 +196,7 @@ import {
   ONLINE_BLOCK_SPEED_MULTIPLIER,
   ONLINE_CHAT_HISTORY_LIMIT,
   ONLINE_DASH_SPEED_MULTIPLIER,
+  ONLINE_DEFAULT_MINE_COOLDOWN_MS,
   ONLINE_PLAYER_RADIUS,
   ONLINE_PLAYER_SPEED,
   SERVER_CHUNK_SIZE,
@@ -210,7 +215,11 @@ import {
   sanitizeActiveFoodBuff,
 } from '../../shared/protocol';
 import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/appearance';
-import { isBlockingPlaceableItem, isSpawnProtectedTile } from '../../shared/collision';
+import {
+  clampWalkableVisualOffset,
+  isBlockingPlaceableItem,
+  isSpawnProtectedTile,
+} from '../../shared/collision';
 
 const LOGIC_DT = 1 / 20; // Fixed 20Hz simulation step (50ms)
 const PLAYER_SPEED = ONLINE_PLAYER_SPEED;
@@ -2403,6 +2412,11 @@ export class GameEngine {
             this.audio.playMineHit(1, true, dx, dy);
             this.renderer.spawnParticles(msg.tx + 0.5, 0.55, msg.ty + 0.5, '#94a3b8', 4, 2.2);
             this.renderer.spawnFloatingText(msg.tx + 0.5, 1.1, msg.ty + 0.5, '弾かれた', 'resisted');
+            const heldSlot = this.player.hotbar[this.player.selectedHotbarIndex];
+            if (heldSlot && heldSlot.durability !== undefined && heldSlot.durability <= 0) {
+              const heldDef = getItemDef(heldSlot.itemId);
+              this.showToast(`${heldDef?.name ?? 'ツール'}が破損しているため採掘できません`);
+            }
           }
         } else if (msg.destroyed) {
           if (isSelf) {
@@ -2576,6 +2590,7 @@ export class GameEngine {
             (tx, ty) => this.getLoadedTileFast(tx, ty),
             1.0,
             () => true,
+            this.worldTileMutationVersion,
           );
           if (reconciled.snapped) {
             this.onlineMoveAccum.reset();
@@ -2781,11 +2796,29 @@ export class GameEngine {
         break;
       }
       case 'inventory_sync': {
+        const prevSelectedIdx = this.player.selectedHotbarIndex;
+        const prevHeldSlot = this.player.hotbar[prevSelectedIdx];
+        const nextSelectedIdx = Math.max(0, Math.min(9, msg.inventoryState.selectedHotbarIndex));
+        const nextHeldSlot = msg.inventoryState.hotbar[nextSelectedIdx];
+        if (
+          prevHeldSlot &&
+          nextHeldSlot &&
+          prevHeldSlot.itemId === nextHeldSlot.itemId &&
+          prevHeldSlot.durability !== undefined &&
+          prevHeldSlot.durability > 0 &&
+          nextHeldSlot.durability !== undefined &&
+          nextHeldSlot.durability <= 0
+        ) {
+          const brokenDef = getItemDef(nextHeldSlot.itemId);
+          this.showToast(
+            `${brokenDef?.name ?? 'ツール'}の耐久が0になりました! 修理するか別のツールに切替えてください`,
+          );
+        }
         this.player.hotbar = msg.inventoryState.hotbar;
         this.player.inventory = msg.inventoryState.inventory;
         this.player.loadouts = msg.inventoryState.loadouts;
         this.player.activeLoadoutIndex = Math.max(0, Math.min(2, msg.inventoryState.activeLoadoutIndex));
-        this.player.selectedHotbarIndex = Math.max(0, Math.min(9, msg.inventoryState.selectedHotbarIndex));
+        this.player.selectedHotbarIndex = nextSelectedIdx;
         this.player.tilesMined = msg.inventoryState.tilesMined;
         this.player.blocksPlaced = msg.inventoryState.blocksPlaced;
         if (msg.inventoryState.permanentMaxHpBonus !== undefined) {
@@ -2903,8 +2936,12 @@ export class GameEngine {
             performance.now(),
           );
         }
-        if (msg.code === 'MINE_REJECTED' && !msg.message) {
-          break;
+        if (msg.code === 'MINE_REJECTED') {
+          // Recover smoothly from transient network-jitter cooldown rejections instead of skipping a full swing
+          this.actionCooldownSec = Math.min(this.actionCooldownSec, 0.06);
+          if (!msg.message) {
+            break;
+          }
         }
         this.showToast(`サーバー通知: ${msg.message}`);
         break;
@@ -5224,8 +5261,19 @@ export class GameEngine {
         this.onlineVisualErrorY *= decay;
         if (Math.abs(this.onlineVisualErrorX) < 0.0005) this.onlineVisualErrorX = 0;
         if (Math.abs(this.onlineVisualErrorY) < 0.0005) this.onlineVisualErrorY = 0;
-        this.player.x = this.onlineLogicX + this.onlineVisualErrorX;
-        this.player.y = this.onlineLogicY + this.onlineVisualErrorY;
+        const clampedPaused = clampWalkableVisualOffset(
+          this.onlineLogicX,
+          this.onlineLogicY,
+          this.onlineVisualErrorX,
+          this.onlineVisualErrorY,
+          (tx, ty) => this.getLoadedTileFast(tx, ty),
+          ONLINE_PLAYER_RADIUS,
+          () => true,
+        );
+        if (clampedPaused.clampedX) this.onlineVisualErrorX = clampedPaused.x - this.onlineLogicX;
+        if (clampedPaused.clampedY) this.onlineVisualErrorY = clampedPaused.y - this.onlineLogicY;
+        this.player.x = clampedPaused.x;
+        this.player.y = clampedPaused.y;
       }
       this.renderer.updateHoverCursor(null, null, false, false);
     }
@@ -5426,6 +5474,13 @@ export class GameEngine {
     const prevX = this.player.x;
     const prevY = this.player.y;
 
+    const heldSlotForMove = this.player.hotbar[this.player.selectedHotbarIndex];
+    const heldDefForMove = heldSlotForMove ? getItemDef(heldSlotForMove.itemId) : undefined;
+    const isActivelyMiningWall =
+      (this.input.leftDown || this.input.touchPrimaryDown || this.input.worldTouchHolding) &&
+      this.player.swingTimer > 0 &&
+      heldDefForMove?.category !== 'weapon';
+
     const moved = stepLocalPositionWithCornerSlide(
       this.player.x,
       this.player.y,
@@ -5433,6 +5488,7 @@ export class GameEngine {
       this.player.vy * dt,
       PLAYER_RADIUS,
       (wx, wy) => this.canEntityOccupy(wx, wy, PLAYER_RADIUS),
+      { allowCornerSlide: !isActivelyMiningWall, flushToWall: true },
     );
     this.player.x = moved.x;
     this.player.y = moved.y;
@@ -5493,6 +5549,7 @@ export class GameEngine {
       pkt.speed,
       (tx, ty) => this.getLoadedTileFast(tx, ty),
       () => true,
+      this.worldTileMutationVersion,
     );
     const sent = this.netClient.send({
       type: 'input',
@@ -5625,8 +5682,19 @@ export class GameEngine {
       (tx, ty) => this.getLoadedTileFast(tx, ty),
       () => true,
     );
-    this.player.x = preview.x + this.onlineVisualErrorX;
-    this.player.y = preview.y + this.onlineVisualErrorY;
+    const clampedVis = clampWalkableVisualOffset(
+      preview.x,
+      preview.y,
+      this.onlineVisualErrorX,
+      this.onlineVisualErrorY,
+      (tx, ty) => this.getLoadedTileFast(tx, ty),
+      ONLINE_PLAYER_RADIUS,
+      () => true,
+    );
+    if (clampedVis.clampedX) this.onlineVisualErrorX = clampedVis.x - preview.x;
+    if (clampedVis.clampedY) this.onlineVisualErrorY = clampedVis.y - preview.y;
+    this.player.x = clampedVis.x;
+    this.player.y = clampedVis.y;
 
     const safeDt = Math.max(0.001, dt);
     let instVx = (this.player.x - prevRenderX) / safeDt;
@@ -6170,16 +6238,35 @@ export class GameEngine {
       }
 
       if (this.actionCooldownSec <= 0) {
+        const isTileBlockingSight = (mx: number, my: number): boolean =>
+          getWallId(this.getLoadedTileFast(mx, my)) !== WallId.None;
+        const tapHasMineable =
+          tapInReach &&
+          (getWallId(tapCell) !== WallId.None ||
+            (tapOvId !== OverlayId.None && tapOvId !== OverlayId.CorePedestal));
+        const isHoldingWeapon = heldItem?.category === 'weapon';
+        const isHoldingBomb = heldItem?.category === 'bomb';
+        const isHoldingMiningTool =
+          heldItem?.category === 'tool' &&
+          typeof heldItem.miningDamage === 'number' &&
+          !(heldSlot?.durability !== undefined && heldSlot.durability <= 0);
+        const shouldAttackOnTap = shouldInterceptMiningForEnemy({
+          playerX: this.player.x,
+          playerY: this.player.y,
+          aimX: tapPt.wx,
+          aimY: tapPt.wz,
+          isHoldingWeapon,
+          isHoldingBomb,
+          isHoldingMiningTool,
+          hasMineableTargetInReach: tapHasMineable,
+          targetTileX: tapPt.tx,
+          targetTileY: tapPt.ty,
+          enemies: this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies,
+          isTileBlockingSight,
+        });
         if (this.playMode === 'online') {
           if (!this.onlineSelfDead) {
-            const isHoldingWeapon = heldItem?.category === 'weapon';
-            const nearOnlineEnemy = this.onlineEnemies.some(
-              (e) =>
-                e.state !== 'dying' &&
-                (Math.hypot(e.x - tapPt.wx, e.y - tapPt.wz) <= e.radius + 1.6 ||
-                  Math.hypot(e.x - this.player.x, e.y - this.player.y) <= e.radius + 2.2),
-            );
-            if (isHoldingWeapon || nearOnlineEnemy) {
+            if (shouldAttackOnTap) {
               this.netClient.send({
                 type: 'attack',
                 aimX: tapPt.wx,
@@ -6197,7 +6284,9 @@ export class GameEngine {
             }
           }
         } else {
-          const attacked = this.combat.tryPerformCombatAttack(tapPt.wx, tapPt.wz);
+          const attacked = shouldAttackOnTap
+            ? this.combat.tryPerformCombatAttack(tapPt.wx, tapPt.wz)
+            : false;
           if (!attacked && tapInReach) {
             this.performMiningAt(tapPt.tx, tapPt.ty);
           }
@@ -6282,12 +6371,29 @@ export class GameEngine {
           Boolean(ptrOvDef?.isStation && ptrOvDef.stationKind));
 
       if (!isHoldingPlaceable && !isHoldingWeapon && !pointerTargetsExplicitBlock && !pointerTargetsInteractable) {
-        const smart = resolveSmartAim(this.player.facingX, this.player.facingY);
-        if (smart.kind === 'wall') {
-          wx = smart.wx;
-          wz = smart.wz;
-          tx = smart.tx;
-          ty = smart.ty;
+        const ptrVecX = worldPt.wx - this.player.x;
+        const ptrVecY = worldPt.wz - this.player.y;
+        const ptrVecLen = Math.hypot(ptrVecX, ptrVecY);
+        const moveLen = Math.hypot(moveVec.x, moveVec.y);
+        // Prefer the player's active pointer direction (or movement direction if pointer sits on the player)
+        // so pushing straight through a tunnel never snaps sideways onto adjacent tunnel walls.
+        const intentX =
+          ptrVecLen > 0.35 ? ptrVecX : moveLen > 0.1 ? moveVec.x : this.player.facingX;
+        const intentY =
+          ptrVecLen > 0.35 ? ptrVecY : moveLen > 0.1 ? moveVec.y : this.player.facingY;
+        const dirWall = resolveDirectionalMiningWall({
+          playerX: this.player.x,
+          playerY: this.player.y,
+          dirX: intentX,
+          dirY: intentY,
+          miningReach: MINING_CONFIG.baseMiningReachTiles,
+          isMineableWallAt: isMineableTarget,
+        });
+        if (dirWall) {
+          wx = dirWall.wx;
+          wz = dirWall.wz;
+          tx = dirWall.tx;
+          ty = dirWall.ty;
         } else {
           wx = worldPt.wx;
           wz = worldPt.wz;
@@ -6430,7 +6536,11 @@ export class GameEngine {
       }
     }
 
-    if (wantsPrimary && !primaryHandledByPlacement && inReach) {
+    const cellOvId = getOverlayId(cell);
+    const hasMineableInReach =
+      inReach && (hasWall || (cellOvId !== OverlayId.None && cellOvId !== OverlayId.CorePedestal));
+
+    if (wantsPrimary && !primaryHandledByPlacement && hasMineableInReach) {
       const aimDx = tx + 0.5 - this.player.x;
       const aimDy = ty + 0.5 - this.player.y;
       const aimLen = Math.hypot(aimDx, aimDy);
@@ -6441,16 +6551,32 @@ export class GameEngine {
     }
 
     if (wantsPrimary && !primaryHandledByPlacement && this.actionCooldownSec <= 0) {
+      const isTileBlockingSight = (mx: number, my: number): boolean =>
+        getWallId(this.getLoadedTileFast(mx, my)) !== WallId.None;
+      const isHoldingWeapon = heldItem?.category === 'weapon';
+      const isHoldingBomb = heldItem?.category === 'bomb';
+      const isHoldingMiningTool =
+        heldItem?.category === 'tool' &&
+        typeof heldItem.miningDamage === 'number' &&
+        !(heldSlot?.durability !== undefined && heldSlot.durability <= 0);
+      const shouldAttack = shouldInterceptMiningForEnemy({
+        playerX: this.player.x,
+        playerY: this.player.y,
+        aimX: wx,
+        aimY: wz,
+        isHoldingWeapon,
+        isHoldingBomb,
+        isHoldingMiningTool,
+        hasMineableTargetInReach: hasMineableInReach,
+        targetTileX: tx,
+        targetTileY: ty,
+        enemies: this.playMode === 'online' ? this.onlineEnemies : this.combat.enemies,
+        isTileBlockingSight,
+      });
+
       if (this.playMode === 'online') {
         if (!this.onlineSelfDead) {
-          const isHoldingWeapon = heldItem?.category === 'weapon';
-          const nearOnlineEnemy = this.onlineEnemies.some(
-            (e) =>
-              e.state !== 'dying' &&
-              (Math.hypot(e.x - wx, e.y - wz) <= e.radius + 1.6 ||
-                Math.hypot(e.x - this.player.x, e.y - this.player.y) <= e.radius + 2.2),
-          );
-          if (isHoldingWeapon || nearOnlineEnemy) {
+          if (shouldAttack) {
             this.netClient.send({
               type: 'attack',
               aimX: wx,
@@ -6468,7 +6594,7 @@ export class GameEngine {
           }
         }
       } else {
-        const attacked = this.combat.tryPerformCombatAttack(wx, wz);
+        const attacked = shouldAttack ? this.combat.tryPerformCombatAttack(wx, wz) : false;
         if (!attacked && inReach) {
           this.performMiningAt(tx, ty);
         }
@@ -6748,7 +6874,10 @@ export class GameEngine {
       this.player.facingY = dy / len;
     }
 
-    const cooldownSec = (item?.attackCooldownMs ?? 280) / 1000;
+    const bareHandCooldownMs =
+      this.playMode === 'online' ? ONLINE_DEFAULT_MINE_COOLDOWN_MS : 280;
+    const cooldownSec =
+      (!isBareHand && item?.attackCooldownMs ? item.attackCooldownMs : bareHandCooldownMs) / 1000;
     this.actionCooldownSec = cooldownSec;
     this.player.swingDuration = cooldownSec * 0.85;
     this.player.swingTimer = this.player.swingDuration;
@@ -6852,7 +6981,9 @@ export class GameEngine {
       this.renderer.spawnParticles(tx + 0.5, 0.55, ty + 0.5, '#94a3b8', 4, 2.2);
       this.renderer.spawnFloatingText(tx + 0.5, 1.1, ty + 0.5, '弾かれた', 'resisted');
       const ovDef = getOverlayDef(prevOvId);
-      if (ovDef?.isBoulder) {
+      if (isBroken && item) {
+        this.showToast(`${item.name}が破損しているため採掘できません`);
+      } else if (ovDef?.isBoulder) {
         this.showToast('巨大鉱石塊はツルハシで破壊できません (自動ドリルを設置し通電してください)');
       } else {
         this.showToast(`採掘耐性が高く歯が立ちません (必要採掘力 > ${wallDef?.miningResistance ?? 0})`);
@@ -6860,7 +6991,15 @@ export class GameEngine {
       return;
     }
 
-    if (!isBareHand) consumeSlotDurability(slot, 1);
+    if (!isBareHand && slot) {
+      const prevDur = slot.durability;
+      consumeSlotDurability(slot, 1);
+      if (prevDur !== undefined && prevDur > 0 && slot.durability !== undefined && slot.durability <= 0) {
+        this.showToast(
+          `${item?.name ?? 'ツール'}の耐久が0になりました! 修理するか別のツールに切替えてください`,
+        );
+      }
+    }
 
     if (result.xpGained > 0) {
       this.grantSkillXp('mining', result.xpGained);

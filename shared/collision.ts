@@ -77,11 +77,33 @@ export interface SharedMoveResult {
 
 export const MAX_COLLISION_SUBSTEP = 0.25;
 export const MAX_COLLISION_SUBSTEPS = 32;
+const WALL_FLUSH_EPS = 1e-4;
+
+function computeFlushAxisPos(
+  cur: number,
+  tryPos: number,
+  delta: number,
+  radius: number,
+): number | null {
+  if (delta > 0) {
+    const boundary = Math.floor(tryPos + radius);
+    const flush = boundary - radius - WALL_FLUSH_EPS;
+    return flush > cur ? flush : null;
+  }
+  if (delta < 0) {
+    const boundary = Math.floor(tryPos - radius) + 1;
+    const flush = boundary + radius + WALL_FLUSH_EPS;
+    return flush < cur ? flush : null;
+  }
+  return null;
+}
 
 /**
  * Deterministic axis-separated movement step shared between client prediction
  * and server verification. Substeps large displacements (> 0.25 tiles) so
- * high speed or large dt cannot tunnel through 1-tile walls.
+ * high speed or large dt cannot tunnel through 1-tile walls, and clamps flush
+ * to the blocking tile edge on contact so sub-tick preview and 20Hz steps
+ * converge to the exact same wall coordinate with zero 20Hz oscillation.
  */
 export function stepPlayerPositionShared(
   x: number,
@@ -117,26 +139,93 @@ export function stepPlayerPositionShared(
   let collidedY = false;
 
   for (let i = 0; i < steps; i++) {
-    if (stepDx !== 0) {
+    if (stepDx !== 0 && !collidedX) {
       const tryX = nextX + stepDx;
       if (canOccupyShared(tryX, nextY, getTile, radius, isDoorOpenAt)) {
         nextX = tryX;
       } else {
+        const flushX = computeFlushAxisPos(nextX, tryX, stepDx, radius);
+        if (flushX !== null && canOccupyShared(flushX, nextY, getTile, radius, isDoorOpenAt)) {
+          nextX = flushX;
+        }
         collidedX = true;
       }
     }
 
-    if (stepDy !== 0) {
+    if (stepDy !== 0 && !collidedY) {
       const tryY = nextY + stepDy;
       if (canOccupyShared(nextX, tryY, getTile, radius, isDoorOpenAt)) {
         nextY = tryY;
       } else {
+        const flushY = computeFlushAxisPos(nextY, tryY, stepDy, radius);
+        if (flushY !== null && canOccupyShared(nextX, flushY, getTile, radius, isDoorOpenAt)) {
+          nextY = flushY;
+        }
         collidedY = true;
       }
     }
   }
 
   return { x: nextX, y: nextY, collidedX, collidedY };
+}
+
+/**
+ * Clamps a visual smoothing offset (e.g. online reconciliation error) against solid
+ * geometry starting from a guaranteed-walkable base position so the rendered player
+ * never visually clips inside a wall when breaking blocks while pushing forward.
+ */
+export function clampWalkableVisualOffset(
+  baseX: number,
+  baseY: number,
+  offsetX: number,
+  offsetY: number,
+  getTile: TileLookupFn,
+  radius = ONLINE_PLAYER_RADIUS,
+  isDoorOpenAt?: DoorOpenLookupFn,
+): { x: number; y: number; clampedX: boolean; clampedY: boolean } {
+  const targetX = baseX + offsetX;
+  const targetY = baseY + offsetY;
+  if (Math.abs(offsetX) < 1e-6 && Math.abs(offsetY) < 1e-6) {
+    return { x: baseX, y: baseY, clampedX: false, clampedY: false };
+  }
+  if (canOccupyShared(targetX, targetY, getTile, radius, isDoorOpenAt)) {
+    return { x: targetX, y: targetY, clampedX: false, clampedY: false };
+  }
+  const dist = Math.hypot(offsetX, offsetY);
+  const steps = Math.min(MAX_COLLISION_SUBSTEPS, Math.max(1, Math.ceil(dist / MAX_COLLISION_SUBSTEP)));
+  const sdx = offsetX / steps;
+  const sdy = offsetY / steps;
+  let curX = baseX;
+  let curY = baseY;
+  let clampedX = false;
+  let clampedY = false;
+  for (let i = 0; i < steps; i++) {
+    if (sdx !== 0 && !clampedX) {
+      const tryX = curX + sdx;
+      if (canOccupyShared(tryX, curY, getTile, radius, isDoorOpenAt)) {
+        curX = tryX;
+      } else {
+        const flushX = computeFlushAxisPos(curX, tryX, sdx, radius);
+        if (flushX !== null && canOccupyShared(flushX, curY, getTile, radius, isDoorOpenAt)) {
+          curX = flushX;
+        }
+        clampedX = true;
+      }
+    }
+    if (sdy !== 0 && !clampedY) {
+      const tryY = curY + sdy;
+      if (canOccupyShared(curX, tryY, getTile, radius, isDoorOpenAt)) {
+        curY = tryY;
+      } else {
+        const flushY = computeFlushAxisPos(curY, tryY, sdy, radius);
+        if (flushY !== null && canOccupyShared(curX, flushY, getTile, radius, isDoorOpenAt)) {
+          curY = flushY;
+        }
+        clampedY = true;
+      }
+    }
+  }
+  return { x: curX, y: curY, clampedX, clampedY };
 }
 
 export function isSpawnProtectedTile(tx: number, ty: number): boolean {
