@@ -196,6 +196,8 @@ export class WorldSessionManager {
       session.authTimer = setTimeout(() => {
         session.authTimer = null;
         if (!session.authenticated) {
+          session.closing = true;
+          ws.removeAllListeners('message');
           try {
             ws.close(4002, 'Auth timeout');
           } catch {
@@ -232,6 +234,8 @@ export class WorldSessionManager {
   public checkHeartbeats(): void {
     for (const [ws, session] of this.sessions.entries()) {
       if (!session.isAlive) {
+        session.closing = true;
+        ws.removeAllListeners('message');
         ws.terminate();
         this.handleDisconnect(ws);
         continue;
@@ -252,6 +256,7 @@ export class WorldSessionManager {
     const buffered = ws.bufferedAmount ?? 0;
     if (buffered > 4 * 1024 * 1024) {
       if (session) session.closing = true;
+      ws.removeAllListeners('message');
       try {
         ws.close(1008, 'Slow consumer');
       } catch {
@@ -280,7 +285,7 @@ export class WorldSessionManager {
   }
 
   private handleMessage(ws: WebSocket, session: ClientSession, raw: RawData): void {
-    if (this.shuttingDown) return;
+    if (this.shuttingDown || session.closing || !this.sessions.has(ws)) return;
 
     const nowMs = this.simulation.getMonotonicNowMs();
     session.isAlive = true;
@@ -633,6 +638,8 @@ export class WorldSessionManager {
           code: 'ACCOUNT_RATE_LIMITED',
           message: '新規キャラクター作成の回数制限に達しました。しばらくお待ちください',
         });
+        session.closing = true;
+        ws.removeAllListeners('message');
         try {
           ws.close(4003, 'Account creation rate limited');
         } catch {
@@ -658,9 +665,11 @@ export class WorldSessionManager {
           clearTimeout(prevSession.authTimer);
           prevSession.authTimer = null;
         }
+        prevSession.closing = true;
         prevSession.playerId = null;
         prevSession.authenticated = false;
       }
+      prevWs.removeAllListeners('message');
       this.sessions.delete(prevWs);
       this.rateLimiters.delete(prevWs);
       try {

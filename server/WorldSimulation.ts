@@ -739,12 +739,18 @@ export class WorldSimulation {
             }
           }
           if (rem < count) {
-            this.commitPlayerInventory(rt, hasMeta);
+            this.commitPlayerInventory(rt, true);
           }
           return rem;
         },
         onDefeatedBossChanged: () => {
           this.markMetaDirty('defeated_bosses');
+          this.broadcastToAll({
+            type: 'world_meta_sync',
+            socketedCoreIds: this.getSocketedCoreIds(),
+            greatBarrierUnlocked: this.greatBarrierUnlocked,
+            defeatedBossIds: this.combat.getDefeatedBossIds(),
+          });
         },
         onSaveImportantDrop: (drop) => {
           const meta: OnlineDropSlotMeta = {};
@@ -1152,6 +1158,7 @@ export class WorldSimulation {
       teleportEpoch: runtime.teleportEpoch,
       socketedCoreIds: this.getSocketedCoreIds(),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
+      defeatedBossIds: this.combat.getDefeatedBossIds(),
       inventoryState: cloneInventoryState(runtime.inventoryState),
     });
 
@@ -1210,6 +1217,7 @@ export class WorldSimulation {
       teleportEpoch: runtime.teleportEpoch,
       socketedCoreIds: this.getSocketedCoreIds(),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
+      defeatedBossIds: this.combat.getDefeatedBossIds(),
       inventoryState: cloneInventoryState(runtime.inventoryState),
     });
 
@@ -1309,6 +1317,7 @@ export class WorldSimulation {
       teleportEpoch: runtime.teleportEpoch,
       socketedCoreIds: this.getSocketedCoreIds(),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
+      defeatedBossIds: this.combat.getDefeatedBossIds(),
       inventoryState: cloneInventoryState(runtime.inventoryState),
     });
 
@@ -1857,6 +1866,7 @@ export class WorldSimulation {
       type: 'world_meta_sync',
       socketedCoreIds: this.getSocketedCoreIds(),
       greatBarrierUnlocked: this.greatBarrierUnlocked,
+      defeatedBossIds: this.combat.getDefeatedBossIds(),
     });
     this.broadcastToAll({
       type: 'chat_message',
@@ -2225,7 +2235,8 @@ export class WorldSimulation {
     if (existing) return existing;
     const coords = parseChestCoords(chestId);
     if (!coords) return null;
-    if (getOverlayId(this.getTile(coords.tx, coords.ty)) !== OverlayId.WoodenChest) {
+    const loadedCell = this.getLoadedTileFast(coords.tx, coords.ty);
+    if (loadedCell === 0 || getOverlayId(loadedCell) !== OverlayId.WoodenChest) {
       return null;
     }
     const created = createChestEntity(coords.tx, coords.ty);
@@ -2243,10 +2254,12 @@ export class WorldSimulation {
   public handleChestOpen(playerId: string, chestId: string): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
+    const coords = parseChestCoords(chestId);
+    if (!coords) return false;
+    const dist = Math.hypot(coords.tx + 0.5 - rt.record.x, coords.ty + 0.5 - rt.record.y);
+    if (dist > ONLINE_MAX_INTERACT_REACH + 2) return false;
     const chest = this.getOrEnsureChest(chestId);
     if (!chest) return false;
-    const dist = Math.hypot(chest.tx + 0.5 - rt.record.x, chest.ty + 0.5 - rt.record.y);
-    if (dist > ONLINE_MAX_INTERACT_REACH + 2) return false;
     rt.send({ type: 'chest_sync', chest: cloneChestEntity(chest) });
     return true;
   }
@@ -2265,9 +2278,9 @@ export class WorldSimulation {
   public handleChestAction(playerId: string, msg: ChestActionMessage): boolean {
     const rt = this.players.get(playerId);
     if (!rt || rt.record.hp <= 0) return false;
-    const chest = this.getOrEnsureChest(msg.chestId);
-    if (!chest) return false;
-    const dist = Math.hypot(chest.tx + 0.5 - rt.record.x, chest.ty + 0.5 - rt.record.y);
+    const coords = parseChestCoords(msg.chestId);
+    if (!coords) return false;
+    const dist = Math.hypot(coords.tx + 0.5 - rt.record.x, coords.ty + 0.5 - rt.record.y);
     if (dist > ONLINE_MAX_INTERACT_REACH + 2) {
       rt.send({
         type: 'error',
@@ -2276,6 +2289,8 @@ export class WorldSimulation {
       });
       return false;
     }
+    const chest = this.getOrEnsureChest(msg.chestId);
+    if (!chest) return false;
 
     let chestChanged = false;
     let invChanged = false;
@@ -3429,14 +3444,12 @@ export class WorldSimulation {
     const candidates: LoadedChunkEntry[] = [];
     for (const chunk of this.chunks.values()) {
       if (this.projector.hasSubscribers(chunk.key)) continue;
-      if (chunk.lastUnreferencedAt !== null && nowMs < chunk.lastUnreferencedAt) {
+      if (chunk.lastUnreferencedAt === null) {
+        chunk.lastUnreferencedAt = nowMs;
+      } else if (nowMs < chunk.lastUnreferencedAt) {
         chunk.lastUnreferencedAt = nowMs;
       }
-      if (
-        forceAll ||
-        (chunk.lastUnreferencedAt !== null &&
-          nowMs - chunk.lastUnreferencedAt >= CHUNK_UNLOAD_GRACE_MS)
-      ) {
+      if (forceAll || nowMs - chunk.lastUnreferencedAt >= CHUNK_UNLOAD_GRACE_MS) {
         candidates.push(chunk);
       }
     }
@@ -3453,7 +3466,7 @@ export class WorldSimulation {
       if (chunk) {
         const idx = serverLocalIndex(serverLocalCoord(dmg.tx), serverLocalCoord(dmg.ty));
         const cell = chunk.cells[idx];
-        if (cell !== 0 && getWallId(cell) !== WallId.None) {
+        if (cell !== 0 && (getWallId(cell) !== WallId.None || getOverlayId(cell) !== OverlayId.None)) {
           chunk.cells[idx] = setCellDamageStage(cell, 0);
           this.dirtyChunks.add(cKey);
         }
@@ -3548,7 +3561,7 @@ export class WorldSimulation {
       if (chunk) {
         const idx = serverLocalIndex(serverLocalCoord(dmg.tx), serverLocalCoord(dmg.ty));
         const cell = chunk.cells[idx];
-        if (cell !== 0 && getWallId(cell) !== WallId.None) {
+        if (cell !== 0 && (getWallId(cell) !== WallId.None || getOverlayId(cell) !== OverlayId.None)) {
           chunk.cells[idx] = setCellDamageStage(cell, 0);
           this.dirtyChunks.add(cKey);
         }

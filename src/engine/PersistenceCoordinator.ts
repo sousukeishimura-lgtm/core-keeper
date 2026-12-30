@@ -100,6 +100,16 @@ export class PersistenceCoordinator {
         this.inFlightOpfsSaves.delete(k);
       }
     }
+    for (const k of Array.from(this.inFlightChunkFallbacks.keys())) {
+      if (k.startsWith(prefix)) {
+        this.inFlightChunkFallbacks.delete(k);
+      }
+    }
+    for (const k of Array.from(this.inFlightPersistedLoads.keys())) {
+      if (k.includes(`:${worldId}:`) || k.startsWith(prefix)) {
+        this.inFlightPersistedLoads.delete(k);
+      }
+    }
     return this.saveManager.clearWorld(worldId);
   }
 
@@ -123,7 +133,9 @@ export class PersistenceCoordinator {
       return existing;
     }
     const promise = this.saveManager.loadChunkFallback(worldId, cx, cy).finally(() => {
-      this.inFlightChunkFallbacks.delete(key);
+      if (this.inFlightChunkFallbacks.get(key) === promise) {
+        this.inFlightChunkFallbacks.delete(key);
+      }
     });
     this.inFlightChunkFallbacks.set(key, promise);
     return promise;
@@ -132,7 +144,7 @@ export class PersistenceCoordinator {
   /**
    * Queries OPFS via the world Web Worker first when available; only falls back to
    * IndexedDB when the worker reports `fromStorage === false`, times out, or errors.
-   * Deduplicates concurrent calls per chunk key.
+   * Deduplicates concurrent calls per chunk key and world epoch.
    */
   public loadPersistedChunk(
     worldId: string,
@@ -141,7 +153,9 @@ export class PersistenceCoordinator {
     bridge: WorkerPersistenceBridge,
     timeoutMs = 2500,
   ): Promise<Uint32Array | null> {
-    const key = `${worldId}:${cx},${cy}`;
+    const worldEpoch = bridge.getWorldEpoch?.();
+    const epochPrefix = typeof worldEpoch === 'number' ? `${worldEpoch}:` : '';
+    const key = `${epochPrefix}${worldId}:${cx},${cy}`;
     const existing = this.inFlightPersistedLoads.get(key);
     if (existing) {
       return existing;
@@ -149,7 +163,6 @@ export class PersistenceCoordinator {
     const promise = (async (): Promise<Uint32Array | null> => {
       if (bridge.isOpfsWorkerReady()) {
         try {
-          const worldEpoch = bridge.getWorldEpoch?.();
           const res = await bridge.sendWorkerRequest(
             {
               type: 'LOAD_OR_GENERATE_CHUNK',
@@ -161,7 +174,12 @@ export class PersistenceCoordinator {
             undefined,
             timeoutMs,
           );
-          if (res && res.type === 'CHUNK_DATA' && res.fromStorage) {
+          if (
+            res &&
+            res.type === 'CHUNK_DATA' &&
+            res.fromStorage &&
+            (worldEpoch === undefined || res.worldEpoch === undefined || res.worldEpoch === worldEpoch)
+          ) {
             return new Uint32Array(res.buffer);
           }
         } catch {
@@ -170,7 +188,9 @@ export class PersistenceCoordinator {
       }
       return this.loadChunkFallback(worldId, cx, cy);
     })().finally(() => {
-      this.inFlightPersistedLoads.delete(key);
+      if (this.inFlightPersistedLoads.get(key) === promise) {
+        this.inFlightPersistedLoads.delete(key);
+      }
     });
     this.inFlightPersistedLoads.set(key, promise);
     return promise;
@@ -199,6 +219,8 @@ export class PersistenceCoordinator {
       clearTimeout(entry.timer);
     }
     this.inFlightOpfsSaves.clear();
+    this.inFlightChunkFallbacks.clear();
+    this.inFlightPersistedLoads.clear();
   }
 
   /**
@@ -464,6 +486,7 @@ export class PersistenceCoordinator {
     }
 
     for (const c of inMemoryChunks) {
+      if (c.awaitingPersistedLoad) continue;
       merged.set(c.key, {
         cx: c.cx,
         cy: c.cy,

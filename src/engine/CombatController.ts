@@ -142,6 +142,9 @@ export interface CombatHostBridge {
   setActionCooldown: (sec: number) => void;
   setHitstop: (sec: number) => void;
   spawnDrop: (drop: Omit<DroppedItem, 'id'>) => void;
+  getDroppedItems?: () => DroppedItem[];
+  hasBossCoreItem?: (coreItemId: string) => boolean;
+  grantGuaranteedDrop?: (itemId: string, count: number) => boolean;
   grantSkillXp: (skillId: SkillId, amount: number) => void;
   onOverlayDestroyed?: (tx: number, ty: number, overlayId: OverlayId) => void;
   onPlayerDeath: () => void;
@@ -325,8 +328,17 @@ export class CombatController {
     const defeatedBossIds = this.host.getDefeatedBossIds();
     const worldConfig = this.host.getWorldConfig();
 
+    const socketedCoreIds = this.host.getSocketedCoreIds();
+    const groundDrops = this.host.getDroppedItems?.();
+
     for (const bossDef of ALL_BOSSES) {
-      if (defeatedBossIds.has(bossDef.id)) continue;
+      if (defeatedBossIds.has(bossDef.id)) {
+        const coreId = BOSS_CORE_BY_ID[bossDef.id];
+        if (!coreId) continue;
+        if (socketedCoreIds.has(coreId)) continue;
+        if (this.host.hasBossCoreItem?.(coreId)) continue;
+        if (groundDrops?.some((d) => d.itemId === coreId && d.count > 0)) continue;
+      }
       if (this.enemies.some((e) => e.defId === bossDef.id)) continue;
       const anchor = getBossSpawnAnchorForConfig(bossDef.id, worldConfig) ?? bossDef.spawnAnchor;
       if (!anchor) continue;
@@ -1066,6 +1078,13 @@ export class CombatController {
           this.host.grantSkillXp('summoning', def.isBoss ? 10 : 3);
         }
         for (const d of drops) {
+          const itemDef = getItemDef(d.itemId);
+          if (
+            itemDef?.category === 'boss_core' &&
+            this.host.grantGuaranteedDrop?.(d.itemId, d.count)
+          ) {
+            continue;
+          }
           const ang = this.rand() * Math.PI * 2;
           this.host.spawnDrop({
             itemId: d.itemId,

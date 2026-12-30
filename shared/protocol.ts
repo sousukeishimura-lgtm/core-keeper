@@ -260,6 +260,7 @@ export type ServerToClientMessage =
       teleportEpoch?: number;
       socketedCoreIds?: string[];
       greatBarrierUnlocked?: boolean;
+      defeatedBossIds?: string[];
       inventoryState?: OnlinePlayerInventoryState;
     }
   | {
@@ -304,7 +305,12 @@ export type ServerToClientMessage =
       drops?: DropSnapshot[];
       activeBoss?: ActiveBossHud | null;
     }
-  | { type: 'world_meta_sync'; socketedCoreIds: string[]; greatBarrierUnlocked: boolean }
+  | {
+      type: 'world_meta_sync';
+      socketedCoreIds: string[];
+      greatBarrierUnlocked: boolean;
+      defeatedBossIds?: string[];
+    }
   | { type: 'chat_message'; entry: ChatMessageEntry }
   | { type: 'chest_sync'; chest: ChestEntity }
   | { type: 'chest_remove'; chestId: string }

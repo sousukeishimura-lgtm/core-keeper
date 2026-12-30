@@ -36,6 +36,10 @@ export class PredictionBuffer {
     this.nextSeq = 1;
   }
 
+  public clearPending(): void {
+    this.pending = [];
+  }
+
   public getPendingCount(): number {
     return this.pending.length;
   }

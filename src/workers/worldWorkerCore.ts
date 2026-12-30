@@ -196,31 +196,35 @@ export class WorldWorkerRuntime {
           if (handle.kind !== 'file' || results.has(name)) continue;
           const match = /^chunk_(-?\d+)_(-?\d+)\.bin$/.exec(name);
           if (!match) continue;
-          const fileHandle = handle as unknown as OpfsFileHandleLike;
-          if (typeof fileHandle.createSyncAccessHandle === 'function') {
-            const access = await fileHandle.createSyncAccessHandle();
-            try {
-              if (access.getSize() === CHUNK_BYTE_LENGTH) {
-                const bytes = new Uint8Array(CHUNK_BYTE_LENGTH);
-                access.read(bytes, { at: 0 });
+          try {
+            const fileHandle = handle as unknown as OpfsFileHandleLike;
+            if (typeof fileHandle.createSyncAccessHandle === 'function') {
+              const access = await fileHandle.createSyncAccessHandle();
+              try {
+                if (access.getSize() === CHUNK_BYTE_LENGTH) {
+                  const bytes = new Uint8Array(CHUNK_BYTE_LENGTH);
+                  access.read(bytes, { at: 0 });
+                  results.set(name, {
+                    cx: Number(match[1]),
+                    cy: Number(match[2]),
+                    buffer: bytes.buffer,
+                  });
+                }
+              } finally {
+                access.close();
+              }
+            } else {
+              const file = await fileHandle.getFile();
+              if (file.size === CHUNK_BYTE_LENGTH) {
                 results.set(name, {
                   cx: Number(match[1]),
                   cy: Number(match[2]),
-                  buffer: bytes.buffer,
+                  buffer: await file.arrayBuffer(),
                 });
               }
-            } finally {
-              access.close();
             }
-          } else {
-            const file = await fileHandle.getFile();
-            if (file.size === CHUNK_BYTE_LENGTH) {
-              results.set(name, {
-                cx: Number(match[1]),
-                cy: Number(match[2]),
-                buffer: await file.arrayBuffer(),
-              });
-            }
+          } catch {
+            // Skip single unreadable OPFS chunk file without aborting remaining chunks
           }
         }
       } catch {
@@ -240,7 +244,11 @@ export class WorldWorkerRuntime {
         names.push(name);
       }
       for (const name of names) {
-        await this.opfsDir.removeEntry(name);
+        try {
+          await this.opfsDir.removeEntry(name);
+        } catch {
+          // Continue removing remaining OPFS files
+        }
       }
     } catch {
       // Ignore clear error

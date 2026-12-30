@@ -1,4 +1,5 @@
 import {
+  ALL_BOSSES,
   CATTLE_CONFIG,
   DASH_CONFIG,
   MINING_CONFIG,
@@ -116,6 +117,7 @@ import {
   computeSkillBonuses,
   createActiveFoodBuff,
   createInitialSkillsState,
+  getSkillXpToNextLevel,
   normalizeSkillsState,
   recordCookingCodex,
   resetSkillTalents,
@@ -219,6 +221,7 @@ import {
   RemotePlayerSnapshot,
   ServerToClientMessage,
   computeOnlineDisplayAttack,
+  computeOnlinePlayerCombatStats,
   isUnsupportedOnlinePlaceable,
   sanitizeActiveFoodBuff,
 } from '../../shared/protocol';
@@ -808,6 +811,25 @@ export class GameEngine {
       spawnDrop: (drop) => {
         this.pushLocalDrop({ ...drop, id: this.nextDropId++ });
       },
+      getDroppedItems: () => this.droppedItems,
+      hasBossCoreItem: (coreItemId) => {
+        const counts = countAvailableMaterials(
+          this.player.hotbar,
+          this.player.inventory,
+          Array.from(this.chests.values()),
+          this.pouches,
+        );
+        return (counts.get(coreItemId) ?? 0) > 0;
+      },
+      grantGuaranteedDrop: (itemId, count) => {
+        const added = addItemToPlayerDetailed(this.player, itemId, count);
+        if (added.remaining === 0) {
+          this.markMetaDirty();
+          this.invalidateHeavyHudCache();
+          return true;
+        }
+        return false;
+      },
       grantSkillXp: (skillId, amount) => this.grantSkillXp(skillId, amount),
       onOverlayDestroyed: (tx, ty, overlayId) => this.handleOverlayDestroyed(tx, ty, overlayId),
       onPlayerDeath: () => this.setPhase('gameover'),
@@ -1017,12 +1039,15 @@ export class GameEngine {
           }
         } else if (msg.type === 'CHUNK_DATA') {
           const key = chunkKey(msg.cx, msg.cy);
-          this.pendingChunks.delete(key);
           this.lastWorkerMs = msg.elapsedMs;
           // If this chunk was explicitly awaited via sendWorkerRequest, let the caller install it directly
           if (msg.requestId !== undefined && this.pendingWorkerRequests.has(msg.requestId)) {
             const pendingReq = this.pendingWorkerRequests.get(msg.requestId)!;
             this.pendingWorkerRequests.delete(msg.requestId);
+            const tracked = this.pendingChunks.get(key);
+            if (tracked && tracked.requestId === msg.requestId) {
+              this.pendingChunks.delete(key);
+            }
             pendingReq.resolve(msg);
             return;
           }
@@ -1034,6 +1059,10 @@ export class GameEngine {
             )
           ) {
             return;
+          }
+          const tracked = this.pendingChunks.get(key);
+          if (tracked && (msg.requestId === undefined || tracked.requestId === msg.requestId)) {
+            this.pendingChunks.delete(key);
           }
           const cells = new Uint32Array(msg.buffer);
           const existing = this.chunks.get(key);
@@ -1222,8 +1251,10 @@ export class GameEngine {
       this.pendingChunks.delete(key);
       if (this.chunks.has(key)) {
         const myGen = this.bootstrapGeneration;
-        void this.persistence
-          .loadChunkFallback(WORLD_ID, req.cx, req.cy)
+        const loader = this.workerBridge.hasWorker()
+          ? this.persistence.loadPersistedChunk(WORLD_ID, req.cx, req.cy, this.workerBridge)
+          : this.persistence.loadChunkFallback(WORLD_ID, req.cx, req.cy);
+        void loader
           .then((savedCells) => {
             if (this.destroyed || myGen !== this.bootstrapGeneration) return;
             if (savedCells) {
@@ -1353,6 +1384,7 @@ export class GameEngine {
       if (!saved.player.skills && saved.player.miningLevel > 1) {
         restoredSkills.mining.level = saved.player.miningLevel;
         restoredSkills.mining.xp = saved.player.miningXp;
+        restoredSkills.mining.xpNext = getSkillXpToNextLevel('mining', saved.player.miningLevel);
       }
       this.player = {
         ...base,
@@ -1398,6 +1430,8 @@ export class GameEngine {
           troughs: (saved.cattle.troughs ?? []).map((t) => ({ ...t })),
           saps: (saved.cattle.saps ?? []).map((s) => ({ ...s })),
         };
+      } else {
+        this.cattleData = { cattle: [], troughs: [], saps: [] };
       }
       const restoredStats = this.getPlayerStats();
       this.player.maxHp = restoredStats.maxHp;
@@ -1410,9 +1444,13 @@ export class GameEngine {
           outputCount: saved.cookingPot.outputCount ?? 0,
           xpAwarded: Boolean(saved.cookingPot.xpAwarded),
         };
+      } else {
+        this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0, xpAwarded: false };
       }
       if (saved.automation) {
         this.automation.deserialize(saved.automation);
+      } else {
+        this.automation.clear();
       }
       this.depletedBoulderTiles = new Set(saved.depletedBoulderTiles ?? []);
       this.wildCattleSpawnedChunks = new Set(saved.cattleSpawnedChunks ?? []);
@@ -1424,6 +1462,34 @@ export class GameEngine {
         this.automation.furnaces.values(),
         this.resolveChestLabel,
       );
+    } else {
+      const settings = this.persistence.loadSettings();
+      this.hasExistingSave = false;
+      this.worldConfig = {
+        ...DEFAULT_WORLD_CONFIG,
+        seed: settings.lastSeed ?? DEFAULT_WORLD_CONFIG.seed,
+        hardMode: false,
+      };
+      this.playTimeSec = 0;
+      this.lastSavedAt = null;
+      this.player = this.createDefaultPlayer();
+      this.chests.clear();
+      this.defeatedBossIds.clear();
+      this.socketedCoreIds.clear();
+      this.unlockedSoulIds.clear();
+      this.activeSoulIds.clear();
+      this.greatBarrierUnlocked = false;
+      this.pouches = createInitialPouches();
+      this.cattleData = { cattle: [], troughs: [], saps: [] };
+      this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0, xpAwarded: false };
+      this.automation.clear();
+      this.depletedBoulderTiles.clear();
+      this.wildCattleSpawnedChunks.clear();
+      this.ruinSpawnedChunks.clear();
+      this.worldMap.clear();
+      this.hudProgressVersion++;
+      this.invalidatePlayerStats();
+      this.invalidateHeavyHudCache();
     }
 
     this.postWorker({
@@ -1986,6 +2052,16 @@ export class GameEngine {
     this.cattleData = { cattle: [], troughs: [], saps: [] };
     this.wildCattleSpawnedChunks.clear();
     this.ruinSpawnedChunks.clear();
+    this.defeatedBossIds.clear();
+    this.socketedCoreIds.clear();
+    this.unlockedSoulIds.clear();
+    this.activeSoulIds.clear();
+    this.greatBarrierUnlocked = false;
+    this.pouches = createInitialPouches();
+    this.cookingPot = { input1: null, input2: null, outputDish: null, outputCount: 0, xpAwarded: false };
+    this.depletedBoulderTiles.clear();
+    this.hudProgressVersion++;
+    this.invalidatePlayerStats();
     this.combat.reset();
     this.dashState = createInitialDashState();
     this.predictionBuffer.reset();
@@ -2383,6 +2459,14 @@ export class GameEngine {
         this.pendingOnlineDash = false;
         this.onlineDashPreInvuln = null;
         this.socketedCoreIds = new Set(msg.socketedCoreIds ?? []);
+        if (msg.defeatedBossIds) {
+          this.defeatedBossIds = new Set(msg.defeatedBossIds);
+          this.unlockedSoulIds = new Set(
+            ALL_BOSSES.filter((b) => b.soulId && this.defeatedBossIds.has(b.id)).map(
+              (b) => b.soulId!,
+            ),
+          );
+        }
         this.hudProgressVersion++;
         this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
         this.worldConfig = { ...DEFAULT_WORLD_CONFIG, seed: msg.seed, hardMode: false };
@@ -2674,7 +2758,7 @@ export class GameEngine {
         if (nextEpoch !== this.onlineTeleportEpoch) {
           this.onlineTeleportEpoch = nextEpoch;
           this.onlineMoveAccum.reset();
-          this.predictionBuffer.reset();
+          this.predictionBuffer.clearPending();
           this.onlineLogicX = msg.self.x;
           this.onlineLogicY = msg.self.y;
           this.onlineVisualErrorX = 0;
@@ -2853,10 +2937,6 @@ export class GameEngine {
             break;
           case 'pickup':
             if (isSelf && msg.itemId && (msg.count ?? 0) > 0) {
-              const rem = addItemToSlots(this.player.hotbar, msg.itemId, msg.count!);
-              if (rem > 0) {
-                addItemToSlots(this.player.inventory, msg.itemId, rem);
-              }
               this.audio.playPickup();
               const def = getItemDef(msg.itemId);
               this.renderer.spawnFloatingText(
@@ -2939,9 +3019,21 @@ export class GameEngine {
           this.player.activeFoodBuff = sanitizeActiveFoodBuff(msg.inventoryState.activeFoodBuff);
         }
         this.invalidatePlayerStats();
-        const stats = this.getPlayerStats();
-        this.player.maxHp = stats.maxHp;
-        this.player.hp = Math.min(this.player.hp, stats.maxHp);
+        const onlineStats = computeOnlinePlayerCombatStats({
+          hotbar: this.player.hotbar,
+          inventory: this.player.inventory,
+          loadouts: this.player.loadouts,
+          activeLoadoutIndex: this.player.activeLoadoutIndex,
+          selectedHotbarIndex: this.player.selectedHotbarIndex,
+          tilesMined: this.player.tilesMined,
+          blocksPlaced: this.player.blocksPlaced,
+          permanentMaxHpBonus: this.player.permanentMaxHpBonus,
+          consumedPermanentHpIds: this.player.consumedPermanentHpIds,
+          activeFoodBuff: this.player.activeFoodBuff,
+        });
+        this.player.maxHp = onlineStats.maxHp;
+        this.player.hp = Math.min(this.player.hp, onlineStats.maxHp);
+        this.hudInventoryVersion++;
         this.invalidateHeavyHudCache();
         this.emitHud(true);
         break;
@@ -3021,6 +3113,14 @@ export class GameEngine {
         const wasUnlocked = this.greatBarrierUnlocked;
         const prevCoreCount = this.socketedCoreIds.size;
         this.socketedCoreIds = new Set(msg.socketedCoreIds);
+        if (msg.defeatedBossIds) {
+          this.defeatedBossIds = new Set(msg.defeatedBossIds);
+          this.unlockedSoulIds = new Set(
+            ALL_BOSSES.filter((b) => b.soulId && this.defeatedBossIds.has(b.id)).map(
+              (b) => b.soulId!,
+            ),
+          );
+        }
         this.hudProgressVersion++;
         this.greatBarrierUnlocked = Boolean(msg.greatBarrierUnlocked);
         if (!wasUnlocked && this.greatBarrierUnlocked) {
@@ -3185,6 +3285,10 @@ export class GameEngine {
   }
 
   public toggleHardMode(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではハードモード切替は利用できません');
+      return;
+    }
     this.worldConfig.hardMode = !this.worldConfig.hardMode;
     const isHard = Boolean(this.worldConfig.hardMode);
     this.combat.rescaleForHardMode(isHard);
@@ -3218,9 +3322,20 @@ export class GameEngine {
     if (this.playMode === 'online') {
       if (this.onlineStatus !== 'connected') return;
       this.player.activeLoadoutIndex = index;
-      const stats = this.getPlayerStats();
-      this.player.maxHp = stats.maxHp;
-      this.player.hp = Math.min(this.player.hp, stats.maxHp);
+      const onlineStats = computeOnlinePlayerCombatStats({
+        hotbar: this.player.hotbar,
+        inventory: this.player.inventory,
+        loadouts: this.player.loadouts,
+        activeLoadoutIndex: this.player.activeLoadoutIndex,
+        selectedHotbarIndex: this.player.selectedHotbarIndex,
+        tilesMined: this.player.tilesMined,
+        blocksPlaced: this.player.blocksPlaced,
+        permanentMaxHpBonus: this.player.permanentMaxHpBonus,
+        consumedPermanentHpIds: this.player.consumedPermanentHpIds,
+        activeFoodBuff: this.player.activeFoodBuff,
+      });
+      this.player.maxHp = onlineStats.maxHp;
+      this.player.hp = Math.min(this.player.hp, onlineStats.maxHp);
       this.netClient.send({ type: 'switch_loadout', index });
       this.showToast(`装備セット ${index + 1} に切替`);
       this.emitHud(true);
@@ -3587,6 +3702,7 @@ export class GameEngine {
   }
 
   private grantSkillXp(skillId: SkillId, amount: number): void {
+    if (this.playMode === 'online') return;
     if (amount <= 0) return;
     this.markMetaDirty();
     const res = addSkillXp(this.player.skills, skillId, amount);
@@ -3609,6 +3725,10 @@ export class GameEngine {
   }
 
   public allocateTalent(skillId: SkillId, talentId: string): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではスキルタレントの変更は利用できません');
+      return;
+    }
     const res = allocateTalentPoint(this.player.skills, skillId, talentId);
     if (!res.ok) {
       if (res.reason) this.showToast(res.reason);
@@ -3624,6 +3744,10 @@ export class GameEngine {
   }
 
   public resetSkillTalentsWithCoins(skillId: SkillId): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではタレントリセットは利用できません');
+      return;
+    }
     const nearbyChests = this.getNearbyChestsForCrafting();
     const counts = countAvailableMaterials(
       this.player.hotbar,
@@ -3659,6 +3783,10 @@ export class GameEngine {
   }
 
   public setCookingInput(slotIndex: 1 | 2, itemId: string | null): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは調理鍋は利用できません');
+      return;
+    }
     if (itemId !== null) {
       const def = getItemDef(itemId);
       if (!def || !def.isCookable) return;
@@ -3670,6 +3798,10 @@ export class GameEngine {
   }
 
   public cookInPot(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは調理鍋は利用できません');
+      return;
+    }
     if (!this.getNearbyStationFlags().hasCookingPot) {
       this.showToast('調理鍋を設置し、近くで調理してください');
       return;
@@ -3759,6 +3891,7 @@ export class GameEngine {
   }
 
   public takeCookedDish(): void {
+    if (this.playMode === 'online') return;
     const dish = this.cookingPot.outputDish;
     const count = this.cookingPot.outputCount;
     if (!dish || count <= 0) return;
@@ -4338,6 +4471,7 @@ export class GameEngine {
   }
 
   public setRobotArmFilter(armKey: string, filterItemId: string | null): void {
+    if (this.playMode === 'online') return;
     if (this.automation.setArmFilter(armKey, filterItemId)) {
       this.markMetaDirty();
       const label = filterItemId ? (getItemDef(filterItemId)?.name ?? filterItemId) : '全アイテム許可';
@@ -4526,6 +4660,10 @@ export class GameEngine {
   }
 
   public toggleBossSoul(soulId: string): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードではボスソウルの切替は利用できません');
+      return;
+    }
     if (!this.unlockedSoulIds.has(soulId)) {
       this.showToast('対応するボスを撃破すると魂が解放されます');
       return;
@@ -4666,6 +4804,7 @@ export class GameEngine {
   }
 
   public handFeedCattle(cattleId: string): void {
+    if (this.playMode === 'online') return;
     const c = this.cattleData.cattle.find((x) => x.id === cattleId);
     if (!c) return;
     const sp = getCattleSpeciesDef(c.speciesId);
@@ -4708,6 +4847,7 @@ export class GameEngine {
   }
 
   public toggleCattleBreeding(cattleId: string): void {
+    if (this.playMode === 'online') return;
     const c = this.cattleData.cattle.find((x) => x.id === cattleId);
     if (!c) return;
     c.breedingEnabled = !c.breedingEnabled;
@@ -4717,6 +4857,7 @@ export class GameEngine {
   }
 
   public stockTrough(troughKey: string, itemId: string, amount = 5): void {
+    if (this.playMode === 'online') return;
     const trough = this.cattleData.troughs.find((t) => t.key === troughKey);
     if (!trough) return;
     if (trough.count > 0 && trough.feedItemId && trough.feedItemId !== itemId) {
@@ -4759,6 +4900,7 @@ export class GameEngine {
   }
 
   public simulateRanchTime(minutes = 20): void {
+    if (this.playMode === 'online') return;
     if (this.cattleData.cattle.length === 0) {
       this.showToast('先に「聖域横に全7種デモ牧場を構築」を実行してください');
       return;
@@ -5137,11 +5279,15 @@ export class GameEngine {
       this.droppedItems = [];
       this.renderer.clearChunks();
 
+      const pcx = worldToChunkCoord(Math.floor(this.player.x));
+      const pcy = worldToChunkCoord(Math.floor(this.player.y));
       const workerImportChunks: { cx: number; cy: number; buffer: ArrayBuffer }[] = [];
       const workerTransfers: Transferable[] = [];
       for (const entry of chunks) {
         const cells = new Uint32Array(entry.buffer.slice(0));
-        this.installChunk(entry.cx, entry.cy, cells, false, false, true);
+        if (Math.abs(entry.cx - pcx) <= 2 && Math.abs(entry.cy - pcy) <= 2) {
+          this.installChunk(entry.cx, entry.cy, cells, false, false, true);
+        }
         const workerBuf = cells.slice().buffer as ArrayBuffer;
         workerImportChunks.push({ cx: entry.cx, cy: entry.cy, buffer: workerBuf });
         workerTransfers.push(workerBuf);
@@ -5160,6 +5306,7 @@ export class GameEngine {
           // IndexedDB fallback already persisted every imported chunk
         }
       }
+      this.ensureChunksAround(this.player.x, this.player.y, false);
       if (this.destroyed || myGen !== this.bootstrapGeneration) return;
 
       await this.ensureSurroundingChunksImmediate(myGen);
@@ -5787,7 +5934,7 @@ export class GameEngine {
         this.emitHud(false);
       }
       this.onlineMoveAccum.reset();
-      this.predictionBuffer.reset();
+      this.predictionBuffer.clearPending();
       return false;
     }
     if (pkt.dash) {
@@ -7841,13 +7988,42 @@ export class GameEngine {
       held && !heldBroken && isValidMiningTool && held.reinforced
         ? 1 + MINING_CONFIG.reinforceStatBonus
         : 1;
-    const miningPowerTotal = computeMiningDamage({
-      toolDamage: isValidMiningTool ? Math.round((heldDef?.miningDamage ?? 0) * reinforceMult) : 0,
-      flatBonus: stats.miningFlatBonus,
-      miningLevel: this.player.miningLevel,
-      percentBonuses: [stats.miningPercentBonus],
-      isBareHand: !isValidMiningTool,
-    });
+    let onlineMiningFlatBonus = 0;
+    if (this.playMode === 'online') {
+      const activeLoadout = getActiveLoadout(this.player);
+      for (const eqSlot of Object.values(activeLoadout)) {
+        if (!eqSlot || eqSlot.count <= 0) continue;
+        if (eqSlot.durability !== undefined && eqSlot.durability <= 0) continue;
+        const eqDef = getItemDef(eqSlot.itemId);
+        if (!eqDef || typeof eqDef.miningFlatBonus !== 'number' || eqDef.miningFlatBonus <= 0) {
+          continue;
+        }
+        const eqMult = eqSlot.reinforced ? 1 + MINING_CONFIG.reinforceStatBonus : 1;
+        onlineMiningFlatBonus += Math.round(eqDef.miningFlatBonus * eqMult);
+      }
+    }
+    const miningPowerTotal =
+      this.playMode === 'online'
+        ? computeMiningDamage({
+            toolDamage: isValidMiningTool
+              ? Math.round((heldDef?.miningDamage ?? 0) * reinforceMult)
+              : 0,
+            flatBonus: onlineMiningFlatBonus,
+            miningLevel: 0,
+            percentBonuses: [
+              Math.max(0, Math.min(2.0, this.player.activeFoodBuff?.buffs.miningPct ?? 0)),
+            ],
+            isBareHand: !isValidMiningTool,
+          })
+        : computeMiningDamage({
+            toolDamage: isValidMiningTool
+              ? Math.round((heldDef?.miningDamage ?? 0) * reinforceMult)
+              : 0,
+            flatBonus: stats.miningFlatBonus,
+            miningLevel: this.player.miningLevel,
+            percentBonuses: [stats.miningPercentBonus],
+            isBareHand: !isValidMiningTool,
+          });
 
     let hoveredName: string | null = null;
     let hoveredHp: { current: number; max: number } | null = null;
@@ -7896,7 +8072,7 @@ export class GameEngine {
         this.player.hotbar,
         this.player.inventory,
         nearbyChests,
-        this.pouches,
+        this.playMode === 'online' ? undefined : this.pouches,
       );
       this.cachedNearbyChestCount = nearbyChests.length;
       this.cachedAncientCoins = availableCounts.get('ancient_coin') ?? 0;

@@ -208,9 +208,19 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
                     </span>
                   </span>
                   <span className="text-[11px] text-[#9c9382]">
-                    次のポイント獲得: Lv.{Math.min(100, (Math.floor(selectedProg.level / 5) + 1) * 5)}
+                    {selectedProg.level >= SKILL_CONFIG.maxLevel
+                      ? '最大レベル到達'
+                      : `次のポイント獲得: Lv.${Math.min(100, (Math.floor(selectedProg.level / 5) + 1) * 5)}`}
                   </span>
                 </div>
+                {hud.playMode === 'online' && (
+                  <div
+                    data-testid="skills-online-readonly-note"
+                    className="mt-1.5 px-2.5 py-1.5 rounded bg-[#1a2232] border border-[#38bdf8]/35 text-[11px] text-[#bae6fd]"
+                  >
+                    オンラインモードではスキル閲覧のみ可能です（タレント習得・リセットはローカル専用）。
+                  </div>
+                )}
               </div>
 
               {/* 4 Talent Cards */}
@@ -218,7 +228,7 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
                 {selectedDef.talents.map((talent) => {
                   const rank = selectedProg.talents[talent.id] ?? 0;
                   const isMax = rank >= talent.maxRank;
-                  const canAlloc = availPts > 0 && !isMax;
+                  const canAlloc = hud.playMode !== 'online' && availPts > 0 && !isMax;
 
                   return (
                     <div
@@ -263,7 +273,7 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
                           className={`px-3 py-1 text-xs font-bold rounded transition-colors ${
                             canAlloc
                               ? 'bg-[#e2a94b] hover:bg-[#f0be67] text-[#13110d] cursor-pointer'
-                              : 'bg-[#1d222e] text-[#6d685d] cursor-not-allowed'
+                              : 'bg-[#1d222e] text-[#968d7d] cursor-not-allowed'
                           }`}
                         >
                           {isMax ? '最大' : '+1 習得'}
@@ -308,13 +318,13 @@ export const SkillTreeModal: React.FC<SkillTreeModalProps> = ({
 
               <button
                 type="button"
-                disabled={!canReset}
+                disabled={!canReset || hud.playMode === 'online'}
                 data-testid="reset-skill-talents-btn"
                 onClick={() => onResetSkillTalents(selectedDef.id)}
                 className={`px-3.5 py-1.5 text-xs font-semibold rounded border transition-colors ${
-                  canReset
+                  canReset && hud.playMode !== 'online'
                     ? 'bg-[#2b1d1a] hover:bg-[#3d2621] border-[#f87171]/60 text-[#fecaca] cursor-pointer'
-                    : 'bg-[#161a24] border-[#8c7e66]/20 text-[#6e685d] cursor-not-allowed'
+                    : 'bg-[#161a24] border-[#8c7e66]/20 text-[#968d7d] cursor-not-allowed'
                 }`}
               >
                 {SKILL_CONFIG.talentResetCoinCost}古代コインで振り直す

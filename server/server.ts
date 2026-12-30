@@ -228,6 +228,7 @@ export async function createAbyssalServer(
     });
   });
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (attachVite) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
@@ -239,6 +240,7 @@ export async function createAbyssalServer(
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -269,7 +271,7 @@ export async function createAbyssalServer(
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
-    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    maxPayload: Math.min(MAX_WS_PAYLOAD_BYTES, 16 * 1024),
     verifyClient: (info, callback) => {
       const origin = info.req.headers.origin;
       const fwdHost = shouldTrustProxy ? info.req.headers['x-forwarded-host'] : undefined;
@@ -320,7 +322,36 @@ export async function createAbyssalServer(
       } catch (err) {
         console.error('[AbyssalServer] Cloud Firestore flush failed during shutdown:', err);
       }
+      if (viteServer) {
+        try {
+          await viteServer.close();
+        } catch {
+          // Ignore Vite shutdown error
+        }
+      }
       await new Promise<void>((resolve) => {
+        let finished = false;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(terminateTimer);
+          clearTimeout(hardTimeout);
+          repo.close();
+          resolve();
+        };
+        const terminateTimer = setTimeout(() => {
+          for (const client of wss.clients) {
+            try {
+              client.terminate();
+            } catch {
+              // Ignore
+            }
+          }
+        }, 500);
+        const hardTimeout = setTimeout(finish, 2500);
+        if (typeof terminateTimer.unref === 'function') terminateTimer.unref();
+        if (typeof hardTimeout.unref === 'function') hardTimeout.unref();
+
         wss.close(() => {
           const closeable = httpServer as http.Server & {
             closeIdleConnections?: () => void;
@@ -328,8 +359,7 @@ export async function createAbyssalServer(
           };
           closeable.closeIdleConnections?.();
           httpServer.close(() => {
-            repo.close();
-            resolve();
+            finish();
           });
           closeable.closeAllConnections?.();
         });
