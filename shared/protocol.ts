@@ -593,20 +593,12 @@ export function sanitizeActiveFoodBuff(raw: unknown): ActiveFoodBuff | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<ActiveFoodBuff>;
   if (typeof obj.dishName !== 'string') return null;
-  const dishName = obj.dishName.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64);
+  const dishName = stripControlAndBidi(obj.dishName).trim().slice(0, 64);
   if (!dishName) return null;
   const remainingSec = finiteOr(obj.remainingSec, 0, 0, 3600);
   const maxDurationSec = finiteOr(obj.maxDurationSec, 0, 0, 3600);
   if (remainingSec <= 0 || maxDurationSec <= 0) return null;
-  const rawBuffs = (obj.buffs && typeof obj.buffs === 'object' ? obj.buffs : {}) as FoodBuffSpec;
-  const buffs: FoodBuffSpec = {};
-  if (rawBuffs.damagePct !== undefined) buffs.damagePct = finiteOr(rawBuffs.damagePct, 0, 0, 2.0);
-  if (rawBuffs.miningPct !== undefined) buffs.miningPct = finiteOr(rawBuffs.miningPct, 0, 0, 2.0);
-  if (rawBuffs.armorFlat !== undefined) buffs.armorFlat = finiteOr(rawBuffs.armorFlat, 0, 0, 80);
-  if (rawBuffs.moveSpeedPct !== undefined) buffs.moveSpeedPct = finiteOr(rawBuffs.moveSpeedPct, 0, 0, 1.0);
-  if (rawBuffs.critPct !== undefined) buffs.critPct = finiteOr(rawBuffs.critPct, 0, 0, 0.5);
-  if (rawBuffs.hpRegenPerSec !== undefined) buffs.hpRegenPerSec = finiteOr(rawBuffs.hpRegenPerSec, 0, 0, 25);
-  if (rawBuffs.durationSec !== undefined) buffs.durationSec = finiteOr(rawBuffs.durationSec, 0, 0, 3600);
+  const buffs = sanitizeFoodBuffSpec(obj.buffs);
   const quality = obj.quality === 'rare' || obj.quality === 'epic' ? obj.quality : 'normal';
   return {
     dishName,

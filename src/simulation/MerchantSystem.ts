@@ -72,7 +72,7 @@ export const MERCHANT_CATALOG: readonly MerchantOffer[] = [
     id: 'bug_pack',
     itemId: 'live_bug',
     count: 5,
-    costCoins: 45,
+    costCoins: 220,
     tier: 'starter',
     note: '牧場の家畜エサ',
   },

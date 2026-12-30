@@ -27,6 +27,7 @@ export function stampRuinRoomIntoChunkCells(
       const ly = ruinRoom.centerTy + rdy - baseTy;
       if (lx < 0 || lx >= CHUNK_SIZE || ly < 0 || ly >= CHUNK_SIZE) continue;
       const idx = localIndex(lx, ly);
+      const prevFlags = (cells[idx] >>> 28) & 0x01;
       const isBorder = Math.abs(rdx) === ruinRoom.halfSize || Math.abs(rdy) === ruinRoom.halfSize;
       if (isBorder) {
         const isDoorway = rdx === 0 || rdy === 0;
@@ -34,12 +35,14 @@ export function stampRuinRoomIntoChunkCells(
           ruinRoom.groundId,
           isDoorway ? WallId.None : ruinRoom.wallId,
           OverlayId.None,
+          0,
+          prevFlags,
         );
       } else {
         let ov = OverlayId.None;
         if (rdx === 0 && rdy === 0) ov = OverlayId.WoodenChest;
         else if ((rdx === -1 && rdy === -1) || (rdx === 1 && rdy === 1)) ov = OverlayId.Torch;
-        cells[idx] = packCell(ruinRoom.groundId, WallId.None, ov);
+        cells[idx] = packCell(ruinRoom.groundId, WallId.None, ov, 0, prevFlags);
       }
     }
   }

@@ -21,7 +21,7 @@
       "name": "ケイヴ・ムーリン",
       "englishName": "Cavern Moomoo",
       "feedType": "crop",
-      "acceptedFeedIds": ["cave_berry", "glow_mushroom", "golden_berry", "golden_mushroom"],
+      "acceptedFeedIds": ["cave_berry", "cave_berry_seed", "glow_mushroom", "golden_berry", "golden_mushroom"],
       "produceItemId": "ranch_milk",
       "produceCount": 1,
       "breedingCooldownSec": 600,
@@ -36,7 +36,7 @@
       "name": "バンバック羊",
       "englishName": "Wool Bambuck",
       "feedType": "crop",
-      "acceptedFeedIds": ["cave_berry", "glow_mushroom", "golden_berry", "golden_mushroom"],
+      "acceptedFeedIds": ["cave_berry", "cave_berry_seed", "glow_mushroom", "golden_berry", "golden_mushroom"],
       "produceItemId": "ranch_wool",
       "produceCount": 2,
       "breedingCooldownSec": 600,
@@ -97,7 +97,7 @@
       "englishName": "Prism Moth",
       "feedType": "bug",
       "acceptedFeedIds": ["live_bug", "amber_larva"],
-      "produceItemId": "ancient_gem",
+      "produceItemId": "golden_mushroom",
       "produceCount": 1,
       "breedingCooldownSec": 600,
       "rareMutationChance": 0.18,
@@ -105,7 +105,7 @@
       "accentHex": "#38bdf8",
       "biomeId": "starlight_frontier",
       "isV13New": true,
-      "description": "七色に輝く希少な大蛾。虫を餌に古代の結晶片を紡ぎ出す。"
+      "description": "七色に輝く希少な大蛾。虫を餌に黄金キノコを紡ぎ出す。"
     },
     {
       "id": "kelpie_tide",

@@ -205,15 +205,23 @@ export function evaluateBeginnerGuide(hud: HudSnapshot): BeginnerGuideState {
     },
   ];
 
-  const completedCount = steps.filter((s) => s.completed).length;
-  const firstIncomplete = steps.find((s) => !s.completed);
-  const currentStep = firstIncomplete ?? steps[steps.length - 1];
+  const ONLINE_EXCLUDED_STEP_IDS = new Set(['cook_food', 'automation_factory', 'phase5_ranch']);
+  const visibleSteps =
+    hud.playMode === 'online'
+      ? steps
+          .filter((s) => !ONLINE_EXCLUDED_STEP_IDS.has(s.id))
+          .map((s, idx) => ({ ...s, order: idx + 1 }))
+      : steps;
+
+  const completedCount = visibleSteps.filter((s) => s.completed).length;
+  const firstIncomplete = visibleSteps.find((s) => !s.completed);
+  const currentStep = firstIncomplete ?? visibleSteps[visibleSteps.length - 1];
 
   return {
-    steps,
+    steps: visibleSteps,
     currentStep,
     completedCount,
-    totalCount: steps.length,
-    allCompleted: completedCount === steps.length,
+    totalCount: visibleSteps.length,
+    allCompleted: completedCount === visibleSteps.length,
   };
 }

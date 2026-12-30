@@ -228,7 +228,8 @@ export function applyMiningHit(
     const existing = damageMap.get(key);
     const prevHp = existing ? existing.currentHp : effectiveMaxHp;
     const remainingHp = Math.max(0, prevHp - eff);
-    const xpGained = !isCellPlayerPlaced(cell) && eff >= MINING_CONFIG.xpMinEffectiveDamage ? 1 : 0;
+    const xpGained =
+      !isCellPlayerPlaced(cell) && !isBareHand && eff >= MINING_CONFIG.xpMinEffectiveDamage ? 1 : 0;
 
     if (remainingHp <= 0) {
       damageMap.delete(key);

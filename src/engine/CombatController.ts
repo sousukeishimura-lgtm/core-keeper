@@ -471,6 +471,9 @@ export class CombatController {
       }
 
       if (e.state === 'recover') {
+        if (Math.abs(e.vx) > 0.02 || Math.abs(e.vy) > 0.02) {
+          this.stepEnemyAxisSeparated(e, e.vx * dt, e.vy * dt, 0.65);
+        }
         e.vx *= 0.78;
         e.vy *= 0.78;
         e.stateTimer -= dt;
@@ -482,11 +485,15 @@ export class CombatController {
       if (dist <= def.aggroRange) {
         e.state = 'move';
 
-        // Trigger telegraphed attack if in range & token available
+        // Trigger telegraphed attack if in range & staged token available
+        const stageMaxTokens = Math.min(
+          MAX_ATTACK_TOKENS,
+          this.getStageMultipliers(e.x, e.y).attackTokens,
+        );
         const canAttack =
           dist <= def.attackRange &&
           e.cooldownTimer <= 0 &&
-          (e.isBoss || activeAttackTokens < MAX_ATTACK_TOKENS);
+          (e.isBoss || activeAttackTokens < stageMaxTokens);
 
         if (canAttack) {
           e.state = 'windup';
@@ -879,7 +886,9 @@ export class CombatController {
           greatBarrierUnlocked,
         );
         if (hitRes.hit) {
-          this.host.setTile(tx, ty, hitRes.newCell);
+          if (hitRes.newCell !== cell) {
+            this.host.setTile(tx, ty, hitRes.newCell);
+          }
           if (hitRes.destroyed) {
             if (prevOvId !== OverlayId.None) {
               this.host.onOverlayDestroyed?.(tx, ty, prevOvId);

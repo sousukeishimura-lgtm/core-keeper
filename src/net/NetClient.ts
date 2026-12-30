@@ -199,6 +199,12 @@ export class NetClient {
     }
   }
 
+  private monotonicNow(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
   private openSocket(): void {
     if (!this.options.createWebSocket && typeof window === 'undefined') return;
     this.detachAndCloseSocket();
@@ -208,14 +214,14 @@ export class NetClient {
       `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
     const ws = this.options.createWebSocket ? this.options.createWebSocket(url) : new WebSocket(url);
     this.ws = ws;
-    this.lastMessageAtMs = Date.now();
+    this.lastMessageAtMs = this.monotonicNow();
 
     const setIntervalFn =
       this.options.setIntervalFn ?? ((fn: () => void, ms: number) => window.setInterval(fn, ms));
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      this.lastMessageAtMs = Date.now();
+      this.lastMessageAtMs = this.monotonicNow();
       this.send({
         type: 'auth',
         nickname: this.nickname || undefined,
@@ -224,8 +230,8 @@ export class NetClient {
       });
       this.pingTimer = setIntervalFn(() => {
         if (this.ws !== ws) return;
-        // Detect silently dropped TCP connections behind NAT/proxies
-        if (Date.now() - this.lastMessageAtMs > 45_000) {
+        // Detect silently dropped TCP connections behind NAT/proxies (monotonic clock immune to wall-clock jumps)
+        if (this.monotonicNow() - this.lastMessageAtMs > 45_000) {
           this.detachAndCloseSocket(4000, 'Heartbeat timeout');
           this.clearTimers();
           if (!this.manualDisconnect) {
@@ -239,7 +245,7 @@ export class NetClient {
 
     ws.onmessage = (event) => {
       if (this.ws !== ws) return;
-      this.lastMessageAtMs = Date.now();
+      this.lastMessageAtMs = this.monotonicNow();
       if (typeof event.data !== 'string') return;
       let parsed: unknown;
       try {

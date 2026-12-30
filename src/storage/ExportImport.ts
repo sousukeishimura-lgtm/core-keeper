@@ -1,6 +1,7 @@
 import {
   VALID_FOOD_QUALITIES,
   finiteOr,
+  sanitizeActiveFoodBuff as sanitizeActiveFoodBuffShared,
   sanitizeChestLabel,
   sanitizeCookedDishData,
   sanitizeEquipmentLoadoutShared,
@@ -208,22 +209,7 @@ const VALID_MARKER_KINDS = new Set<WorldMapMarker['kind']>([
 
 
 function sanitizeActiveFoodBuff(raw: unknown): ActiveFoodBuff | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.dishName !== 'string' || obj.dishName.length === 0) return null;
-  const maxDurationSec = finiteOr(obj.maxDurationSec, 0, 0, 86400);
-  const remainingSec = finiteOr(obj.remainingSec, 0, 0, maxDurationSec || 86400);
-  if (remainingSec <= 0 || maxDurationSec <= 0) return null;
-  const quality: FoodQuality = VALID_FOOD_QUALITIES.has(obj.quality as FoodQuality)
-    ? (obj.quality as FoodQuality)
-    : 'normal';
-  return {
-    dishName: obj.dishName,
-    quality,
-    remainingSec,
-    maxDurationSec,
-    buffs: sanitizeFoodBuffSpec(obj.buffs),
-  };
+  return sanitizeActiveFoodBuffShared(raw);
 }
 
 function sanitizeCookingCodex(raw: unknown): CookingCodexEntry[] {

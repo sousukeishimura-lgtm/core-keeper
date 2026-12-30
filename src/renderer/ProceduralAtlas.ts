@@ -1245,6 +1245,38 @@ export function createProceduralAtlas(maxAnisotropy = 1): ProceduralAtlasBundle 
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(ox + 4, oy + 6, 5, 1);
   }
+  // 197, 199, 200: Ranged Bows (Copper, Crimson, Solar)
+  const bows: [number, string, string][] = [
+    [197, '#e07a3c', '#fde68a'],
+    [199, '#ef4444', '#fca5a5'],
+    [200, '#fde047', '#ffffff'],
+  ];
+  for (const [tileIdx, limbHex, stringHex] of bows) {
+    const [ox, oy] = tileOrigin(tileIdx);
+    ctx.fillStyle = limbHex;
+    ctx.fillRect(ox + 5, oy + 2, 3, 2);
+    ctx.fillRect(ox + 8, oy + 3, 2, 2);
+    ctx.fillRect(ox + 9, oy + 5, 2, 6);
+    ctx.fillRect(ox + 8, oy + 11, 2, 2);
+    ctx.fillRect(ox + 5, oy + 12, 3, 2);
+    ctx.fillStyle = stringHex;
+    ctx.fillRect(ox + 5, oy + 3, 1, 10);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(ox + 4, oy + 7, 8, 2);
+  }
+  // 198: Crimson Blade
+  {
+    const [ox, oy] = tileOrigin(198);
+    ctx.fillStyle = '#7f1d1d';
+    ctx.fillRect(ox + 3, oy + 11, 3, 3);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(ox + 5, oy + 9, 4, 2);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(ox + 7, oy + 4, 4, 6);
+    ctx.fillRect(ox + 9, oy + 2, 4, 4);
+    ctx.fillStyle = '#fecaca';
+    ctx.fillRect(ox + 9, oy + 3, 2, 5);
+  }
 
   // Generate 1:1 HUD icon data URLs from the exact same atlas!
   const iconUrls = new Map<string, string>();

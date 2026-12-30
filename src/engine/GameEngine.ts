@@ -224,6 +224,7 @@ import {
   computeOnlinePlayerCombatStats,
   isUnsupportedOnlinePlaceable,
   sanitizeActiveFoodBuff,
+  stripControlAndBidi,
 } from '../../shared/protocol';
 import { extractPlayerAppearance, resolveHeldVisualKind } from '../../shared/appearance';
 import { AdaptiveDprController } from '../renderer/AdaptiveDpr';
@@ -1667,10 +1668,10 @@ export class GameEngine {
     chunk.dirtyTerrain = true;
     this.staticLightsDirty = true;
     this.renderer.lighting.markDirty();
-    this.worldMap.syncChunk(chunk, this.resolveChestLabel);
-    this.worldMap.minimapDirty = true;
 
-    this.ruinSpawnedChunks.add(chunk.key);
+    if (this.ruinSpawnedChunks.size < 2048) {
+      this.ruinSpawnedChunks.add(chunk.key);
+    }
     const alreadyExists = Array.from(this.chests.values()).some(
       (c) => c.tx === placement.centerTx && c.ty === placement.centerTy,
     );
@@ -1688,6 +1689,8 @@ export class GameEngine {
       this.chests.set(chest.id, chest);
       this.invalidateHeavyHudCache();
     }
+    this.worldMap.syncChunk(chunk, this.resolveChestLabel);
+    this.worldMap.minimapDirty = true;
     this.markMetaDirty();
   }
 
@@ -1741,10 +1744,12 @@ export class GameEngine {
     };
     this.applyDepletedBouldersToChunk(chunk);
     if (this.playMode === 'local' && !awaitingPersistedLoad) {
+      if (!fromStorage) {
+        this.maybePopulateRuinChestForFreshChunk(chunk, false);
+      }
       this.syncChunkOreBoulders(chunk);
       if (!fromStorage) {
         this.maybeSpawnWildCattleForFreshChunk(chunk, false);
-        this.maybePopulateRuinChestForFreshChunk(chunk, false);
       }
     }
     this.chunks.set(key, chunk);
@@ -3677,9 +3682,16 @@ export class GameEngine {
           }
         } else {
           if (ref.container === 'chest') {
-            const rem = transferSlotToSlots(this.player.inventory, slot);
+            const origCount = slot.count;
+            let rem = transferSlotToSlots(this.player.inventory, slot);
+            if (rem > 0) {
+              rem = transferSlotToSlots(this.player.hotbar, { ...slot, count: rem });
+            }
             if (rem === 0) this.writeSlot(ref, null);
             else slot.count = rem;
+            if (rem === origCount) {
+              this.showToast('インベントリに空きがありません');
+            }
             this.markMetaDirty();
             this.emitHud(true);
             return;
@@ -4107,7 +4119,7 @@ export class GameEngine {
   public renameChest(chestId: string, label: string): void {
     const chest = this.chests.get(chestId);
     if (!chest) return;
-    const nextLabel = label.trim().slice(0, 20) || '木製チェスト';
+    const nextLabel = stripControlAndBidi(label).trim().slice(0, 20) || '木製チェスト';
     chest.label = nextLabel;
     if (this.playMode === 'online') {
       if (this.onlineStatus === 'connected') {
@@ -4552,6 +4564,10 @@ export class GameEngine {
       this.automation.removeDevice(tx, ty);
       this.automation.unregisterFurnace(tx, ty);
       const oldChestId = `chest_${tx}_${ty}`;
+      const prevOv = getOverlayId(cell);
+      if (prevOv !== OverlayId.None) {
+        this.handleOverlayDestroyed(tx, ty, prevOv);
+      }
       if (this.chests.has(oldChestId)) {
         if (this.openChestId === oldChestId) this.openChestId = null;
         this.chests.delete(oldChestId);
@@ -4752,14 +4768,8 @@ export class GameEngine {
         const prevCell = this.getTile(tx, ty);
         const prevOv = getOverlayId(prevCell);
         this.automation.boulders.delete(tileKey(tx, ty));
-        if (overlayToDeviceKind(prevOv)) {
-          this.automation.removeDevice(tx, ty);
-        } else if (prevOv === OverlayId.Furnace) {
-          this.automation.unregisterFurnace(tx, ty);
-        } else if (prevOv === OverlayId.WoodenChest) {
-          const cid = `chest_${tx}_${ty}`;
-          if (this.openChestId === cid) this.openChestId = null;
-          this.chests.delete(cid);
+        if (prevOv !== OverlayId.None) {
+          this.handleOverlayDestroyed(tx, ty, prevOv);
         }
         const flags = (prevCell >>> 28) & 0x0f;
         const isFence =
@@ -6989,7 +6999,10 @@ export class GameEngine {
 
       if (this.playMode === 'online') {
         if (!this.onlineSelfDead) {
-          if (shouldAttack) {
+          if (isHoldingBomb) {
+            this.showToast('オンラインモードでは爆弾は現在利用できません');
+            this.actionCooldownSec = 0.4;
+          } else if (shouldAttack) {
             this.netClient.send({
               type: 'attack',
               aimX: wx,

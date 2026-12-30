@@ -18,6 +18,7 @@
     { "id": "wb1_workbench_copper", "station": "workbench", "minTier": 1, "category": "station", "outputItemId": "workbench_copper", "outputCount": 1, "ingredients": [{ "itemId": "wood_plank", "count": 8 }, { "itemId": "copper_ingot", "count": 8 }] },
     { "id": "wb1_feeding_trough", "station": "workbench", "minTier": 1, "category": "ranch", "outputItemId": "feeding_trough", "outputCount": 1, "ingredients": [{ "itemId": "wood_plank", "count": 10 }] },
     { "id": "wb1_hardened_sap", "station": "workbench", "minTier": 1, "category": "ranch", "outputItemId": "hardened_sap", "outputCount": 1, "ingredients": [{ "itemId": "wood_log", "count": 4 }, { "itemId": "slime_gel", "count": 4 }] },
+    { "id": "wb1_cultivate_berry", "station": "workbench", "minTier": 1, "category": "material", "outputItemId": "cave_berry", "outputCount": 2, "ingredients": [{ "itemId": "cave_berry_seed", "count": 1 }] },
 
     { "id": "smelt_copper", "station": "furnace", "minTier": 1, "category": "material", "outputItemId": "copper_ingot", "outputCount": 1, "ingredients": [{ "itemId": "copper_ore", "count": 1 }] },
     { "id": "smelt_tin", "station": "furnace", "minTier": 1, "category": "material", "outputItemId": "tin_ingot", "outputCount": 1, "ingredients": [{ "itemId": "tin_ore", "count": 1 }] },
@@ -31,6 +32,7 @@
 
     { "id": "wb2_copper_pickaxe", "station": "workbench", "minTier": 2, "category": "tool", "outputItemId": "copper_pickaxe", "outputCount": 1, "ingredients": [{ "itemId": "wood_plank", "count": 4 }, { "itemId": "copper_ingot", "count": 6 }] },
     { "id": "wb2_copper_sword", "station": "workbench", "minTier": 2, "category": "weapon", "outputItemId": "copper_sword", "outputCount": 1, "ingredients": [{ "itemId": "wood_plank", "count": 3 }, { "itemId": "copper_ingot", "count": 7 }] },
+    { "id": "wb2_copper_bow", "station": "workbench", "minTier": 2, "category": "weapon", "outputItemId": "copper_bow", "outputCount": 1, "ingredients": [{ "itemId": "wood_plank", "count": 6 }, { "itemId": "copper_ingot", "count": 5 }] },
     { "id": "wb2_copper_helm", "station": "workbench", "minTier": 2, "category": "armor", "outputItemId": "copper_helm", "outputCount": 1, "ingredients": [{ "itemId": "copper_ingot", "count": 6 }] },
     { "id": "wb2_copper_chest", "station": "workbench", "minTier": 2, "category": "armor", "outputItemId": "copper_chest", "outputCount": 1, "ingredients": [{ "itemId": "copper_ingot", "count": 9 }] },
     { "id": "wb2_copper_legs", "station": "workbench", "minTier": 2, "category": "armor", "outputItemId": "copper_legs", "outputCount": 1, "ingredients": [{ "itemId": "copper_ingot", "count": 7 }] },
@@ -66,6 +68,8 @@
     { "id": "wb4_workbench_crimson", "station": "workbench", "minTier": 4, "category": "station", "outputItemId": "workbench_crimson", "outputCount": 1, "ingredients": [{ "itemId": "iron_ingot", "count": 8 }, { "itemId": "crimson_ingot", "count": 10 }] },
 
     { "id": "wb5_crimson_pickaxe", "station": "workbench", "minTier": 5, "category": "tool", "outputItemId": "crimson_pickaxe", "outputCount": 1, "ingredients": [{ "itemId": "crimson_ingot", "count": 9 }, { "itemId": "gold_ingot", "count": 4 }] },
+    { "id": "wb5_crimson_blade", "station": "workbench", "minTier": 5, "category": "weapon", "outputItemId": "crimson_blade", "outputCount": 1, "ingredients": [{ "itemId": "crimson_ingot", "count": 10 }, { "itemId": "iron_ingot", "count": 4 }] },
+    { "id": "wb5_crimson_bow", "station": "workbench", "minTier": 5, "category": "weapon", "outputItemId": "crimson_bow", "outputCount": 1, "ingredients": [{ "itemId": "crimson_ingot", "count": 8 }, { "itemId": "wood_plank", "count": 8 }] },
     { "id": "wb5_workbench_azure", "station": "workbench", "minTier": 5, "category": "station", "outputItemId": "workbench_azure", "outputCount": 1, "ingredients": [{ "itemId": "crimson_ingot", "count": 8 }, { "itemId": "azure_ingot", "count": 10 }] },
 
     { "id": "wb6_azure_pickaxe", "station": "workbench", "minTier": 6, "category": "tool", "outputItemId": "azure_pickaxe", "outputCount": 1, "ingredients": [{ "itemId": "azure_ingot", "count": 10 }, { "itemId": "gold_ingot", "count": 4 }] },
@@ -87,6 +91,7 @@
 
     { "id": "wb8_solar_pickaxe", "station": "workbench", "minTier": 8, "category": "tool", "outputItemId": "solar_pickaxe", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 12 }, { "itemId": "stardust_ingot", "count": 6 }] },
     { "id": "wb8_solar_greatsword", "station": "workbench", "minTier": 8, "category": "weapon", "outputItemId": "solar_greatsword", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 14 }, { "itemId": "void_ingot", "count": 4 }] },
+    { "id": "wb8_solar_bow", "station": "workbench", "minTier": 8, "category": "weapon", "outputItemId": "solar_bow", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 12 }, { "itemId": "stardust_ingot", "count": 6 }] },
     { "id": "wb8_void_arc_staff", "station": "workbench", "minTier": 8, "category": "weapon", "outputItemId": "void_arc_staff", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 10 }, { "itemId": "void_ingot", "count": 8 }] },
     { "id": "wb8_solar_aegis", "station": "workbench", "minTier": 8, "category": "armor", "outputItemId": "solar_aegis", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 12 }, { "itemId": "gold_ingot", "count": 6 }] },
     { "id": "wb8_solar_helm", "station": "workbench", "minTier": 8, "category": "armor", "outputItemId": "solar_helm", "outputCount": 1, "ingredients": [{ "itemId": "solar_ingot", "count": 10 }] },
