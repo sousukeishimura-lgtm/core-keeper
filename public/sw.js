@@ -6,9 +6,14 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll([...CORE_SHELL, ...PRECACHE_ASSETS]))
-      .then(() => self.skipWaiting()),
+      .then((cache) => cache.addAll([...CORE_SHELL, ...PRECACHE_ASSETS])),
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -57,21 +62,26 @@ self.addEventListener('fetch', (event) => {
   const isNavigation = req.mode === 'navigate' || req.destination === 'document';
   if (isNavigation) {
     const navCacheKey = getNormalizedNavCacheKey();
+    const fallbackNav = () =>
+      caches.open(CACHE_NAME).then((cache) =>
+        cache
+          .match(navCacheKey)
+          .then((hit) => hit || cache.match('./index.html'))
+          .then((res) => res || Response.error()),
+      );
     event.respondWith(
       fetch(req)
         .then((res) => {
+          if (res.status >= 500) {
+            return fallbackNav();
+          }
           if (isValidCacheableResponse(res, true)) {
             const copy = res.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(navCacheKey, copy));
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(navCacheKey, copy)));
           }
           return res;
         })
-        .catch(() =>
-          caches
-            .match(navCacheKey)
-            .then((hit) => hit || caches.match('./index.html'))
-            .then((res) => res || Response.error()),
-        ),
+        .catch(() => fallbackNav()),
     );
     return;
   }
@@ -86,7 +96,7 @@ self.addEventListener('fetch', (event) => {
           const networkFetch = fetch(req)
             .then((res) => {
               if (isValidCacheableResponse(res, false)) {
-                void cache.put(req, res.clone());
+                return cache.put(req, res.clone()).then(() => res);
               }
               return res;
             })
@@ -104,21 +114,24 @@ self.addEventListener('fetch', (event) => {
 
   // Content-hashed build assets (/assets/*) and static media use Cache-First
   const isStaticAsset =
-    url.pathname.includes('/assets/') || /\.(js|css|svg|png|webp|woff2|wasm)$/i.test(url.pathname);
+    url.pathname.includes('/assets/') ||
+    /\.(js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff|woff2|wasm|mp3|ogg|wav)$/i.test(url.pathname);
   if (isStaticAsset) {
     event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req)
-          .then((res) => {
-            if (isValidCacheableResponse(res, false)) {
-              const copy = res.clone();
-              void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-            }
-            return res;
-          })
-          .catch(() => Response.error());
-      }),
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req)
+            .then((res) => {
+              if (isValidCacheableResponse(res, false)) {
+                const copy = res.clone();
+                event.waitUntil(cache.put(req, copy));
+              }
+              return res;
+            })
+            .catch(() => Response.error());
+        }),
+      ),
     );
   }
 });

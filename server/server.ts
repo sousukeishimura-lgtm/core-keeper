@@ -244,7 +244,18 @@ export async function createAbyssalServer(
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const norm = filePath.replace(/\\/g, '/');
+          if (norm.endsWith('/sw.js') || norm.endsWith('/index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (norm.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      }),
+    );
     app.use((req, res, next) => {
       if (
         req.method !== 'GET' ||

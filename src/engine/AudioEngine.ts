@@ -237,7 +237,7 @@ export class AudioEngine {
 
   public unlock(): void {
     if (this.unlocked) {
-      if (this.isContextSuspendedOrInterrupted() && this.ctx) {
+      if (!this.muted && !this.tabHidden && this.isContextSuspendedOrInterrupted() && this.ctx) {
         void this.ctx.resume().catch(() => {});
       }
       this.syncBgmScheduler();
@@ -249,7 +249,7 @@ export class AudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
-      if (this.isContextSuspendedOrInterrupted()) {
+      if (!this.muted && !this.tabHidden && this.isContextSuspendedOrInterrupted()) {
         void this.ctx.resume().catch(() => {});
       }
       this.masterGain = this.ctx.createGain();
@@ -265,6 +265,7 @@ export class AudioEngine {
       this.unlocked = true;
       this.applyThemeDroneParams(MUSIC_THEMES[this.activeThemeKey]);
       this.applyGain();
+      this.syncContextState();
       this.syncBgmScheduler();
     } catch {
       // Audio unavailable in headless or restricted context
@@ -365,7 +366,16 @@ export class AudioEngine {
   }
 
   private playAmbientTextureAccent(): void {
-    if (!this.unlocked || this.muted || this.tabHidden || !this.ctx || !this.masterGain) return;
+    if (
+      !this.unlocked ||
+      this.muted ||
+      this.tabHidden ||
+      !this.ctx ||
+      !this.masterGain ||
+      this.ctx.state !== 'running'
+    ) {
+      return;
+    }
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -690,7 +700,7 @@ export class AudioEngine {
     noise.connect(filter);
     filter.connect(gain);
     gain.connect(dest);
-    this.bindAutoDisconnect(noise, [noise, filter, gain, dest]);
+    this.bindAutoDisconnect(noise, isOre ? [noise, filter, gain] : [noise, filter, gain, dest]);
     noise.start(now);
 
     if (isOre) {
@@ -703,7 +713,7 @@ export class AudioEngine {
       cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
       chime.connect(cGain);
       cGain.connect(dest);
-      this.bindAutoDisconnect(chime, [chime, cGain]);
+      this.bindAutoDisconnect(chime, [chime, cGain, dest]);
       chime.start(now);
       chime.stop(now + 0.2);
     }
@@ -999,7 +1009,7 @@ export class AudioEngine {
     this.wallBreakNoiseBuffer = null;
     this.lastPlayTimes.clear();
     if (this.ctx) {
-      void this.ctx.close();
+      void this.ctx.close().catch(() => {});
       this.ctx = null;
     }
     this.unlocked = false;

@@ -154,14 +154,22 @@ export class FloatingTextOverlay {
     const safeW = Math.max(1, Math.floor(width));
     const safeH = Math.max(1, Math.floor(height));
     const safeDpr = Math.max(0.5, Math.min(2, dpr));
-    if (safeW === this.width && safeH === this.height && safeDpr === this.dpr) {
+    const targetW = Math.round(safeW * safeDpr);
+    const targetH = Math.round(safeH * safeDpr);
+    if (
+      safeW === this.width &&
+      safeH === this.height &&
+      safeDpr === this.dpr &&
+      this.canvas.width === targetW &&
+      this.canvas.height === targetH
+    ) {
       return;
     }
     this.width = safeW;
     this.height = safeH;
     this.dpr = safeDpr;
-    this.canvas.width = Math.round(safeW * safeDpr);
-    this.canvas.height = Math.round(safeH * safeDpr);
+    this.canvas.width = targetW;
+    this.canvas.height = targetH;
   }
 
   public spawn(wx: number, wy: number, wz: number, text: string, kind: FloatingTextKind): void {
@@ -220,8 +228,9 @@ export class FloatingTextOverlay {
       return;
     }
 
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.clearRect(0, 0, this.width, this.height);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';

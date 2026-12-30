@@ -1,15 +1,19 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
- * Manages initial dialog focus, Escape key closing, and focus restoration on unmount (Unit 14b P5-15).
+ * Manages initial dialog focus, Escape key closing, Tab focus wrapping,
+ * and focus restoration on unmount (Unit 14b P5-15 + Audit Batch B).
  */
 export function useModalFocusTrap(
   dialogRef: RefObject<HTMLElement | null>,
   onClose?: () => void,
 ): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     const previouslyFocused =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -28,9 +32,34 @@ export function useModalFocusTrap(
     });
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.isComposing && onClose) {
+      if (e.key === 'Escape' && !e.isComposing && onCloseRef.current) {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const root = dialogRef.current;
+        if (!root) return;
+        const focusables = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+        if (focusables.length === 0) {
+          e.preventDefault();
+          root.focus({ preventScroll: true });
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !root.contains(active)) {
+            e.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else {
+          if (!active || active === last || !root.contains(active)) {
+            e.preventDefault();
+            first.focus({ preventScroll: true });
+          }
+        }
       }
     };
 
@@ -44,5 +73,5 @@ export function useModalFocusTrap(
         previouslyFocused.focus({ preventScroll: true });
       }
     };
-  }, [dialogRef, onClose]);
+  }, [dialogRef]);
 }

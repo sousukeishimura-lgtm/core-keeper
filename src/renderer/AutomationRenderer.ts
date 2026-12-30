@@ -747,6 +747,7 @@ export class AutomationRenderer {
       let vis = this.deviceVisuals.get(dev.key);
       if (vis && vis.kind !== dev.kind) {
         this.root.remove(vis.root);
+        this.deviceVisuals.delete(dev.key);
         vis = undefined;
       }
       if (useCull && !isWithinRenderRadiusSq(wx, wz, focusX, focusZ, AUTO_RENDER_RADIUS_SQ)) {

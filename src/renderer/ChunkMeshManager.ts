@@ -40,6 +40,10 @@ interface FlameEntry {
   x: number;
   z: number;
   baseHaloScale?: number;
+  baseScaleX?: number;
+  baseScaleY?: number;
+  baseScaleZ?: number;
+  spin?: boolean;
 }
 
 interface SectorVisual {
@@ -99,6 +103,11 @@ export class ChunkMeshManager {
   public readonly root = new THREE.Group();
   private visuals = new Map<string, ChunkVisual>();
   private sectorsWithFlames = new Set<SectorVisual>();
+  private reducedMotion = false;
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+  }
 
   private groundGeoBase: THREE.PlaneGeometry;
   private wallGeoBase: THREE.BufferGeometry;
@@ -461,7 +470,7 @@ export class ChunkMeshManager {
           ${
             isWall
               ? `
-          float blockVar = 0.95 + 0.09 * fract(sin(dot(floor(vWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
+          float blockVar = 0.95 + 0.09 * fract(sin(dot(floor(vWorldPos.xz - vNormal.xz * 0.5), vec2(12.9898, 78.233))) * 43758.5453);
           if (vNormal.y > 0.5) {
             faceShade = 1.16;
             float edge = min(min(vLocalUv.x, 1.0 - vLocalUv.x), min(vLocalUv.y, 1.0 - vLocalUv.y));
@@ -546,7 +555,8 @@ export class ChunkMeshManager {
 
           // Unified atmospheric distance fog matching biome scene fog
           float camDist = length(vWorldPos.xz - uFocusPos);
-          float fogFactor = clamp(1.0 - exp(-pow(max(0.0, camDist - 12.5) * uFogDensity * 1.45, 2.0)), 0.0, 0.80);
+          float fogD = max(0.0, camDist - 12.5) * uFogDensity * 1.45;
+          float fogFactor = clamp(1.0 - exp(-(fogD * fogD)), 0.0, 0.80);
           litColor = mix(litColor, uFogColor, fogFactor);
 
           gl_FragColor = vec4(litColor, 1.0);
@@ -611,7 +621,8 @@ export class ChunkMeshManager {
           vec3 col = tex.rgb * light;
           col = col / (1.0 + col * 0.24);
           float camDist = length(vWorldPos.xz - uFocusPos);
-          float fogFactor = clamp(1.0 - exp(-pow(max(0.0, camDist - 12.5) * uFogDensity * 1.45, 2.0)), 0.0, 0.80);
+          float fogD = max(0.0, camDist - 12.5) * uFogDensity * 1.45;
+          float fogFactor = clamp(1.0 - exp(-(fogD * fogD)), 0.0, 0.80);
           col = mix(col, uFogColor, fogFactor);
           gl_FragColor = vec4(col, tex.a);
         }
@@ -1226,6 +1237,10 @@ export class ChunkMeshManager {
               mesh: flame,
               halo,
               baseHaloScale: halo?.scale.x,
+              baseScaleX: flame.scale.x,
+              baseScaleY: flame.scale.y,
+              baseScaleZ: flame.scale.z,
+              spin: false,
               x: furn.position.x,
               z: furn.position.z,
             });
@@ -1242,6 +1257,10 @@ export class ChunkMeshManager {
               mesh: rune,
               halo,
               baseHaloScale: halo?.scale.x,
+              baseScaleX: rune.scale.x,
+              baseScaleY: rune.scale.y,
+              baseScaleZ: rune.scale.z,
+              spin: true,
               x: rb.position.x,
               z: rb.position.z,
             });
@@ -1268,6 +1287,10 @@ export class ChunkMeshManager {
               mesh: flame,
               halo,
               baseHaloScale: halo?.scale.x,
+              baseScaleX: flame.scale.x,
+              baseScaleY: flame.scale.y,
+              baseScaleZ: flame.scale.z,
+              spin: false,
               x: pot.position.x,
               z: pot.position.z,
             });
@@ -1378,7 +1401,7 @@ export class ChunkMeshManager {
   }
 
   public animateProps(elapsedSec: number, focusX?: number, focusZ?: number): void {
-    if (this.sectorsWithFlames.size === 0) return;
+    if (this.sectorsWithFlames.size === 0 || this.reducedMotion) return;
     const cull = focusX !== undefined && focusZ !== undefined;
     for (const sector of this.sectorsWithFlames) {
       if (
@@ -1391,12 +1414,14 @@ export class ChunkMeshManager {
       for (let i = 0; i < flames.length; i++) {
         const entry = flames[i];
         const flicker = 0.88 + Math.sin(elapsedSec * 14 + entry.x * 3.1) * 0.14;
-        entry.mesh.scale.set(
-          flicker,
-          0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18,
-          flicker,
-        );
-        entry.mesh.rotation.y = elapsedSec * 2.2;
+        const fy = 0.92 + Math.cos(elapsedSec * 19 + entry.z) * 0.18;
+        const sx = entry.baseScaleX ?? 1;
+        const sy = entry.baseScaleY ?? 1;
+        const sz = entry.baseScaleZ ?? 1;
+        entry.mesh.scale.set(sx * flicker, sy * fy, sz * flicker);
+        if (entry.spin !== false) {
+          entry.mesh.rotation.y = elapsedSec * 2.2;
+        }
         if (entry.halo && entry.baseHaloScale) {
           const haloPulse = 0.94 + Math.sin(elapsedSec * 9.5 + entry.x * 2.3 + entry.z * 1.7) * 0.08;
           entry.halo.scale.setScalar(entry.baseHaloScale * haloPulse);

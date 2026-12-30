@@ -191,6 +191,7 @@ export class CattleRenderer {
       let vis = this.cattleVisuals.get(c.id);
       if (vis && (vis.speciesId !== c.speciesId || vis.colorGene !== c.colorGene)) {
         this.scene.remove(vis.root);
+        this.cattleVisuals.delete(c.id);
         vis = undefined;
       }
       if (useCull && !isWithinRenderRadiusSq(c.x, c.y, focusX, focusZ, CATTLE_RENDER_RADIUS_SQ)) {
@@ -245,6 +246,7 @@ export class CattleRenderer {
     elapsedSec: number,
     focusX?: number,
     focusZ?: number,
+    reducedMotion = false,
   ): void {
     if (bombs.length === 0 && this.bombVisuals.size === 0) return;
     const active = this.activeBombIds;
@@ -292,11 +294,13 @@ export class CattleRenderer {
 
       vis.root.visible = true;
       vis.root.position.set(b.x, 0, b.y);
-      const progress = 1 - b.fuseRemainingSec / Math.max(0.1, b.maxFuseSec);
-      const flash = 0.5 + Math.sin(elapsedSec * (14 + progress * 28)) * 0.5;
-      vis.sphereMat.emissiveIntensity = 0.45 + flash * 1.6;
-      vis.ringMat.opacity = 0.25 + flash * 0.45;
-      const pulse = 1 + progress * 0.24 + flash * 0.08;
+      const progress = Math.max(0, Math.min(1, 1 - b.fuseRemainingSec / Math.max(0.1, b.maxFuseSec)));
+      const flash = reducedMotion
+        ? progress
+        : 0.5 + Math.sin(elapsedSec * (14 + progress * 28)) * 0.5;
+      vis.sphereMat.emissiveIntensity = 0.45 + flash * (reducedMotion ? 0.9 : 1.6);
+      vis.ringMat.opacity = 0.25 + flash * (reducedMotion ? 0.3 : 0.45);
+      const pulse = 1 + progress * 0.24 + (reducedMotion ? 0 : flash * 0.08);
       vis.sphere.scale.setScalar(pulse);
     }
 

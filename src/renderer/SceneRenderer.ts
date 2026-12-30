@@ -292,6 +292,11 @@ export class SceneRenderer {
   private resizeObserver: ResizeObserver;
   private canvasRect = { left: 0, top: 0, width: 1280, height: 720 };
   private reducedMotion = detectReducedMotion();
+  private reducedMotionMql: MediaQueryList | null = null;
+  private onReducedMotionChange = (e: MediaQueryListEvent): void => {
+    this.reducedMotion = e.matches;
+    this.chunkMeshes.setReducedMotion(this.reducedMotion);
+  };
 
   // Shared outlines & shadow materials
   private outlineMat: THREE.MeshBasicMaterial;
@@ -510,6 +515,15 @@ export class SceneRenderer {
       this.textures.lightHaloTexture,
       this.textures.glowSpriteTexture,
     );
+    this.chunkMeshes.setReducedMotion(this.reducedMotion);
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        this.reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+        this.reducedMotionMql.addEventListener?.('change', this.onReducedMotionChange);
+      } catch {
+        this.reducedMotionMql = null;
+      }
+    }
     this.scene.add(this.chunkMeshes.root);
     this.automationRenderer = new AutomationRenderer(this.scene);
     this.cattleRenderer = new CattleRenderer(this.scene, this.textures.contactShadowTexture);
@@ -2187,7 +2201,11 @@ export class SceneRenderer {
           vis.bodyGroup.scale.set(hitReact.scaleX, hitReact.scaleY, hitReact.scaleZ);
         } else {
           const targetSquash =
-            enemy.state === 'windup' ? 1 + Math.sin(elapsedSec * 22) * 0.12 : 1;
+            enemy.state === 'windup'
+              ? this.reducedMotion
+                ? 1.06
+                : 1 + Math.sin(elapsedSec * 22) * 0.12
+              : 1;
           vis.smoothSquash = dampScalar(vis.smoothSquash, targetSquash, 18, dt);
           vis.bodyGroup.scale.set(vis.smoothSquash, 1 / vis.smoothSquash, vis.smoothSquash);
         }
@@ -2241,10 +2259,14 @@ export class SceneRenderer {
         const progress =
           enemy.stateTimer > 0
             ? Math.max(0.15, Math.min(0.95, 1 - enemy.stateTimer / Math.max(0.15, vis.windupMaxSec)))
-            : 0.45 + 0.4 * (0.5 + 0.5 * Math.sin(elapsedSec * 9));
+            : this.reducedMotion
+              ? 0.65
+              : 0.45 + 0.4 * (0.5 + 0.5 * Math.sin(elapsedSec * 9));
         vis.telegraphInner.scale.setScalar(progress);
         vis.telegraphInnerMat.opacity = 0.16 + progress * 0.26;
-        vis.telegraphMat.opacity = 0.55 + Math.sin(elapsedSec * 24) * 0.28;
+        vis.telegraphMat.opacity = this.reducedMotion
+          ? 0.65
+          : 0.55 + Math.sin(elapsedSec * 24) * 0.28;
       } else {
         vis.telegraphGroup.visible = false;
       }
@@ -2620,7 +2642,7 @@ export class SceneRenderer {
 
     if (phase === 'title') {
       const dampAlpha = 1 - Math.exp(-6.5 * dt);
-      const orbitAngle = elapsedSec * 0.18;
+      const orbitAngle = this.reducedMotion ? 0 : elapsedSec * 0.18;
       const focusOrbX = 0.5 + Math.cos(orbitAngle) * 1.6;
       const focusOrbZ = 0.5 + Math.sin(orbitAngle) * 1.2;
       this.camTargetX += (focusOrbX - this.camTargetX) * dampAlpha;
@@ -2735,7 +2757,11 @@ export class SceneRenderer {
   }
 
   private updateParticles(dt: number): void {
-    if (this.activeParticleCount <= 0 && !this.particleColorDirty) return;
+    if (this.activeParticleCount <= 0 && !this.particleColorDirty) {
+      this.particleMesh.visible = false;
+      return;
+    }
+    this.particleMesh.visible = true;
     let anyChanged = false;
     const pArr = this.particleMesh.instanceMatrix.array;
     for (let i = 0; i < MAX_PARTICLES; i++) {
@@ -2789,8 +2815,10 @@ export class SceneRenderer {
     elapsedSec: number,
     dt: number,
     visualVersion?: number,
+    focusX?: number,
+    focusZ?: number,
   ): void {
-    this.automationRenderer.sync(devices, boulders, elapsedSec, dt, visualVersion);
+    this.automationRenderer.sync(devices, boulders, elapsedSec, dt, visualVersion, focusX, focusZ);
   }
 
   public updateCattleAndBombs(
@@ -2798,9 +2826,11 @@ export class SceneRenderer {
     bombs: ActiveBomb[],
     elapsedSec: number,
     dt = 1 / 60,
+    focusX?: number,
+    focusZ?: number,
   ): void {
-    this.cattleRenderer.syncCattle(cattle, elapsedSec, dt);
-    this.cattleRenderer.syncBombs(bombs, elapsedSec);
+    this.cattleRenderer.syncCattle(cattle, elapsedSec, dt, focusX, focusZ);
+    this.cattleRenderer.syncBombs(bombs, elapsedSec, focusX, focusZ, this.reducedMotion);
   }
 
   public getDrawCalls(): number {
@@ -3072,6 +3102,8 @@ export class SceneRenderer {
   public dispose(): void {
     this.pendingRingBursts.length = 0;
     this.resizeObserver.disconnect();
+    this.reducedMotionMql?.removeEventListener?.('change', this.onReducedMotionChange);
+    this.reducedMotionMql = null;
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.chunkMeshes.dispose();
     this.automationRenderer.dispose();

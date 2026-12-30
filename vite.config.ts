@@ -64,6 +64,7 @@ export default defineConfig(() => {
       },
     },
     build: {
+      chunkSizeWarningLimit: 600,
       rolldownOptions: {
         output: {
           codeSplitting: {
@@ -79,24 +80,24 @@ export default defineConfig(() => {
                 priority: 25,
               },
               {
-                name: 'engine-renderer',
-                test: /[\\/]src[\\/]renderer[\\/]/,
-                priority: 20,
+                name: 'game-data',
+                test: /[\\/]src[\\/]data[\\/]/,
+                priority: 22,
               },
               {
                 name: 'engine-simulation',
                 test: /[\\/]src[\\/](simulation|storage|net|workers)[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'engine-renderer',
+                test: /[\\/]src[\\/]renderer[\\/]/,
                 priority: 18,
               },
               {
                 name: 'engine-core',
                 test: /[\\/]src[\\/]engine[\\/]/,
                 priority: 16,
-              },
-              {
-                name: 'game-data',
-                test: /[\\/]src[\\/]data[\\/]/,
-                priority: 15,
               },
             ],
           },

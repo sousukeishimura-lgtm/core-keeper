@@ -263,7 +263,7 @@ export class InputManager {
       return;
     }
 
-    if (code === 'KeyI' || code === 'Tab') {
+    if (code === 'KeyI' || (code === 'Tab' && !this.modalOpen)) {
       if (document.body.dataset.state === 'playing') {
         e.preventDefault();
         if (e.repeat) return;
@@ -504,7 +504,7 @@ export class InputManager {
           e.clientX - this.worldTouchStartX,
           e.clientY - this.worldTouchStartY,
         );
-        if (!this.worldTouchHolding && elapsed < 240 && moved <= 18) {
+        if (e.type !== 'pointercancel' && !this.worldTouchHolding && elapsed < 240 && moved <= 18) {
           this.worldTouchTapPending = { x: e.clientX, y: e.clientY };
         }
         if (this.worldTouchHoldTimer !== null) {

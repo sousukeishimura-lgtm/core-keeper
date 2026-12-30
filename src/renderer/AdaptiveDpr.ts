@@ -16,7 +16,7 @@ export interface AdaptiveDprOptions {
  */
 export class AdaptiveDprController {
   private readonly enabled: boolean;
-  private readonly minIndex: number;
+  private minIndex: number;
   private readonly maxIndex: number;
   private readonly downscaleThresholdMs: number;
   private readonly upscaleThresholdMs: number;
@@ -46,7 +46,13 @@ export class AdaptiveDprController {
     }
 
     this.enabled = true;
-    const cappedNative = Math.min(2.0, Math.max(1.0, Number.isFinite(options.nativeDpr) ? options.nativeDpr : 1.0));
+    const startIdx = this.resolveStepIndexForNativeDpr(options.nativeDpr);
+    this.minIndex = startIdx;
+    this.stepIndex = startIdx;
+  }
+
+  private resolveStepIndexForNativeDpr(nativeDpr: number): number {
+    const cappedNative = Math.min(2.0, Math.max(1.0, Number.isFinite(nativeDpr) ? nativeDpr : 1.0));
     let startIdx = this.maxIndex;
     for (let i = 0; i < ADAPTIVE_DPR_STEPS.length; i++) {
       if (ADAPTIVE_DPR_STEPS[i] <= cappedNative + 1e-6) {
@@ -54,8 +60,17 @@ export class AdaptiveDprController {
         break;
       }
     }
-    this.minIndex = startIdx;
-    this.stepIndex = startIdx;
+    return startIdx;
+  }
+
+  public updateNativeDpr(nativeDpr: number): number | null {
+    if (!this.enabled) return null;
+    this.minIndex = this.resolveStepIndexForNativeDpr(nativeDpr);
+    if (this.stepIndex < this.minIndex) {
+      this.stepIndex = this.minIndex;
+      return ADAPTIVE_DPR_STEPS[this.stepIndex];
+    }
+    return null;
   }
 
   public isEnabled(): boolean {

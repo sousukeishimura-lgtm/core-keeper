@@ -468,8 +468,8 @@ export function sampleLightmapBilinear(
     return out.r * 0.2126 + out.g * 0.7152 + out.b * 0.0722;
   }
 
-  const fx = u * (size - 1);
-  const fy = v * (size - 1);
+  const fx = Math.max(0, Math.min(size - 1, wx - originX - 0.5));
+  const fy = Math.max(0, Math.min(size - 1, wz - originY - 0.5));
   const x0 = Math.floor(fx);
   const y0 = Math.floor(fy);
   const x1 = Math.min(size - 1, x0 + 1);

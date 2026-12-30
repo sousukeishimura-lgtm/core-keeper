@@ -784,7 +784,15 @@ export class GameEngine {
       isSoftwareGl: this.renderer.isSoftwareGl,
     });
     this.renderer.setAdaptivePixelRatio(this.adaptiveDpr.getCurrentDpr());
-    this.renderer.setOnResizeCallback(() => this.adaptiveDpr.notifyResize());
+    this.renderer.setOnResizeCallback(() => {
+      this.adaptiveDpr.notifyResize();
+      const nextDpr = this.adaptiveDpr.updateNativeDpr(
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      );
+      if (nextDpr !== null) {
+        this.renderer.setAdaptivePixelRatio(nextDpr);
+      }
+    });
     this.combat = new CombatController({
       getPlayer: () => this.player,
       getPlayerStats: () => this.getPlayerStats(),
@@ -1277,6 +1285,7 @@ export class GameEngine {
   private applyPersistedChunkCells(current: ChunkData, savedCells: Uint32Array): void {
     if (PersistenceCoordinator.mergeFallbackChunkIntoActive(current, savedCells)) {
       this.applyDepletedBouldersToChunk(current);
+      this.markAdjacentChunkEdgeSectorsDirty(current.cx, current.cy);
       this.worldMap.syncChunk(current, this.resolveChestLabel);
       this.worldMap.minimapDirty = true;
       this.staticLightsDirty = true;
@@ -2314,7 +2323,10 @@ export class GameEngine {
         const devKind = overlayToDeviceKind(ovId);
         if (devKind) {
           const syncedDir = dirMap?.get(tileKey(tx, ty)) ?? 1;
-          this.automation.addDevice(tx, ty, devKind, syncedDir, true);
+          const dev = this.automation.addDevice(tx, ty, devKind, syncedDir, true);
+          if (devKind === 'electric_door' && dev) {
+            dev.power = 1;
+          }
           devicesChanged = true;
         } else if (this.automation.getDevice(tx, ty)) {
           this.automation.removeDevice(tx, ty, true);
@@ -2398,6 +2410,7 @@ export class GameEngine {
       this.renderer.removeChunk(renderKey);
       this.chunks.delete(renderKey);
       this.invalidateChunkLookupCache();
+      this.markAdjacentChunkEdgeSectorsDirty(rcx, rcy);
       return;
     }
 
@@ -2408,7 +2421,15 @@ export class GameEngine {
       renderChunk.cells.fill(0, dstRow, dstRow + SERVER_CHUNK_SIZE);
     }
     renderChunk.dirtyMesh = true;
-    renderChunk.dirtySectorMask = (renderChunk.dirtySectorMask ?? 0) | (1 << (subY * 4 + subX));
+    let unloadMask = 1 << (subY * 4 + subX);
+    if (subX > 0) unloadMask |= 1 << (subY * 4 + (subX - 1));
+    if (subX < 3) unloadMask |= 1 << (subY * 4 + (subX + 1));
+    if (subY > 0) unloadMask |= 1 << ((subY - 1) * 4 + subX);
+    if (subY < 3) unloadMask |= 1 << ((subY + 1) * 4 + subX);
+    renderChunk.dirtySectorMask = (renderChunk.dirtySectorMask ?? 0) | unloadMask;
+    if (subX === 0 || subX === 3 || subY === 0 || subY === 3) {
+      this.markAdjacentChunkEdgeSectorsDirty(rcx, rcy);
+    }
     this.worldTileMutationVersion++;
     this.staticLightsDirty = true;
     this.renderer.lighting.markDirty();
@@ -2543,7 +2564,10 @@ export class GameEngine {
         const nextOvId = getOverlayId(nextCell);
         const nextDevKind = overlayToDeviceKind(nextOvId);
         if (nextDevKind) {
-          this.automation.addDevice(msg.tx, msg.ty, nextDevKind, msg.dir ?? 1);
+          const dev = this.automation.addDevice(msg.tx, msg.ty, nextDevKind, msg.dir ?? 1);
+          if (nextDevKind === 'electric_door' && dev) {
+            dev.power = 1;
+          }
         } else if (overlayToDeviceKind(prevOvId)) {
           this.automation.removeDevice(msg.tx, msg.ty);
         }
@@ -2645,7 +2669,13 @@ export class GameEngine {
             this.renderer.pulseHoverCursor(0.9);
             this.emitHud(true);
           }
-          this.audio.setMineAudioHint(0.5, isOre);
+          const damageStage =
+            typeof msg.maxHp === 'number' &&
+            msg.maxHp > 0 &&
+            typeof msg.remainingHp === 'number'
+              ? Math.max(0, Math.min(1, (msg.maxHp - msg.remainingHp) / msg.maxHp))
+              : 0.5;
+          this.audio.setMineAudioHint(damageStage, isOre);
           this.audio.playMineHit(prevWallDef?.soundPitch ?? 1, false, dx, dy);
           this.renderer.spawnParticles(msg.tx + 0.5, 0.5, msg.ty + 0.5, chipHex, 6, 2.2);
           if (isOre) {
@@ -2925,7 +2955,9 @@ export class GameEngine {
             this.renderer.spawnFloatingText(msg.x, 1.25, msg.y, `-${msg.value ?? 0}`, 'player_hurt');
             break;
           case 'player_block':
-            this.audio.playShieldBlock();
+            if (isSelf || Math.hypot(msg.x - this.player.x, msg.y - this.player.y) <= 14) {
+              this.audio.playShieldBlock();
+            }
             this.renderer.spawnGuardBurst(msg.x, msg.y, '#7dd3fc');
             this.renderer.spawnFloatingText(msg.x, 1.2, msg.y, 'GUARD', 'guard');
             break;
@@ -5014,6 +5046,11 @@ export class GameEngine {
     this.emitHud(true);
   }
 
+  private markMetaOnlyDirty(): void {
+    this.saveVersion++;
+    this.hasUnsavedChanges = true;
+  }
+
   private markMetaDirty(): void {
     this.saveVersion++;
     this.hudInventoryVersion++;
@@ -5439,6 +5476,7 @@ export class GameEngine {
         this.renderer.removeChunk(key);
         this.chunks.delete(key);
         this.invalidateChunkLookupCache();
+        this.markAdjacentChunkEdgeSectorsDirty(chunk.cx, chunk.cy);
       }
     }
   }
@@ -5553,11 +5591,6 @@ export class GameEngine {
     const instantFps = 1 / rawDt;
     this.fpsSmooth = this.fpsSmooth * 0.9 + instantFps * 0.1;
     this.frameMsSmooth = this.frameMsSmooth * 0.9 + rawDt * 1000 * 0.1;
-
-    const nextDpr = this.adaptiveDpr.step(rawDt * 1000, dt);
-    if (nextDpr !== null) {
-      this.renderer.setAdaptivePixelRatio(nextDpr);
-    }
 
     if (this.toastMessage && this.elapsedRealSec > this.toastUntilSec) {
       this.toastMessage = null;
@@ -5699,12 +5732,16 @@ export class GameEngine {
       this.elapsedRealSec,
       dt,
       this.automation.visualVersion,
+      focusX,
+      focusY,
     );
     this.renderer.updateCattleAndBombs(
       this.cattleData.cattle,
       this.combat.activeBombs,
       this.elapsedRealSec,
       dt,
+      focusX,
+      focusY,
     );
     this.renderer.updateCoreRelics(
       this.socketedCoreIds,
@@ -5782,6 +5819,17 @@ export class GameEngine {
       this.lastDebugEmit = now;
     }
 
+    const frameWorkMs = performance.now() - now;
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (!isHidden && rawDt <= 0.1 && this.phase === 'playing') {
+      const rawMs = rawDt * 1000;
+      const dprSampleMs = rawMs > 18.5 ? rawMs : Math.min(rawMs, frameWorkMs);
+      const nextDpr = this.adaptiveDpr.step(dprSampleMs, dt);
+      if (nextDpr !== null) {
+        this.renderer.setAdaptivePixelRatio(nextDpr);
+      }
+    }
+
     this.scheduleNextFrame();
   }
 
@@ -5857,7 +5905,7 @@ export class GameEngine {
 
     const movedDist = Math.hypot(this.player.x - prevX, this.player.y - prevY);
     if (movedDist > 0.0005) {
-      this.markMetaDirty();
+      this.markMetaOnlyDirty();
       if (!dashStep.isDashing && this.player.swingTimer <= 0 && Math.hypot(move.x, move.y) > 0.1) {
         this.player.facingX = move.x;
         this.player.facingY = move.y;
@@ -6158,7 +6206,7 @@ export class GameEngine {
         },
         isWalkable: (tx, ty) => {
           const cell = this.getLoadedTileFast(tx, ty);
-          return cell !== 0 && isTileWalkable(cell);
+          return cell !== 0 && isTileWalkable(cell) && !this.automation.isDoorBlocking(tx, ty);
         },
       });
       for (const prod of ranchRes.produced) {
@@ -6391,17 +6439,17 @@ export class GameEngine {
   }
 
   private canEntityOccupy(wx: number, wy: number, r: number): boolean {
-    const corners: [number, number][] = [
-      [wx - r, wy - r],
-      [wx + r, wy - r],
-      [wx - r, wy + r],
-      [wx + r, wy + r],
-    ];
-    for (const [cx, cy] of corners) {
-      const tx = Math.floor(cx);
-      const ty = Math.floor(cy);
-      const cell = this.getTile(tx, ty);
-      if (!isTileWalkable(cell) || this.automation.isDoorBlocking(tx, ty)) return false;
+    const minTx = Math.floor(wx - r);
+    const maxTx = Math.floor(wx + r);
+    const minTy = Math.floor(wy - r);
+    const maxTy = Math.floor(wy + r);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const cell = this.getTile(tx, ty);
+        if (!isTileWalkable(cell) || this.automation.isDoorBlocking(tx, ty)) {
+          return false;
+        }
+      }
     }
     return true;
   }

@@ -422,7 +422,7 @@ export default function App() {
           <CraftingPanel
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onCraft={(id, count) => engineRef.current?.craftById(id, count)}
             onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
             onReinforce={(ref) => engineRef.current?.reinforceByRef(ref)}
@@ -433,7 +433,7 @@ export default function App() {
           <CoreModal
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
             onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
             onTeleportBoss={(bossId, tx, ty) => engineRef.current?.warpToArena(bossId, tx, ty)}
@@ -446,7 +446,7 @@ export default function App() {
           <RanchModal
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onBuildDemoRanch={() => engineRef.current?.buildDemoRanchBesideSanctuary()}
             onSimulateTime={(mins) => engineRef.current?.simulateRanchTime(mins)}
             onHandFeed={(id) => engineRef.current?.handFeedCattle(id)}
@@ -462,7 +462,7 @@ export default function App() {
           <SkillTreeModal
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onAllocateTalent={(skillId, talentId) =>
               engineRef.current?.allocateTalent(skillId, talentId)
             }
@@ -476,7 +476,7 @@ export default function App() {
           <CookingModal
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onSetInput={(slotIndex, itemId) =>
               engineRef.current?.setCookingInput(slotIndex, itemId)
             }
@@ -490,7 +490,7 @@ export default function App() {
             getWorldMapData={handleGetWorldMapData}
             getWorldMapRevision={handleGetWorldMapRevision}
             onWarpAlly={(playerId) => engineRef.current?.warpToAlly(playerId)}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
           />
         )}
 
@@ -498,7 +498,7 @@ export default function App() {
           <AutomationModal
             hud={hud}
             iconUrls={iconUrls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onSetArmFilter={(armKey, filterItemId) =>
               engineRef.current?.setRobotArmFilter(armKey, filterItemId)
             }
@@ -513,7 +513,7 @@ export default function App() {
           <GuideModal
             hud={hud}
             isTouchActive={showTouchControls}
-            onClose={() => engineRef.current?.setActiveModal('none')}
+            onClose={handleCloseModal}
             onOpenModal={(modal) => {
               if (modal === 'crafting') {
                 engineRef.current?.openHandOrNearbyCrafting();
@@ -530,7 +530,7 @@ export default function App() {
             hud={hud}
             touchMode={touchMode}
             onCycleTouchMode={handleCycleTouchMode}
-            onResume={() => engineRef.current?.togglePause()}
+            onResume={handleTogglePause}
             onToggleHardMode={() => engineRef.current?.toggleHardMode()}
             onSave={() => void engineRef.current?.saveAll(true)}
             onExport={() => void engineRef.current?.exportSaveFile()}

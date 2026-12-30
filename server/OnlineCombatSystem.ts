@@ -975,13 +975,28 @@ export class OnlineCombatSystem {
 
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
-      p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
-      if (p.life <= 0) { this.projectiles.splice(i, 1); continue; }
-      const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
-      if (
-        cell === 0 ||
-        getWallId(cell) !== WallId.None
-      ) {
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.projectiles.splice(i, 1);
+        continue;
+      }
+      const dx = p.vx * dt;
+      const dy = p.vy * dt;
+      const moveDist = Math.hypot(dx, dy);
+      const substeps = Math.max(1, Math.ceil(moveDist / 0.35));
+      const stepDx = dx / substeps;
+      const stepDy = dy / substeps;
+      let hitWall = false;
+      for (let s = 0; s < substeps; s++) {
+        p.x += stepDx;
+        p.y += stepDy;
+        const cell = this.host.getLoadedTileFast(Math.floor(p.x), Math.floor(p.y));
+        if (cell === 0 || getWallId(cell) !== WallId.None) {
+          hitWall = true;
+          break;
+        }
+      }
+      if (hitWall) {
         this.projectiles.splice(i, 1);
         continue;
       }
@@ -1028,13 +1043,13 @@ export class OnlineCombatSystem {
       const nextDropX = d.x + d.vx * dt;
       const nextDropY = d.y + d.vy * dt;
       const cellX = this.host.getLoadedTileFast(Math.floor(nextDropX), Math.floor(d.y));
-      if (cellX !== 0 && isCellWalkableShared(cellX)) {
+      if (cellX !== 0 && isCellWalkableShared(cellX, true)) {
         d.x = nextDropX;
       } else {
         d.vx = 0;
       }
       const cellY = this.host.getLoadedTileFast(Math.floor(d.x), Math.floor(nextDropY));
-      if (cellY !== 0 && isCellWalkableShared(cellY)) {
+      if (cellY !== 0 && isCellWalkableShared(cellY, true)) {
         d.y = nextDropY;
       } else {
         d.vy = 0;
@@ -1128,18 +1143,32 @@ export class OnlineCombatSystem {
         reinforced: applyReinforced,
       });
       const projSpeed = getWeaponProjectileSpeed(item);
-      this.spawnProjectile(
-        true,
-        player.x + nx * 0.5,
-        player.y + ny * 0.5,
-        nx * projSpeed,
-        ny * projSpeed,
-        roll.damage,
-        0.26,
-        item.projectileColor ?? item.accentHex,
-        roll.isCrit,
-        player.playerId,
+      const spawnX = player.x + nx * 0.5;
+      const spawnY = player.y + ny * 0.5;
+      const midCell = this.host.getLoadedTileFast(
+        Math.floor(player.x + nx * 0.25),
+        Math.floor(player.y + ny * 0.25),
       );
+      const spawnCell = this.host.getLoadedTileFast(Math.floor(spawnX), Math.floor(spawnY));
+      const blockedAtSpawn =
+        midCell === 0 ||
+        getWallId(midCell) !== WallId.None ||
+        spawnCell === 0 ||
+        getWallId(spawnCell) !== WallId.None;
+      if (!blockedAtSpawn) {
+        this.spawnProjectile(
+          true,
+          spawnX,
+          spawnY,
+          nx * projSpeed,
+          ny * projSpeed,
+          roll.damage,
+          0.26,
+          item.projectileColor ?? item.accentHex,
+          roll.isCrit,
+          player.playerId,
+        );
+      }
       this.host.onPlayerWeaponUsed?.(player.playerId);
       this.host.broadcastEventAt(player.x, player.y, {
         type: 'combat_event', kind: 'player_slash', x: player.x + nx * 0.55, y: player.y + ny * 0.55,
