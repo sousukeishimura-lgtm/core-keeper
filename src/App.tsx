@@ -413,6 +413,8 @@ export default function App() {
             onStoreToPouches={() => engineRef.current?.storeToPouches()}
             onUpgradePouch={(kind) => engineRef.current?.upgradePouch(kind)}
             onCraftAllIngots={() => engineRef.current?.craftAllIngots()}
+            onQuickStackNearby={() => engineRef.current?.quickStackToNearbyChests()}
+            onSortInventory={() => engineRef.current?.sortPlayerInventory()}
           />
         )}
 
@@ -435,6 +437,8 @@ export default function App() {
             onSocketCore={(coreId) => engineRef.current?.socketBossCore(coreId)}
             onToggleSoul={(soulId) => engineRef.current?.toggleBossSoul(soulId)}
             onTeleportBoss={(bossId, tx, ty) => engineRef.current?.warpToArena(bossId, tx, ty)}
+            onBuyMerchantOffer={(offerId) => engineRef.current?.buyMerchantOffer(offerId)}
+            onSellAncientGem={() => engineRef.current?.sellAncientGem()}
           />
         )}
 

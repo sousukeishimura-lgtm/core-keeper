@@ -492,7 +492,11 @@ export class ChunkMeshManager {
           if (surfaceType > 0.5 && surfaceType < 1.5) {
             float caustic = pow(max(0.0, 0.5 + 0.5 * sin(vWorldPos.x * 3.8 + uTime * 2.1) * cos(vWorldPos.z * 3.5 - uTime * 1.7)), 4.0);
             float lum = max(light.r, max(light.g, light.b));
+            float depthTint = 0.88 + 0.14 * sin(vWorldPos.x * 0.75 + vWorldPos.z * 0.65);
+            litColor *= vec3(0.88 * depthTint, 0.96 * depthTint, 1.08);
             litColor += vec3(0.18, 0.46, 0.64) * (caustic * 0.28 * min(1.5, lum));
+            float waterGlint = pow(max(0.0, sin(vWorldPos.x * 6.5 - uTime * 2.8) * cos(vWorldPos.z * 5.9 + uTime * 2.3)), 10.0);
+            litColor += vec3(0.58, 0.86, 1.0) * (waterGlint * 0.42 * min(1.4, lum + 0.12));
             float foamWave = 0.08 + 0.04 * sin(uTime * 2.6 + vWorldPos.x * 3.1 + vWorldPos.z * 2.7);
             float shore = 0.0;
             if (edgeN > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, 1.0 - vLocalUv.y));
@@ -501,8 +505,9 @@ export class ChunkMeshManager {
             if (edgeW > 0.5) shore = max(shore, smoothstep(foamWave + 0.12, 0.0, vLocalUv.x));
             litColor = mix(litColor, litColor + vec3(0.45, 0.72, 0.85) * min(1.2, lum + 0.22), shore * 0.45);
           } else if (surfaceType > 1.5 && surfaceType < 2.5) {
-            float molten = 0.82 + 0.28 * sin(uTime * 2.4 + vWorldPos.x * 1.7 + sin(vWorldPos.z * 1.3 + uTime * 0.8));
-            litColor *= molten;
+            float molten = 0.84 + 0.26 * sin(uTime * 2.4 + vWorldPos.x * 1.7 + sin(vWorldPos.z * 1.3 + uTime * 0.8));
+            float lavaVeins = pow(max(0.0, 0.5 + 0.5 * sin(vWorldPos.x * 3.2 + uTime * 1.15) * sin(vWorldPos.z * 2.9 - uTime * 0.95)), 6.0);
+            litColor = litColor * molten + vec3(0.42, 0.14, 0.03) * (0.45 + lavaVeins * 1.25);
           } else {
             float macro = 0.95 + 0.09 * sin(vWorldPos.x * 0.42 + cos(vWorldPos.z * 0.37)) * cos(vWorldPos.z * 0.46 - sin(vWorldPos.x * 0.31));
             litColor *= macro;

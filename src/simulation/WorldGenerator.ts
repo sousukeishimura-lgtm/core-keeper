@@ -459,6 +459,80 @@ export function resolveBossAnchor(
   return [0, 0];
 }
 
+export interface RuinRoomPlacement {
+  cx: number;
+  cy: number;
+  centerTx: number;
+  centerTy: number;
+  halfSize: number;
+  biomeId: BiomeId;
+  groundId: GroundId;
+  wallId: WallId;
+}
+
+/**
+ * Deterministically selects an optional 5x5 ancient ruin treasure room wholly inside
+ * chunk (cx, cy), away from spawn sanctuary, boss arenas, inner chasm, and Great Barrier.
+ */
+export function getRuinRoomPlacementForChunk(
+  cx: number,
+  cy: number,
+  config: WorldConfig,
+): RuinRoomPlacement | null {
+  if (hash2D(cx, cy, config.seed + 29137) >= 0.28) return null;
+
+  const halfSize = 2;
+  const localX = 12 + Math.floor(hash2D(cx, cy, config.seed + 29153) * 40);
+  const localY = 12 + Math.floor(hash2D(cx, cy, config.seed + 29173) * 40);
+  const centerTx = cx * CHUNK_SIZE + localX;
+  const centerTy = cy * CHUNK_SIZE + localY;
+  const dist = Math.hypot(centerTx, centerTy);
+  if (dist <= SPAWN_SAFE_RADIUS + 26 || dist >= WORLD_RADIUS_LIMIT - 20) return null;
+
+  const biomeId = getBiomeIdAt(centerTx, centerTy, config);
+  if (biomeId === 'inner_chasm' || biomeId === 'great_barrier') return null;
+
+  // Reject if any corner touches a forbidden ring biome
+  const corners: Array<[number, number]> = [
+    [centerTx - halfSize, centerTy - halfSize],
+    [centerTx + halfSize, centerTy - halfSize],
+    [centerTx - halfSize, centerTy + halfSize],
+    [centerTx + halfSize, centerTy + halfSize],
+  ];
+  for (let i = 0; i < corners.length; i++) {
+    const cornerBiome = getBiomeIdAt(corners[i][0], corners[i][1], config);
+    if (cornerBiome === 'inner_chasm' || cornerBiome === 'great_barrier') return null;
+  }
+
+  const allArenas = getBossArenasForConfig(config);
+  for (let i = 0; i < allArenas.length; i++) {
+    const a = allArenas[i];
+    const dx = centerTx - a.x;
+    const dy = centerTy - a.y;
+    const minDist = a.radius + 8;
+    if (dx * dx + dy * dy <= minDist * minDist) return null;
+  }
+
+  const biomeDef = getBiomeDef(biomeId);
+  const wallId =
+    biomeDef.wallId !== WallId.None &&
+    biomeDef.wallId !== WallId.GreatBarrier &&
+    biomeDef.wallId !== WallId.Obsidian
+      ? biomeDef.wallId
+      : WallId.Stone;
+
+  return {
+    cx,
+    cy,
+    centerTx,
+    centerTy,
+    halfSize,
+    biomeId,
+    groundId: GroundId.Sanctuary,
+    wallId,
+  };
+}
+
 /**
  * Generates a single 64x64 chunk deterministically.
  */

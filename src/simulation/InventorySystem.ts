@@ -1043,3 +1043,176 @@ export function computePlayerStats(
     hungerStrideBonus: skillBonuses.hungerStrideBonus,
   };
 }
+
+const CATEGORY_SORT_RANK: Record<string, number> = {
+  tool: 0,
+  weapon: 1,
+  shield: 2,
+  armor: 3,
+  ring: 4,
+  light: 5,
+  bridge: 6,
+  block: 7,
+  ore: 8,
+  material: 9,
+  consumable: 10,
+  cooked_food: 11,
+  ingredient: 12,
+  fish: 13,
+  seed: 14,
+  chest: 15,
+  station: 16,
+  automation: 17,
+  ranch: 18,
+  bomb: 19,
+  valuable: 20,
+  currency: 21,
+  boss_core: 22,
+  pouch: 23,
+};
+
+function chestContainsMatchingItem(chest: ChestEntity, slot: InventorySlot): boolean {
+  for (let i = 0; i < chest.slots.length; i++) {
+    const existing = chest.slots[i];
+    if (!existing || existing.itemId !== slot.itemId) continue;
+    if (slot.cookedData || existing.cookedData) {
+      if (slot.cookedData && existing.cookedData && cookedDishDataEqual(slot.cookedData, existing.cookedData)) {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Quick-stacks eligible stackable items from player.inventory (never hotbar)
+ * into nearby chests that already contain the same item type.
+ * Skips boss cores, ancient_coin, non-stackable items, durability gear, and reinforced items.
+ */
+export function quickStackToNearbyChests(
+  player: PlayerState,
+  nearbyChests: ChestEntity[],
+): { slotsMoved: number; itemsMoved: number; chestsTouched: number } {
+  if (nearbyChests.length === 0) {
+    return { slotsMoved: 0, itemsMoved: 0, chestsTouched: 0 };
+  }
+
+  let slotsMoved = 0;
+  let itemsMoved = 0;
+  const touchedChestIds = new Set<string>();
+
+  for (let i = 0; i < player.inventory.length; i++) {
+    const slot = player.inventory[i];
+    if (!slot || slot.count <= 0) continue;
+    if (slot.itemId === 'ancient_coin') continue;
+    const def = getItemDef(slot.itemId);
+    if (!def || def.category === 'boss_core') continue;
+    if (def.maxStack <= 1 || slot.durability !== undefined || slot.reinforced) continue;
+
+    let remaining = slot.count;
+    let movedFromSlot = 0;
+    for (let c = 0; c < nearbyChests.length && remaining > 0; c++) {
+      const chest = nearbyChests[c];
+      if (!chestContainsMatchingItem(chest, slot)) continue;
+      const before = remaining;
+      slot.count = remaining;
+      remaining = transferSlotToSlots(chest.slots, slot);
+      const delta = before - remaining;
+      if (delta > 0) {
+        movedFromSlot += delta;
+        touchedChestIds.add(chest.id);
+      }
+    }
+
+    if (movedFromSlot > 0) {
+      slotsMoved++;
+      itemsMoved += movedFromSlot;
+      if (remaining <= 0) {
+        player.inventory[i] = null;
+      } else {
+        slot.count = remaining;
+      }
+    } else {
+      slot.count = remaining;
+    }
+  }
+
+  return {
+    slotsMoved,
+    itemsMoved,
+    chestsTouched: touchedChestIds.size,
+  };
+}
+
+/**
+ * Merges mergeable stacks in-place (respecting maxStack & metadata equality)
+ * and sorts slots deterministically by category rank, itemId, dish name,
+ * reinforcement status, and descending count. Returns true if anything changed.
+ */
+export function sortInventorySlots(slots: (InventorySlot | null)[]): boolean {
+  const len = slots.length;
+  const snapshotKey = (s: InventorySlot | null): string => {
+    if (!s) return '_';
+    return `${s.itemId}|${s.count}|${s.durability ?? ''}|${s.reinforced ? 1 : 0}|${s.cookedData?.pairKey ?? ''}|${s.cookedData?.quality ?? ''}`;
+  };
+  const beforeKeys = slots.map(snapshotKey);
+
+  // Pass 1: compact and merge mergeable stacks
+  const merged: InventorySlot[] = [];
+  for (let i = 0; i < len; i++) {
+    const src = slots[i];
+    if (!src || src.count <= 0) continue;
+    const def = getItemDef(src.itemId);
+    const maxStack = def?.maxStack ?? 999;
+    let rem = src.count;
+
+    if (maxStack > 1 && src.durability === undefined && !src.reinforced) {
+      for (let j = 0; j < merged.length && rem > 0; j++) {
+        const dst = merged[j];
+        if (!canMergeSlots(dst, src) || dst.count >= maxStack) continue;
+        const add = Math.min(rem, maxStack - dst.count);
+        dst.count += add;
+        rem -= add;
+      }
+    }
+
+    while (rem > 0) {
+      const chunk = Math.min(rem, Math.max(1, maxStack));
+      const cloned = cloneSlot(src);
+      cloned.count = chunk;
+      merged.push(cloned);
+      rem -= chunk;
+    }
+  }
+
+  // Pass 2: deterministic sort
+  merged.sort((a, b) => {
+    const catA = CATEGORY_SORT_RANK[getItemDef(a.itemId)?.category ?? ''] ?? 99;
+    const catB = CATEGORY_SORT_RANK[getItemDef(b.itemId)?.category ?? ''] ?? 99;
+    if (catA !== catB) return catA - catB;
+    const idCmp = a.itemId.localeCompare(b.itemId);
+    if (idCmp !== 0) return idCmp;
+    const dishA = a.cookedData?.dishName ?? '';
+    const dishB = b.cookedData?.dishName ?? '';
+    if (dishA !== dishB) return dishA.localeCompare(dishB);
+    const reA = a.reinforced ? 0 : 1;
+    const reB = b.reinforced ? 0 : 1;
+    if (reA !== reB) return reA - reB;
+    if (b.count !== a.count) return b.count - a.count;
+    return (b.durability ?? 0) - (a.durability ?? 0);
+  });
+
+  // Pass 3: write back in-place, keeping original length
+  let changed = false;
+  for (let i = 0; i < len; i++) {
+    const nextSlot = i < merged.length ? merged[i] : null;
+    slots[i] = nextSlot;
+    if (snapshotKey(nextSlot) !== beforeKeys[i]) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+

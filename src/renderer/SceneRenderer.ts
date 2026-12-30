@@ -429,6 +429,8 @@ export class SceneRenderer {
   private hoverPulseTimer = 0;
   private hoverHasWall = false;
   private dashFovKickOffset = 0;
+  private bossFightActive = false;
+  private bossAtmosphereBlend = 0;
   private readonly enemyHitReactionScratch: EnemyHitReaction = {
     scaleX: 1,
     scaleY: 1,
@@ -560,7 +562,7 @@ export class SceneRenderer {
     this.dropGeo = new THREE.OctahedronGeometry(0.17, 0);
     this.dropHaloGeo = new THREE.PlaneGeometry(1, 1);
     this.dropHaloGeo.rotateX(-Math.PI / 2);
-    this.dropBeaconGeo = new THREE.CylinderGeometry(0.03, 0.22, 1.35, 8, 1, true);
+    this.dropBeaconGeo = new THREE.CylinderGeometry(0.025, 0.28, 2.2, 8, 1, true);
     this.projectileGeo = new THREE.SphereGeometry(0.18, 10, 8);
     this.ringBurstGeo = new THREE.RingGeometry(0.72, 1.0, 24);
     this.ringBurstGeo.rotateX(-Math.PI / 2);
@@ -1393,6 +1395,10 @@ export class SceneRenderer {
     }
   }
 
+  public setBossFightVisuals(active: boolean): void {
+    this.bossFightActive = active;
+  }
+
   public getPixelRatio(): number {
     return this.currentDpr;
   }
@@ -1755,11 +1761,11 @@ export class SceneRenderer {
                 depthWrite: false,
               });
               vis.beacon = new THREE.Mesh(this.dropBeaconGeo, vis.beaconMat);
-              vis.beacon.position.y = 0.5;
+              vis.beacon.position.y = 0.95;
               vis.group.add(vis.beacon);
             } else {
               vis.beaconMat.color.copy(vis.baseColor);
-              vis.beaconMat.opacity = 0.24;
+              vis.beaconMat.opacity = 0.28;
               vis.beacon.visible = true;
             }
           } else if (vis.beacon) {
@@ -1805,13 +1811,13 @@ export class SceneRenderer {
             beaconMat = new THREE.MeshBasicMaterial({
               color: baseColor,
               transparent: true,
-              opacity: 0.24,
+              opacity: 0.28,
               side: THREE.DoubleSide,
               blending: THREE.AdditiveBlending,
               depthWrite: false,
             });
             beacon = new THREE.Mesh(this.dropBeaconGeo, beaconMat);
-            beacon.position.y = 0.5;
+            beacon.position.y = 0.95;
             group.add(beacon);
           }
 
@@ -1837,8 +1843,11 @@ export class SceneRenderer {
         vis.halo.scale.setScalar(1.38 * pulse);
         vis.haloMat.opacity = 0.45 + pulse * 0.2;
         if (vis.beacon && vis.beaconMat) {
-          vis.beacon.position.y = 0.5 - bob;
-          vis.beaconMat.opacity = 0.16 + Math.sin(elapsedSec * 4.8 + item.id) * 0.08;
+          vis.beacon.position.y = 0.95 - bob;
+          vis.beacon.rotation.y = this.reducedMotion ? 0 : elapsedSec * 0.8 + item.id;
+          vis.beaconMat.opacity = this.reducedMotion
+            ? 0.28
+            : 0.26 + Math.sin(elapsedSec * 4.6 + item.id) * 0.14;
         }
       }
     }
@@ -2436,13 +2445,26 @@ export class SceneRenderer {
     const atmoAlpha = 1 - Math.exp(-3.2 * Math.max(0, dt));
     this.currentFogColor.lerp(this.targetFogColor, atmoAlpha);
     this.currentFogDensity += (this.targetFogDensity - this.currentFogDensity) * atmoAlpha;
+    this.bossAtmosphereBlend = dampScalar(
+      this.bossAtmosphereBlend,
+      phase === 'playing' && this.bossFightActive ? 1 : 0,
+      3.5,
+      Math.max(0, dt),
+    );
+    const effFogDensity =
+      this.currentFogDensity * (1 + this.bossAtmosphereBlend * (this.reducedMotion ? 0.06 : 0.14));
+    const effExposure =
+      1.14 + this.bossAtmosphereBlend * (this.reducedMotion ? 0.03 : 0.08);
+    if (Math.abs(this.renderer.toneMappingExposure - effExposure) > 0.002) {
+      this.renderer.toneMappingExposure = effExposure;
+    }
     this.sceneBgColor.copy(this.currentFogColor);
     this.sceneFog.color.copy(this.currentFogColor);
-    this.sceneFog.density = this.currentFogDensity;
+    this.sceneFog.density = effFogDensity;
     this.hemiLight.color.lerp(this.targetHemiSky, atmoAlpha);
     this.hemiLight.groundColor.lerp(this.targetHemiGround, atmoAlpha);
     this.keyLight.color.lerp(this.targetKeyColor, atmoAlpha);
-    this.chunkMeshes.setAtmosphere(this.currentFogColor, this.currentFogDensity, focusX, focusZ);
+    this.chunkMeshes.setAtmosphere(this.currentFogColor, effFogDensity, focusX, focusZ);
 
     // 1. Update composite Abyssal Core monument when near viewport
     if (phase === 'title' || (Math.abs(player.x) <= 48 && Math.abs(player.y) <= 48)) {

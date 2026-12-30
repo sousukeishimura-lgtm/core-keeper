@@ -64,6 +64,7 @@ export interface SavedWorldMeta {
   mapMarkers?: WorldMapMarker[];
   depletedBoulderTiles?: string[];
   cattleSpawnedChunks?: string[];
+  ruinSpawnedChunks?: string[];
 }
 
 export interface ExportedChunkEntry {

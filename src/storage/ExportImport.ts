@@ -659,6 +659,10 @@ export function normalizeSavedWorldMeta(meta: SavedWorldMeta): SavedWorldMeta {
       meta.cattleSpawnedChunks !== undefined
         ? sanitizeChunkKeyArray(meta.cattleSpawnedChunks, MAX_IMPORT_CHUNKS)
         : undefined,
+    ruinSpawnedChunks:
+      meta.ruinSpawnedChunks !== undefined
+        ? sanitizeChunkKeyArray(meta.ruinSpawnedChunks, MAX_IMPORT_CHUNKS)
+        : undefined,
     exploredMapChunks: normalizedExploredChunks,
     mapMarkers: normalizedMapMarkers,
     cookingPot: normalizedCookingPot,

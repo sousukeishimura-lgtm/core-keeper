@@ -26,6 +26,8 @@ interface InventoryModalProps {
   onStoreToPouches: () => void;
   onUpgradePouch: (kind: PouchKind) => void;
   onCraftAllIngots: () => void;
+  onQuickStackNearby?: () => void;
+  onSortInventory?: () => void;
 }
 
 const EQUIP_LABELS: { key: EquipSlotKey; label: string }[] = [
@@ -68,6 +70,8 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
   onStoreToPouches,
   onUpgradePouch,
   onCraftAllIngots,
+  onQuickStackNearby,
+  onSortInventory,
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef, onClose);
@@ -383,7 +387,55 @@ export const InventoryModal: React.FC<InventoryModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              <div className="abyss-section-label">メインバッグ (30枠)</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="abyss-section-label">メインバッグ (30枠)</div>
+                <div className="flex items-center gap-1.5">
+                  {onQuickStackNearby && (
+                    <button
+                      type="button"
+                      data-testid="inventory-quick-stack-btn"
+                      disabled={isOnline || hud.nearbyChestCount <= 0}
+                      onClick={onQuickStackNearby}
+                      title={
+                        isOnline
+                          ? 'オンラインモードでは利用できません'
+                          : hud.nearbyChestCount > 0
+                            ? '周囲10マス以内のチェストに既存アイテムと同種をまとめて格納します（ホットバー・コイン・装備は除外）'
+                            : '周囲10マス以内にチェストがありません'
+                      }
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                        !isOnline && hud.nearbyChestCount > 0
+                          ? 'bg-[#1a2230] hover:bg-[#243044] border-[#c89a4b]/45 text-[#fde68a] cursor-pointer'
+                          : 'bg-[#14171f] border-[#8c7e66]/20 text-[#736c5f] cursor-not-allowed'
+                      }`}
+                    >
+                      {hud.nearbyChestCount > 0
+                        ? `周辺チェストへ整理 (${hud.nearbyChestCount})`
+                        : '周辺チェストへ整理'}
+                    </button>
+                  )}
+                  {onSortInventory && (
+                    <button
+                      type="button"
+                      data-testid="inventory-sort-btn"
+                      disabled={isOnline}
+                      onClick={onSortInventory}
+                      title={
+                        isOnline
+                          ? 'オンラインモードでは利用できません'
+                          : 'メインバッグのアイテムを自動で統合・カテゴリ整頓します'
+                      }
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                        !isOnline
+                          ? 'bg-[#1a202b] hover:bg-[#252e3e] border-[#8c7e66]/40 text-[#e7e2d5] cursor-pointer'
+                          : 'bg-[#14171f] border-[#8c7e66]/20 text-[#736c5f] cursor-not-allowed'
+                      }`}
+                    >
+                      バッグ整頓
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 sm:gap-1 justify-items-center">
                 {hud.inventory.map((slot, idx) =>
                   renderSlotCell(slot, { container: 'inventory', index: idx }),

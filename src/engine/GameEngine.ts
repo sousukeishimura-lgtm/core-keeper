@@ -82,11 +82,18 @@ import {
   isRecipeAllowedAtStation,
   isValidArc1BossCoreId,
   normalizePouches,
+  quickStackToNearbyChests as quickStackToNearbyChestsCore,
   reinforceEquipmentSlot,
+  sortInventorySlots,
   storeMatchingItemsToPouches,
   transferSlotToSlots,
   upgradePouchTier,
 } from '../simulation/InventorySystem';
+import {
+  executeMerchantPurchase,
+  executeMerchantSellGem,
+} from '../simulation/MerchantSystem';
+import { rollRuinChestLoot, stampRuinRoomIntoChunkCells } from '../simulation/RuinTreasureSystem';
 import {
   applyMiningHit,
   computeMiningDamage,
@@ -131,6 +138,7 @@ import {
   doesTileBlockLight,
   generateChunkCells,
   getBiomeAt,
+  getRuinRoomPlacementForChunk,
   isTileWalkable,
 } from '../simulation/WorldGenerator';
 import { normalizeSavedWorldMeta, triggerFileDownload } from '../storage/ExportImport';
@@ -477,6 +485,7 @@ export class GameEngine {
   private chunks = new Map<string, ChunkData>();
   private depletedBoulderTiles = new Set<string>();
   private wildCattleSpawnedChunks = new Set<string>();
+  private ruinSpawnedChunks = new Set<string>();
   private wallDamage = new Map<string, ActiveWallDamage>();
   private chests = new Map<string, ChestEntity>();
   private droppedItems: DroppedItem[] = [];
@@ -1156,6 +1165,7 @@ export class GameEngine {
         this.syncChunkOreBoulders(current);
         if (confirmedFresh) {
           this.maybeSpawnWildCattleForFreshChunk(current, false);
+          this.maybePopulateRuinChestForFreshChunk(current, false);
         }
       }
       return;
@@ -1406,6 +1416,7 @@ export class GameEngine {
       }
       this.depletedBoulderTiles = new Set(saved.depletedBoulderTiles ?? []);
       this.wildCattleSpawnedChunks = new Set(saved.cattleSpawnedChunks ?? []);
+      this.ruinSpawnedChunks = new Set(saved.ruinSpawnedChunks ?? []);
       this.worldMap.restorePersisted(
         saved,
         this.chests.values(),
@@ -1568,6 +1579,43 @@ export class GameEngine {
     }
   }
 
+  private maybePopulateRuinChestForFreshChunk(chunk: ChunkData, fromStorage: boolean): void {
+    if (this.playMode !== 'local' || fromStorage || this.ruinSpawnedChunks.has(chunk.key)) {
+      return;
+    }
+    const placement = getRuinRoomPlacementForChunk(chunk.cx, chunk.cy, this.worldConfig);
+    if (!placement) return;
+    stampRuinRoomIntoChunkCells(chunk.cells, placement);
+    chunk.dirtyMesh = true;
+    chunk.dirtySectorMask = 0xffff;
+    chunk.dirtySave = true;
+    chunk.dirtyTerrain = true;
+    this.staticLightsDirty = true;
+    this.renderer.lighting.markDirty();
+    this.worldMap.syncChunk(chunk, this.resolveChestLabel);
+    this.worldMap.minimapDirty = true;
+
+    this.ruinSpawnedChunks.add(chunk.key);
+    const alreadyExists = Array.from(this.chests.values()).some(
+      (c) => c.tx === placement.centerTx && c.ty === placement.centerTy,
+    );
+    if (!alreadyExists) {
+      const chest = createChestEntity(placement.centerTx, placement.centerTy, '古代遺跡の宝箱');
+      const loot = rollRuinChestLoot(
+        placement.biomeId,
+        placement.centerTx,
+        placement.centerTy,
+        this.worldConfig.seed,
+      );
+      for (let i = 0; i < loot.length; i++) {
+        transferSlotToSlots(chest.slots, loot[i]);
+      }
+      this.chests.set(chest.id, chest);
+      this.invalidateHeavyHudCache();
+    }
+    this.markMetaDirty();
+  }
+
   private applyDepletedBouldersToChunk(chunk: ChunkData): void {
     if (this.depletedBoulderTiles.size === 0) return;
     const baseTx = chunk.cx * CHUNK_SIZE;
@@ -1621,6 +1669,7 @@ export class GameEngine {
       this.syncChunkOreBoulders(chunk);
       if (!fromStorage) {
         this.maybeSpawnWildCattleForFreshChunk(chunk, false);
+        this.maybePopulateRuinChestForFreshChunk(chunk, false);
       }
     }
     this.chunks.set(key, chunk);
@@ -1936,6 +1985,7 @@ export class GameEngine {
     this.automation.clear();
     this.cattleData = { cattle: [], troughs: [], saps: [] };
     this.wildCattleSpawnedChunks.clear();
+    this.ruinSpawnedChunks.clear();
     this.combat.reset();
     this.dashState = createInitialDashState();
     this.predictionBuffer.reset();
@@ -3035,6 +3085,7 @@ export class GameEngine {
     this.hudProgressVersion++;
     this.depletedBoulderTiles.clear();
     this.wildCattleSpawnedChunks.clear();
+    this.ruinSpawnedChunks.clear();
     this.worldMap.clear();
     this.invalidateHeavyHudCache();
     this.pendingChunks.clear();
@@ -3949,6 +4000,96 @@ export class GameEngine {
     }
   }
 
+  public quickStackToNearbyChests(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは利用できません');
+      return;
+    }
+    const nearbyChests = findNearbyEligibleChests(
+      Math.floor(this.player.x),
+      Math.floor(this.player.y),
+      Array.from(this.chests.values()),
+    );
+    if (nearbyChests.length === 0) {
+      this.showToast('周囲10マス以内にチェストがありません');
+      return;
+    }
+    const res = quickStackToNearbyChestsCore(this.player, nearbyChests);
+    if (res.slotsMoved > 0) {
+      this.invalidateHeavyHudCache();
+      this.markMetaDirty();
+      this.audio.playPickup();
+      this.showToast(
+        `${res.chestsTouched}基のチェストへ ${res.itemsMoved}個 (${res.slotsMoved}枠) を整理しました`,
+      );
+      this.emitHud(true);
+    } else {
+      this.showToast('周辺チェストと同種の整理可能なアイテムがありません');
+    }
+  }
+
+  public sortPlayerInventory(): void {
+    if (this.playMode === 'online') {
+      this.showToast('オンラインモードでは利用できません');
+      return;
+    }
+    const changed = sortInventorySlots(this.player.inventory);
+    if (changed) {
+      this.invalidateHeavyHudCache();
+      this.markMetaDirty();
+      this.audio.playPickup();
+      this.showToast('メインバッグを整頓しました');
+      this.emitHud(true);
+    } else {
+      this.showToast('すでに整頓されています');
+    }
+  }
+
+  public buyMerchantOffer(offerId: string): void {
+    if (this.playMode === 'online') {
+      this.showToast('交易商は現在ローカルモード専用です');
+      return;
+    }
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = executeMerchantPurchase(
+      offerId,
+      this.player,
+      nearbyChests,
+      this.pouches,
+      {
+        greatBarrierUnlocked: this.greatBarrierUnlocked,
+        defeatedBossCount: this.defeatedBossIds.size,
+      },
+    );
+    if (res.ok) {
+      this.invalidateHeavyHudCache();
+      this.markMetaDirty();
+      this.audio.playPickup();
+      this.showToast(`${res.itemName} ×${res.count} を購入しました (-${res.cost}コイン)`);
+      this.emitHud(true);
+    } else {
+      this.showToast(res.reason ?? '購入できませんでした');
+    }
+  }
+
+  public sellAncientGem(): void {
+    if (this.playMode === 'online') {
+      this.showToast('交易商は現在ローカルモード専用です');
+      return;
+    }
+    const nearbyChests = this.getNearbyChestsForCrafting();
+    const res = executeMerchantSellGem(this.player, nearbyChests, this.pouches);
+    if (res.ok) {
+      this.invalidateHeavyHudCache();
+      this.markMetaDirty();
+      this.audio.playPickup();
+      this.showToast(`古代ジェムを売却しました (+${res.coinsGained}コイン)`);
+      this.emitHud(true);
+    } else {
+      this.showToast(res.reason ?? '売却できませんでした');
+    }
+  }
+
   private getCraftingOrigin(): { x: number; y: number } {
     return this.craftStationCoords ?? { x: Math.floor(this.player.x), y: Math.floor(this.player.y) };
   }
@@ -4805,6 +4946,10 @@ export class GameEngine {
         0,
         MAX_CATTLE_SPAWNED_CHUNKS,
       ),
+      ruinSpawnedChunks: Array.from(this.ruinSpawnedChunks).slice(
+        0,
+        MAX_CATTLE_SPAWNED_CHUNKS,
+      ),
     };
     const { metaSaved, chunkSaveFailures, storageUsedKb } = await this.persistence.saveSnapshot(
       WORLD_ID,
@@ -4959,6 +5104,7 @@ export class GameEngine {
       this.automation = nextAutomation;
       this.depletedBoulderTiles = nextDepletedBoulderTiles;
       this.wildCattleSpawnedChunks = new Set(meta.cattleSpawnedChunks ?? []);
+      this.ruinSpawnedChunks = new Set(meta.ruinSpawnedChunks ?? []);
       this.combat.reset();
       this.dashState = createInitialDashState();
       this.playTimeSec = meta.playTimeSec ?? 0;
@@ -5376,10 +5522,9 @@ export class GameEngine {
     }
     const activeBossForMusic =
       this.playMode === 'online' ? this.onlineActiveBoss : this.combat.getActiveBossHud();
-    this.audio.setMusicContext(
-      biome.id,
-      this.phase === 'playing' && activeBossForMusic !== null,
-    );
+    const isBossActive = this.phase === 'playing' && activeBossForMusic !== null;
+    this.audio.setMusicContext(biome.id, isBossActive);
+    this.renderer.setBossFightVisuals(isBossActive);
     this.collectVisibleLights(focusX, focusY);
 
     const interpAlpha = Math.max(0, Math.min(1, this.logicAccum / LOGIC_DT));

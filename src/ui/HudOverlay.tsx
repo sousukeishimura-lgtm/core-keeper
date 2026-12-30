@@ -150,6 +150,17 @@ export const HudOverlay: React.FC<HudOverlayProps> = React.memo(({
         isTouchActive ? 'safe-hud-padding' : 'p-4'
       }`}
     >
+      {hud.activeBoss && (
+        <div
+          data-testid="hud-boss-vignette"
+          aria-hidden="true"
+          className={`fixed inset-0 -z-10 pointer-events-none ${
+            hud.activeBoss.hp / Math.max(1, hud.activeBoss.maxHp) < 0.5
+              ? 'abyss-boss-vignette abyss-boss-vignette-intense'
+              : 'abyss-boss-vignette'
+          }`}
+        />
+      )}
       {/* Top Row: Left Vitality | Center Boss HP Bar | Right Minimap & Controls */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
         {/* Top-Left Corner Cluster: Vitality Card + Decoupled Objective Pill */}
